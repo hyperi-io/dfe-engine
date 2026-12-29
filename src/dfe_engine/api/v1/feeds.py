@@ -19,7 +19,7 @@ PUT    /api/v1/feeds/{name}/items/{item}/choice   -> Overrule it
 DELETE /api/v1/feeds/{name}/items/{item}/choice   -> Stop overruling it
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -60,7 +60,7 @@ from dfe_engine.api.task_manager import TaskOperation, accept_task
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.feeds.fetch import FetchState, review_waiting
+from dfe_engine.feeds.fetch import FetchState, review_waiting, unusable_branches
 from dfe_engine.feeds.models import (
     FETCH_RECORD,
     CatalogueItem,
@@ -74,20 +74,26 @@ from dfe_engine.feeds.models import (
 from dfe_engine.feeds.reach import check_reach
 from dfe_engine.feeds.rule_pass import PassStoppedError
 from dfe_engine.feeds.schedule import FeedFetcher
-from dfe_engine.feeds.states import hunt_entries, item_runs
+from dfe_engine.feeds.states import HuntEntries, item_runs, take_hunt_entries
 from dfe_engine.feeds.store import (
     CATALOGUE,
     CHOICES,
     FEEDS,
     GROUPS,
+    HUNTS,
+    RULES,
     BrokenFileError,
     FeedFiles,
     item_name,
+    listed_apart,
     read,
     read_feed_files,
+    take_feed_files,
 )
+from dfe_engine.feeds.upstream import Deadline
 from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
+from dfe_engine.gitops.branch_history import BranchHeads
 from dfe_engine.packs.feed_files import feed_files
 
 router = APIRouter(prefix="/feeds", tags=["Rule feeds"], dependencies=[WRITE_TURN])
@@ -257,6 +263,12 @@ def _feed_response(gc: GitCrud, name: str, feed: Feed, *, dry_run: bool = False)
         record = read(gc, CATALOGUE, item_name(name, FETCH_RECORD), FetchRecord)
     except ResourceNotFoundError, BrokenFileError:
         record = None
+    return _response(name, feed, record, dry_run=dry_run)
+
+
+def _response(
+    name: str, feed: Feed, record: FetchRecord | None, *, dry_run: bool = False
+) -> FeedResponse:
     return FeedResponse(
         name=name,
         feed=feed,
@@ -277,21 +289,30 @@ def _sources_without_rules(request: Request) -> dict[str, str] | None:
         return None
 
 
-def _with_fetches(request: Request, gc: GitCrud, rows: list[FeedResponse]) -> list[FeedResponse]:
-    """*rows* with what this engine last fetched, the review each waits on and the sources."""
+def _with_fetches(request: Request, gc: GitCrud, rows: list[FeedResponse]) -> BranchHeads | None:
+    """Add to *rows* what this engine last fetched, each one's review and the sources.
+
+    Returns:
+        The branches looked at for reviews, None where none were.
+    """
     fetcher = getattr(request.app.state, "feed_fetcher", None)
     state = request.app.state
     posture = WritePosture.from_settings(state.settings, forge=getattr(state, "forge", None))
     without = _sources_without_rules(request) if rows else None
+    heads = gc.repo.listed_branch_heads() if rows and posture.holds_for_review else None
+    deadline = Deadline(state.settings.gitops.read.timeout_seconds)
     for row in rows:
         row.sources_without_rules = without
         if fetcher is not None and (tried := fetcher.last(row.name)) is not None:
             found = asdict(tried.result)
             row.last_fetch = FetchStatus.model_validate(found | {"at": tried.at})
-        if posture.holds_for_review and (waiting := review_waiting(gc, row.name)) is not None:
+        if heads is None:
+            continue
+        waiting = review_waiting(gc, row.name, heads, posture.forge, deadline)
+        if waiting is not None:
             row.waiting_branch = waiting[0]
             row.waiting_since = datetime.fromtimestamp(waiting[1], UTC)
-    return rows
+    return heads
 
 
 @router.get(
@@ -303,11 +324,16 @@ def _with_fetches(request: Request, gc: GitCrud, rows: list[FeedResponse]) -> li
 def list_feeds(request: Request, query: ListParams) -> Listed[FeedResponse]:
     """List every feed."""
     gc = deploy_repo(request)
-    with gc.reading():
-        found = read_feed_files(gc)
-        rows = [_feed_response(gc, name, feed) for name, feed in sorted(found.feeds.items())]
-    page = listed_page(rows, query, found.broken, f"{FEEDS}/")
-    _with_fetches(request, gc, page.items)
+    found = read_feed_files(gc)
+    rows = [
+        _response(name, feed, found.fetched.get(name)) for name, feed in sorted(found.feeds.items())
+    ]
+    page = listed_page(rows, query, found, f"{FEEDS}/")
+    heads = _with_fetches(request, gc, page.items)
+    left = [*listed_apart(gc, RULES)[1], *listed_apart(gc, HUNTS)[1]]
+    if heads is not None:
+        left += unusable_branches(gc, heads)
+    page.unreachable = sorted([*page.unreachable, *left])
     return page
 
 
@@ -328,7 +354,8 @@ def get_feed(name: FeedName, request: Request, response: Response) -> FeedRespon
         feed = _feed(gc, name)
         response.headers["ETag"] = f'"{doc_etag(gc.get(FEEDS, name))}"'
         found = _feed_response(gc, name, feed)
-    return _with_fetches(request, gc, [found])[0]
+    _with_fetches(request, gc, [found])
+    return found
 
 
 @router.put(
@@ -549,7 +576,8 @@ def list_items(
     orgs = visible_orgs(request, user, _GROUPS_READ)
     with gc.reading():
         _feed(gc, name, orgs)
-        files = read_feed_files(gc)
+        feed_files = take_feed_files(gc)
+    files = feed_files()
     groups = visible_groups(files.groups, orgs)
     rows = [
         _summary(item, name, groups, files.choices.get((name, item_id)))
@@ -558,7 +586,7 @@ def list_items(
     return listed_page(
         [row for row in rows if orgs is None or row.groups],
         query,
-        files.broken,
+        files,
         f"{CATALOGUE}/{name}/",
         f"{CHOICES}/{name}/",
         f"{GROUPS}/",
@@ -568,20 +596,23 @@ def list_items(
 
 def _seen_item(
     gc: GitCrud, name: str, item: str, orgs: frozenset[str] | None
-) -> tuple[CatalogueItem, ItemSummary, FeedFiles]:
+) -> tuple[CatalogueItem, ItemSummary, FeedFiles, Callable[[], HuntEntries]]:
     """The item *item* of the feed *name*, where a caller bound to *orgs* sees it, and the files.
+
+    The hunts come of the same revision, unparsed. Call it outside :meth:`GitCrud.reading`.
 
     Raises:
         ProblemError: 404 where there is none, or no group of theirs asks for it.
     """
     with gc.reading():
         held = _item(gc, name, item, orgs)
-        files = read_feed_files(gc)
+        feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
+    files = feed_files()
     groups = visible_groups(files.groups, orgs)
     summary = _summary(held, name, groups, files.choices.get((name, item)))
     if orgs is not None and not summary.groups:
         raise _no_item(name, item)
-    return held, summary, files
+    return held, summary, files, hunt_files
 
 
 @router.get(
@@ -598,10 +629,8 @@ def get_item(name: FeedName, item: _ItemId, user: CurrentUser, request: Request)
     """Read one item, its text included."""
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _GROUPS_READ)
-    with gc.reading():
-        held, summary, files = _seen_item(gc, name, item, orgs)
-        entries = hunt_entries(gc)
-    runs = item_runs(files, entries, name, item, orgs)
+    held, summary, files, hunt_files = _seen_item(gc, name, item, orgs)
+    runs = item_runs(files, hunt_files(), name, item, orgs)
     return ItemDetail(
         **summary.model_dump(),
         author=held.author,
@@ -652,8 +681,8 @@ def get_choice(
     """
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _GROUPS_READ)
+    _seen_item(gc, name, item, orgs)
     with gc.reading():
-        _seen_item(gc, name, item, orgs)
         choice = _choice(gc, name, item, orgs)
         shown = _held_to(choice, orgs) if choice is not None else None
         if shown is None or shown.empty:

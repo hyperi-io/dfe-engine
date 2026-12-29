@@ -23,7 +23,7 @@ Maps are YAML files at `{standard}/_default.yaml` or `{standard}/{source}.yaml`,
 - the maps the installed dfe-schemas ships, read in place
 - the operator's `fieldmaps/` directory, whose file for a standard and source replaces the shipped one
 
-The API writes to the operator's directory, so a map posted for a shipped standard replaces the shipped one. With no directory configured the shipped maps are read-only.
+The API writes to the operator's directory, so a map posted for a shipped standard replaces the shipped one. With no directory configured the shipped maps are read-only. A map file changed on disk, in either place, takes effect within 30 seconds.
 
 A file with a key or a value a map can't hold is answered 422, naming the file and the key.
 

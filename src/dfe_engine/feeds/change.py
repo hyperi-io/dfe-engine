@@ -317,21 +317,12 @@ class _Limits:
         return self.running(matches, org)
 
 
-def _tried(hunt: Mapping[str, Any] | None, name: str) -> dict[str, _Org]:
-    """The orgs the hunt says *name* was tried for."""
-    if hunt is None:
-        return {}
-    lists = hunt.get(ORG_LISTS) or {}
+def _by_rule(hunt: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """Each rule's entry of a hunt, the first where one rule has two."""
+    found: dict[str, Mapping[str, Any]] = {}
     for entry in hunt.get("rules") or []:
-        if entry.get("rule_name") != name:
-            continue
-        held = entry.get("held") or {}
-        over = entry.get("over") or {}
-        return {
-            org: _Org(dict(held[org]) if org in held else None, over.get(org))
-            for org in lists.get(entry.get("orgs"), [])
-        }
-    return {}
+        found.setdefault(entry.get("rule_name"), entry)
+    return found
 
 
 def _apply_limits(
@@ -395,6 +386,21 @@ class _Work:
         self.types = types
         self.trials = _Trials(results)
         self.change = Change()
+        # A scan of a hunt for each of its rules is quadratic.
+        self._entries = {source: _by_rule(hunt) for source, hunt in outputs.hunts.items()}
+
+    def tried(self, source: str, name: str) -> dict[str, _Org]:
+        """The orgs the hunt of *source* says *name* was tried for."""
+        entry = self._entries.get(source, {}).get(name)
+        if entry is None:
+            return {}
+        lists = self.outputs.hunts[source].get(ORG_LISTS) or {}
+        held = entry.get("held") or {}
+        over = entry.get("over") or {}
+        return {
+            org: _Org(dict(held[org]) if org in held else None, over.get(org))
+            for org in lists.get(entry.get("orgs"), [])
+        }
 
     def decide(self, state: str, feed: str, item: str, **about: Any) -> None:
         self.change.decisions.append(Decision(state, feed, item, **about))
@@ -460,7 +466,7 @@ class _Work:
     ) -> _Rule:
         """The rule as it runs, with nothing new tried, for the orgs that still want it."""
         limits = self.limits(source, feed, item)
-        tried = _tried(self.outputs.hunts.get(source), name)
+        tried = self.tried(source, name)
         _apply_limits(tried, self.asked(feed, item), limits, self.inputs.today)
         return _Rule(doc, tried, limits)
 
@@ -469,7 +475,6 @@ class _Work:
     ) -> tuple[_Rule | None, Bound | Waiting | Rejected]:
         """The rule *item* makes on *source* from here on, or None where it makes none."""
         existing = self.outputs.rules.get(name)
-        hunt = self.outputs.hunts.get(source.view.name)
         asked = self.asked(feed, item)
         binding = self.bind(feed, item, source)
         trial = self.inputs.feeds[feed].trial
@@ -483,7 +488,7 @@ class _Work:
             tried: dict[str, _Org] = {}
         else:
             doc = dict(existing)
-            tried = _tried(hunt, name)
+            tried = self.tried(source.view.name, name)
         _apply_limits(tried, asked, limits, self.inputs.today)
 
         if existing is not None and not gone:
@@ -587,11 +592,12 @@ class _Work:
         self, name: str, source: SourceIn, feed: str, item: CatalogueItem, binding: Bound
     ) -> dict[str, Any]:
         """The rule file of *item* as *binding* reads it."""
-        text, said = item.body, item
+        text = item.body
         choice = self.inputs.choices.get((feed, item.id))
         if choice is not None and choice.edit is not None:
             text = choice.edit
-            said = self.types[self.inputs.feeds[feed].type].describe(text)
+        # A catalogue file committed by hand may disagree with its own body.
+        said = self.types[self.inputs.feeds[feed].type].describe(text)
         created = self.outputs.rules.get(name, {}).get("created_at")
         if not isinstance(created, str):
             created = f"{self.inputs.today}T00:00:00+00:00"
@@ -767,7 +773,7 @@ def work_out(
                 change.rules[name] = rule.doc
         if rule.tried:
             by_source.setdefault(source_name, {})[name] = rule.tried
-        _report(work, name, source_name, feed, item_id, rule, outputs.hunts.get(source_name))
+        _report(work, name, source_name, feed, item_id, rule)
 
     for (feed, item_id), bindings in sorted(unbound.items()):
         if any(isinstance(binding, Bound) for binding in bindings):
@@ -777,6 +783,15 @@ def work_out(
         # Many sources say the same of a rule none of them takes.
         detail = "; ".join(dict.fromkeys(reasons))
         work.decide("rejected" if rejected else "waiting", feed, item_id, detail=detail)
+
+    # A blocked source may be the one that takes an item, and its rules still run.
+    if not inputs.sources and not outputs.blocked:
+        for feed, items in sorted(inputs.items.items()):
+            if feed not in inputs.feeds or work.moved(feed):
+                continue
+            for item_id, item in sorted(items.items()):
+                if work.asked(feed, item):
+                    work.decide("waiting", feed, item_id, detail="no source can take it")
 
     for source_name, source in sorted(inputs.sources.items()):
         if source_name in outputs.blocked:
@@ -798,17 +813,9 @@ def work_out(
     return change
 
 
-def _report(
-    work: _Work,
-    name: str,
-    source: str,
-    feed: str,
-    item: str,
-    rule: _Rule,
-    hunt: Mapping[str, Any] | None,
-) -> None:
+def _report(work: _Work, name: str, source: str, feed: str, item: str, rule: _Rule) -> None:
     """Say what of *rule* waits on a person, and which orgs it turned on."""
-    before = _tried(hunt, name)
+    before = work.tried(source, name)
     for org, state in sorted(rule.tried.items()):
         held = state.held
         if held is None:

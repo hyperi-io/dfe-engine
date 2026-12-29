@@ -1705,6 +1705,11 @@ class FeedsSettings(BaseModel):
     pass_seconds: int = Field(
         default=3600, ge=60, description="How often the generated rules are worked out again"
     )
+    read_wait_seconds: int = Field(
+        default=20,
+        ge=0,
+        description="The longest a read of what waits waits for the work-out that is running",
+    )
     hunt_cron: str = Field(
         default="*/15 * * * *", description="The schedule a generated hunt starts with"
     )
@@ -1723,7 +1728,8 @@ class FeedsSettings(BaseModel):
         # Imported here: hunts.schedule reads a constant of this module.
         from dfe_engine.hunts.schedule import parse_interval
 
-        parse_interval(value)
+        if parse_interval(value) <= 0:
+            raise ValueError(f"hunt_cron {value!r} is an interval of 0 or less, so no hunt runs")
         return value
 
 

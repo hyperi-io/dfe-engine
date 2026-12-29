@@ -199,7 +199,7 @@ def yaml_load_cached(source: str | Path) -> Any:
         if hit is not None and hit[0] == raw:
             _parsed.move_to_end(name)
             return copy.deepcopy(hit[1])
-    data = _load_bytes(raw, name)
+    data = yaml_load_bytes(raw, name)
     if len(raw) > _PARSED_MAX_FILE_BYTES or b"&" in raw:
         return data  # An anchor lets aliases expand a small file far past its charged size.
     with _parsed_lock:
@@ -218,7 +218,13 @@ def _charge(raw: bytes) -> int:
     return max(len(raw), _PARSED_MIN_CHARGE)
 
 
-def _load_bytes(raw: bytes, name: str) -> Any:
+def yaml_load_bytes(raw: bytes, name: str) -> Any:
+    """Load YAML from a file's bytes, naming it *name* in errors.
+
+    Raises:
+        YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
+        UnicodeDecodeError: If it isn't UTF-8
+    """
     return _safe_load(raw.decode("utf-8"), name)
 
 
@@ -256,7 +262,7 @@ def yaml_load_scoped(source: str | Path) -> Any:
     raw = path.read_bytes()
     if raw in parses:
         return copy.deepcopy(parses[raw])
-    data = _load_bytes(raw, str(path))
+    data = yaml_load_bytes(raw, str(path))
     parses[raw] = copy.deepcopy(data)
     return data
 

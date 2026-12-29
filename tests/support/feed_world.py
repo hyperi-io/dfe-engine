@@ -18,6 +18,7 @@ from typing import Any
 
 from dfe_engine.feeds.change import Change, Count, Inputs, Outputs, SourceIn, work_out
 from dfe_engine.feeds.models import CatalogueItem, Feed, RuleChoice, RuleGroup
+from dfe_engine.feeds.rule_pass import _MOST_ROUNDS
 from dfe_engine.feeds.trial import Condition, DayCounts, TrialUnavailableError
 from dfe_engine.feeds.types import SourceView
 from dfe_engine.yaml_utils import yaml_dump_string, yaml_load_string
@@ -37,6 +38,7 @@ def item(item_id: str = "one", wants: str = "x", reads: str = "a", **kw: Any) ->
     for key in ("reject", "sql", "missing"):
         if said := kw.pop(key, None):
             body[key] = said
+    body |= {key: kw[key] for key in ("title", "level", "author", "tags") if key in kw}
     fields: dict[str, Any] = {"title": item_id, "path": "a.yaml", **kw}
     return CatalogueItem(id=item_id, body=yaml_dump_string(body), **fields)
 
@@ -148,7 +150,7 @@ class World:
         """Write and count until there is nothing left of either, and return the last look."""
         results: dict = {}
         self.counted = []
-        for _ in range(20):
+        for _ in range(_MOST_ROUNDS):
             change = work_out(self.inputs(), self.outputs(), results, types=TYPES, cron=CRON)
             if change.writes:
                 self.apply(change)

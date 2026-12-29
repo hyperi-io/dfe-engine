@@ -60,6 +60,12 @@ class Lab:
         self.unbuilt: dict[str, str] = {}
         self.left_out: dict[str, str] = {}
         self.columns = {"a"}
+        self.column_types: dict[str, str] = {}
+        self.definition: dict[str, Any] = {}
+        self.database = "db"
+        # One table for every source, where set.
+        self.table: str | None = None
+        self.read_wait: float = 60
         self.names = ["wef"]
         self.pass_ = RulePass(self.deps)
 
@@ -75,7 +81,15 @@ class Lab:
     def sources(self) -> Sources:
         self.sources_read += 1
         views = {
-            name: SourceView(name, "db", name, frozenset(self.columns), {}) for name in self.names
+            name: SourceView(
+                name,
+                self.database,
+                self.table or name,
+                frozenset(self.columns),
+                dict(self.definition),
+                dict(self.column_types),
+            )
+            for name in self.names
         }
         return Sources(views, self.unbuilt, self.left_out)
 
@@ -91,6 +105,7 @@ class Lab:
             lease=self.lease,
             cron="*/15 * * * *",
             today=lambda: self.today,
+            read_wait_seconds=self.read_wait,
         )
 
     def put(self, cls: str, name: str, doc: dict[str, Any]) -> None:

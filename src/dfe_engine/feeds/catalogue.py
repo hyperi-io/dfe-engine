@@ -128,6 +128,7 @@ def catalogue_change(
     edited: Collection[str],
     link: Callable[[str], str] = lambda path: "",
     moved: bool = False,
+    broken: Collection[str] = (),
 ) -> CatalogueChange:
     """Work out the catalogue *parsed* gives, from the one there is.
 
@@ -141,6 +142,7 @@ def catalogue_change(
         edited: The ids a person edited.
         link: Where a person reads a path upstream.
         moved: The catalogue came from another upstream, so nothing unread keeps any of it.
+        broken: The ids whose stored file can't be read, so their upstream path isn't known.
     """
     taken, left, problems = _taken(parsed)
     problems += [f"{path}: {why}" for path, why in sorted(parsed.unread.items())]
@@ -171,15 +173,27 @@ def catalogue_change(
         elif item_id in edited:
             after[item_id] = item.model_copy(update={"dropped": True})
 
+    gone_broken = set()
+    for item_id in set(broken) - after.keys():
+        retired = item_id in taken and taken[item_id][1].retired
+        # Any unread file may be the one a broken item came from.
+        if moved or (item_id not in left and (retired or not parsed.unread)):
+            if item_id in edited:
+                problems.append(f"item {item_id!r} is kept for its edit, and can't be read")
+            else:
+                gone_broken.add(item_id)
+    kept_broken = set(broken) - after.keys() - gone_broken
+
     # What the catalogue already holds keeps its place, and new items fill the rest.
-    if (over := len(after) - MAX_ITEMS) > 0:
-        new = sorted((after[item_id].path, item_id) for item_id in after.keys() - old.keys())
+    if (over := len(after) + len(kept_broken) - MAX_ITEMS) > 0:
+        held = old.keys() | set(broken)
+        new = sorted((after[item_id].path, item_id) for item_id in after.keys() - held)
         for path, item_id in new[-over:]:
             problems.append(f"{path}: item {item_id!r} is past {MAX_ITEMS} items")
             del after[item_id]
 
     writes = {item_id: item for item_id, item in after.items() if old.get(item_id) != item}
-    deletions = tuple(sorted(old.keys() - after.keys()))
+    deletions = tuple(sorted((old.keys() - after.keys()) | gone_broken))
     return CatalogueChange(after, writes, deletions, tuple(problems))
 
 

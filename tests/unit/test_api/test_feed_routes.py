@@ -8,21 +8,38 @@
 """Feeds and rule groups are files of the deploy repo, written directly or to review."""
 
 import itertools
+import threading
 import time
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
+from dulwich.refs import Ref
+from dulwich.repo import Repo
 from fastapi.testclient import TestClient
+from scalo.logger import logger
 
+from dfe_engine import yaml_utils
+from dfe_engine.derived_files import DerivedFiles
+from dfe_engine.feeds.change import rule_name
+from dfe_engine.feeds.fetch import _snapshot
 from dfe_engine.feeds.lease import Held
-from dfe_engine.feeds.rule_pass import PassState
+from dfe_engine.feeds.rule_pass import FeedsLoadingError, PassState
+from dfe_engine.feeds.states import take_hunt_entries
+from dfe_engine.feeds.store import (
+    log_skipped,
+    read_feed_files,
+    take_running_rules,
+)
 from dfe_engine.gitcrud.forge import PullRequest
+from dfe_engine.gitcrud.routing import pr_branch_name
+from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.orgs.role_groups import ensure_org_role_groups, org_role_groups
-from dfe_engine.settings import GitopsSettings
+from dfe_engine.settings import FieldMapSettings, GitopsSettings
 from dfe_engine.sigma.feed_type import SIGMA
 from tests.support.deploy_remote import remote_files, seeded_remote, write_meanwhile
 from tests.support.feed_pass import pass_now
@@ -38,10 +55,15 @@ _PREFIXES = ("config/feeds/", "config/rule_groups/", "config/rule_choices/", "co
 class _Forge:
     def __init__(self) -> None:
         self.titles: list[str] = []
+        self.shut: set[str] = set()
 
     def open_pull_request(self, *, head, base, title, body) -> PullRequest:
         self.titles.append(title)
         return PullRequest(number=1, url="http://forge/pr/1", branch=head)
+
+    def find_pull_request(self, *, head, base, seconds=None) -> PullRequest:
+        shut = head in self.shut
+        return PullRequest(number=1, url="http://forge/pr/1", branch=head, closed=shut)
 
 
 @pytest.fixture
@@ -57,6 +79,7 @@ def api_settings(api_settings, tmp_path):
         repo_url=str(remote),
         converge_interval_seconds=3600,
     )
+    api_settings.fieldmap = FieldMapSettings(fieldmaps_dir=str(tmp_path / "field-maps"))
     return api_settings
 
 
@@ -478,6 +501,62 @@ def test_a_sync_fetches_now_and_the_feed_says_what_came(api, app, api_settings, 
     assert [row["id"] for row in api.get(f"{FEEDS}/core/items").json()["items"]] == ["one"]
 
 
+def test_a_page_of_feeds_asks_the_remote_for_its_branches_once(api, app, api_settings, monkeypatch):
+    source = Path(api_settings.config_dir) / "upstream"
+    source.mkdir(parents=True)
+    (source / "a.yaml").write_text(item_file({"id": "one"}), encoding="utf-8")
+    names = ["closed", "other"]
+    for name in names:
+        add_feed(api, name, **{"from": "files", "location": "upstream"})
+    app.state.settings.env = "production"
+    app.state.settings.gitops.mode = "team"
+    app.state.forge = _Forge()
+    branches = {name: _synced(api, app, name)["branch"] for name in names}
+    app.state.forge.shut = {branches["closed"]}
+    repo = app.state.gitcrud.repo
+    listings: list[int] = []
+    listed = repo.listed_branch_heads
+    monkeypatch.setattr(repo, "listed_branch_heads", lambda: listings.append(1) or listed())
+    monkeypatch.setattr(repo, "_fetch_refs", lambda **_: pytest.fail("a read fetched"))
+
+    rows = api.get(FEEDS).json()["items"]
+
+    shown = {row["name"]: row["waiting_branch"] for row in rows}
+    assert shown == {"closed": None, "other": branches["other"]}
+    assert len(listings) == 1
+
+
+@pytest.mark.parametrize("busy", [False, True], ids=["runs_the_pass", "another_runs_it"])
+def test_a_pass_fetches_a_review_another_replica_opened(
+    api, app, api_settings, remote, tmp_path, busy: bool
+):
+    add_feed(api)
+    app.state.settings.env = "production"
+    app.state.settings.gitops.mode = "team"
+    app.state.forge = _Forge()
+    other = GitopsRepo(
+        local_path=str(tmp_path / "other"),
+        repo_url=str(remote),
+        branch=api_settings.gitops.branch,
+        push=True,
+    )
+    other.ensure()
+    catalogue = app.state.gitcrud.resource_class("catalogue")
+    review = pr_branch_name("rule_groups", "catalogue/core/_fetch", "1")
+    path = f"{catalogue.directory}/core/one.yaml"
+    other.publish({path: "title: one\n"}, "r", branch=review)
+
+    def shown() -> str | None:
+        return api.get(FEEDS).json()["items"][0]["waiting_branch"]
+
+    before = shown()
+    pass_now(app, busy=busy)
+
+    assert (before, shown()) == (None, review)
+    remote.rename(tmp_path / "gone.git")
+    assert pass_now(app, busy=busy).state is not PassState.STOPPED
+
+
 def test_a_feed_that_is_off_or_missing_is_not_synced(api):
     add_feed(api, enabled=False)
 
@@ -580,6 +659,33 @@ def test_a_feed_and_a_group_added_by_api_become_a_hunt_the_runner_loads(
     assert (spec.customers, len(batch.tenant_ids)) == (["org_a", "org_b"], 2)
     assert (loaded.rule_id, loaded.name) == (rule, "Encoded command")
     assert (loaded.author, list(loaded.tags)) == ("Jo Ruse", ["attack.execution"])
+
+
+def test_a_saved_field_map_changes_what_waits_at_once(api, app, api_settings, sample_source):
+    app.state.feed_types = {SIGMA: app.state.sigma_type}
+    views = [{"standard": "sigma", "taxonomy": "windows"}]
+    add_source(api, api_settings, {**sample_source, "views": views})
+    upstream = Path(api_settings.config_dir) / "upstream"
+    upstream.mkdir(parents=True)
+    (upstream / "a.yml").write_text(_SIGMA_RULE, encoding="utf-8")
+    files = {"type": SIGMA, "from": "files", "location": "upstream"}
+    add_feed(api, **files, trial={"days": 0})
+    add_group(api, orgs=["org_a"])
+    _synced(api, app, "core")
+    assert pass_now(app).state is PassState.DONE
+    assert api.get("/api/v1/rule-decisions").json()["items"] == []
+
+    # Renames for another product alone, so the standard no longer covers windows.
+    steps = {"linux": [{"fields": {"Image": "process_path"}}]}
+    saved = api.post("/api/v1/field-maps", json={"standard": "ecs", "sigma": steps})
+
+    assert saved.status_code == 201, saved.text
+    # One for the source's running rule, one for the item no source takes.
+    rows = api.get("/api/v1/rule-decisions").json()["items"]
+    assert [(row["state"], row["source"]) for row in rows] == [
+        ("waiting", "test-source"),
+        ("waiting", ""),
+    ]
 
 
 def _hunt_body(api: TestClient, hunt: str, **changes: Any) -> dict[str, Any]:
@@ -727,6 +833,93 @@ def test_what_waits_is_listed_to_each_org_for_itself(api, app, api_settings, sam
     assert [(row["title"], row["level"], row["limit"]) for row in own] == [("one", "high", 100)]
 
 
+@pytest.mark.parametrize(
+    "another", [True, False], ids=["another_works_them_out", "this_read_works_them_out"]
+)
+def test_what_waits_says_the_rules_are_loading_while_they_are_worked_out(
+    api, app, api_settings, sample_source, another: bool
+):
+    add_source(api, api_settings, sample_source)
+    add_feed(api)
+    add_items(app, "core", {"id": "one", "level": "high", "labels": {"level": "high"}})
+    add_group(api)
+    inside, let_go = threading.Event(), threading.Event()
+    counter = Counter()
+    counter.on_ready = lambda: (inside.set(), let_go.wait(60))
+    app.state.rule_trials = counter
+    app.state.settings.feeds.read_wait_seconds = 0
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if another:
+                running = pool.submit(app.state.rule_pass.decisions)
+                assert inside.wait(60)
+            refused = api.get("/api/v1/rule-decisions")
+            assert inside.wait(60)
+        finally:
+            let_go.set()
+        if another:
+            with pytest.raises(FeedsLoadingError):
+                running.result(60)
+
+    said = refused.json()
+    assert (refused.status_code, said["code"]) == (503, "feeds_loading"), refused.text
+    assert refused.headers["Retry-After"] == "30"
+    assert said["detail"] == "The rules are still loading after a restart"
+    app.state.settings.feeds.read_wait_seconds = 60
+    later = api.get("/api/v1/rule-decisions")
+    app.state.rule_pass.forget()
+    afresh = api.get("/api/v1/rule-decisions")
+    assert (later.status_code, afresh.status_code) == (200, 200), later.text
+    assert later.json()["items"] == afresh.json()["items"] != []
+
+
+@contextmanager
+def _tree_held(app):
+    """Hold the deploy repo's tree, so a work-out can't read it until the block ends."""
+    held, let_go = threading.Event(), threading.Event()
+
+    def hold() -> None:
+        with app.state.gitcrud.reading():
+            held.set()
+            let_go.wait(60)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holding = pool.submit(hold)
+        try:
+            assert held.wait(60)
+            yield
+        finally:
+            let_go.set()
+        holding.result(60)
+
+
+def _join_work_outs() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "feeds-read":
+            thread.join(60)
+            assert not thread.is_alive()
+
+
+def test_a_work_out_that_fails_after_its_reader_left_answers_the_next_read(api, app):
+    add_feed(api)
+    app.state.gitcrud.repo.publish({"config/feeds/core.yaml": "[not: valid"}, "cfg: damage")
+    app.state.settings.feeds.read_wait_seconds = 0
+
+    with _tree_held(app):
+        gave_up = api.get("/api/v1/rule-decisions")
+    _join_work_outs()
+    told = api.get("/api/v1/rule-decisions")
+    with _tree_held(app):
+        afresh = api.get("/api/v1/rule-decisions")
+    _join_work_outs()
+
+    codes = [(read.status_code, read.json()["code"]) for read in (gave_up, told, afresh)]
+    loading = (503, "feeds_loading")
+    assert codes == [loading, (409, "file_unreadable"), loading]
+    assert "core" in told.json()["detail"]
+
+
 _RUNNING_B = [("org_a", "noisy", 500, 100), ("org_b", "running", 600, 600)]
 
 
@@ -790,14 +983,15 @@ def test_a_source_no_rule_is_written_for_is_named_in_the_feed(api, sample_source
 
 
 @pytest.mark.parametrize(
-    ("others", "left"),
+    ("others", "left", "unusable"),
     [
-        pytest.param([], None, id="the_hunt_s_only_org"),
-        pytest.param(["org_b"], ["org_b"], id="one_of_two"),
+        pytest.param([], None, (), id="the_hunt_s_only_org"),
+        pytest.param(["org_b"], ["org_b"], (), id="one_of_two"),
+        pytest.param([], None, ("hunts/feeds_a b", "rules/a rule"), id="beside_unusable_names"),
     ],
 )
 def test_a_deleted_org_leaves_every_group_choice_and_generated_hunt(
-    api, app, generated, others, left
+    api, app, generated, others, left, unusable
 ):
     hunt, rule = generated
     if others:
@@ -809,15 +1003,19 @@ def test_a_deleted_org_leaves_every_group_choice_and_generated_hunt(
     figures = {"counts": {"org_a": 4210, "org_b": 5}, "was": {"org_a": 1}}
     waiting = {"bound_condition": {"form": NAME, "wants": "y"}, "tried": "2026-01-01", **figures}
     gc.put("rules", rule, {**gc.get("rules", rule), "next": waiting}, "test")
+    for name in unusable:
+        _write(app, name, "customers: [org_a]\n")
 
     gone = api.delete("/api/v1/orgs/org_a")
 
     assert gone.status_code in (200, 202, 204), gone.text
+    kept = [(gc.repo_path / "config" / f"{name}.yaml").read_text() for name in unusable]
+    assert kept == ["customers: [org_a]\n"] * len(unusable)
     assert gc.get("rules", rule)["next"] == {**waiting, "counts": {"org_b": 5}, "was": {}}
     assert gc.get("rule_groups", "windows")["orgs"] == []
     assert gc.list("rule_choices") == []
     if left is None:
-        assert gc.list("hunts") == []
+        assert [name for name in gc.list("hunts") if " " not in name] == []
     else:
         assert gc.get("rule_groups", "more")["orgs"] == left
         found = gc.get("hunts", hunt)
@@ -885,6 +1083,89 @@ def test_a_list_names_what_it_cannot_read(api, app):
     assert unreachable(f"{FEEDS}/core/items") == unreachable(GROUPS) == []
 
 
+@pytest.mark.parametrize(
+    ("file", "page", "named"),
+    [
+        pytest.param("feeds/a feed", FEEDS, "feeds/a feed", id="feed"),
+        pytest.param("rule_groups/a group", GROUPS, "rule_groups/a group", id="group"),
+        pytest.param(
+            "rule_choices/core/a choice",
+            f"{FEEDS}/core/items",
+            "rule_choices/core/a choice",
+            id="choice",
+        ),
+        pytest.param(
+            "catalogue/core/an item",
+            f"{FEEDS}/core/items",
+            "catalogue/core/an item",
+            id="item",
+        ),
+        pytest.param(
+            "catalogue/core/caf\udce9",
+            f"{FEEDS}/core/items",
+            "catalogue/core/caf\\xe9",
+            id="item_not_utf8",
+        ),
+        pytest.param("rules/a rule", FEEDS, "rules/a rule", id="rule"),
+        pytest.param("hunts/a hunt", FEEDS, "hunts/a hunt", id="hunt"),
+    ],
+)
+def test_a_name_the_feeds_cannot_use_is_skipped_named_and_logged_once(
+    api, app, api_settings, sample_source, file: str, page: str, named: str
+):
+    add_source(api, api_settings, sample_source)
+    upstream = Path(api_settings.config_dir) / "upstream"
+    upstream.mkdir(parents=True, exist_ok=True)
+    (upstream / "a.yaml").write_text(item_file({"id": "one"}), encoding="utf-8")
+    add_feed(api, **{"from": "files", "location": "upstream"})
+    add_group(api)
+    _write(app, file, "{}\n")
+    # Another test in this process may have named the same file.
+    log_skipped.cache_clear()
+    logged: list[str] = []
+    sink = logger.add(logged.append, level="WARNING")
+    asked = {"feed": "core", "match": {"level": ["high"]}, "orgs": ["org_a"]}
+
+    try:
+        synced = _synced(api, app, "core")
+        passed = pass_now(app)
+        codes = [
+            api.get(path).status_code
+            for path in (FEEDS, f"{FEEDS}/core/items", GROUPS, "/api/v1/rule-decisions")
+        ]
+        codes.append(api.post(f"{GROUPS}/preview", json=asked).status_code)
+        unreachable = api.get(page).json()["unreachable"]
+    finally:
+        logger.remove(sink)
+
+    assert synced["state"] == "fetched", synced["detail"]
+    assert (passed.state, codes) == (PassState.DONE, [200] * 5), passed.detail
+    assert unreachable == [named]
+    assert sum("Rule feeds skip a name" in line for line in logged) == 1
+
+
+def test_a_review_branch_whose_name_is_not_utf8_is_named(api, app, api_settings, remote):
+    source = Path(api_settings.config_dir) / "upstream"
+    source.mkdir(parents=True)
+    (source / "a.yaml").write_text(item_file({"id": "one"}), encoding="utf-8")
+    add_feed(api, **{"from": "files", "location": "upstream"})
+    app.state.settings.env = "production"
+    app.state.settings.gitops.mode = "team"
+    app.state.forge = _Forge()
+    branch = _synced(api, app, "core")["branch"]
+    under = branch.rpartition("/")[0]
+    with Repo(str(remote)) as git:
+        head = git.refs[Ref(f"refs/heads/{branch}".encode())]
+        git.refs[Ref(f"refs/heads/{under}/caf".encode() + b"\xe9")] = head
+
+    answer = api.get(FEEDS)
+
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["unreachable"] == [f"{under}/caf\\xe9"]
+    assert answer.json()["items"][0]["waiting_branch"] == branch
+    assert _synced(api, app, "core")["state"] == "waiting"
+
+
 def test_an_item_is_read_only_from_a_file_that_declares_it(api, app):
     add_feed(api)
     add_items(app, "core", {"id": "one"})
@@ -908,3 +1189,212 @@ def test_a_create_over_a_stored_file_is_refused(api, app, stored, status, code):
     answer = put(api, f"{FEEDS}/held", feed_body())
 
     assert (answer.status_code, answer.json()["code"]) == (status, code), answer.text
+
+
+def _write(app, name: str, content: str | Path | None) -> None:
+    """Set one file of the deploy repo's tree: its text, a link to a path, or nothing."""
+    file = app.state.gitcrud.repo_path / "config" / f"{name}.yaml"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.unlink(missing_ok=True)
+    if isinstance(content, Path):
+        file.symlink_to(content)
+    elif content is not None:
+        file.write_text(content, encoding="utf-8")
+
+
+def _item_text(item_id: str, title: str) -> str:
+    return f"id: {item_id}\ntitle: {title}\nlabels: {{level: high}}\nbody: 'reads: []'\npath: a\n"
+
+
+_ONE = "catalogue/core/one"
+_FIRST = _item_text("one", "first")
+_OUTSIDE = Path("outside.yaml")
+
+
+@pytest.mark.parametrize(
+    ("writes", "titles", "broken"),
+    [
+        pytest.param([(_ONE, _item_text("one", "other"))], {"one": "other"}, [], id="changed"),
+        pytest.param(
+            [("catalogue/core/two", _item_text("two", "second"))],
+            {"one": "first", "two": "second"},
+            [],
+            id="new",
+        ),
+        pytest.param([(_ONE, None)], {}, [], id="deleted"),
+        pytest.param([(_ONE, "[not: valid")], {}, [_ONE], id="damaged"),
+        pytest.param([(_ONE, "[not: valid"), (_ONE, _FIRST)], {"one": "first"}, [], id="mended"),
+        pytest.param([(_ONE, _FIRST)], {"one": "first"}, [], id="same_bytes"),
+        pytest.param([(_ONE, _OUTSIDE)], {}, [_ONE], id="linked_out"),
+    ],
+)
+def test_the_next_read_has_what_the_files_hold(api, app, tmp_path, writes, titles, broken):
+    add_feed(api)
+    _write(app, _ONE, _FIRST)
+    gc = app.state.gitcrud
+    outside = tmp_path / _OUTSIDE
+    outside.write_text(_FIRST, encoding="utf-8")
+
+    def seen() -> tuple[dict[str, str], list[str], dict[str, str], list[str]]:
+        files = read_feed_files(gc)
+        answer = api.get(f"{FEEDS}/core/items").json()
+        return (
+            {item_id: item.title for item_id, item in files.items.get("core", {}).items()},
+            [error.path for error in files.broken],
+            {row["id"]: row["title"] for row in answer["items"]},
+            answer["unreachable"],
+        )
+
+    assert seen() == ({"one": "first"}, [], {"one": "first"}, [])
+    for name, content in writes:
+        _write(app, name, outside if content == _OUTSIDE else content)
+        after = seen()
+
+    assert after == (titles, broken, titles, broken)
+
+
+def test_no_read_parses_the_files_that_grow_with_a_feed_while_it_holds_the_tree(
+    api, app, monkeypatch
+):
+    add_feed(api)
+    add_group(api)
+    rule = rule_name("wef", "core", "one")
+    _write(app, _ONE, _FIRST)
+    _write(app, f"rules/{rule}", "origin: {feed: core, item: one, source: wef}\n")
+    hunt = "customers: [org_a]\ncustomer_tenant_ids: {org_a: [org_a]}\n"
+    hunt += f"org_lists: {{a: [org_a]}}\nrules:\n- {{rule_name: {rule}, orgs: a}}\n"
+    _write(app, "hunts/feeds_wef", hunt)
+    gc = app.state.gitcrud
+    held: list[str] = []
+    load = yaml_utils._safe_load
+
+    def noted(text: str, name: str) -> Any:
+        scaled = any(folder in name for folder in ("/catalogue/", "/rules/", "/hunts/"))
+        if scaled and gc.repo._lock._is_owned():
+            held.append(Path(name).stem)
+        return load(text, name)
+
+    monkeypatch.setattr(yaml_utils, "_safe_load", noted)
+    asked = {"feed": "core", "match": {"level": ["high"]}, "orgs": ["org_a"]}
+    reads = {
+        "feeds": lambda: api.get(FEEDS),
+        "items": lambda: api.get(f"{FEEDS}/core/items"),
+        "item": lambda: api.get(f"{FEEDS}/core/items/one"),
+        "choice": lambda: api.get(f"{FEEDS}/core/items/one/choice"),
+        "groups": lambda: api.get(GROUPS),
+        "group": lambda: api.get(f"{GROUPS}/windows"),
+        "preview": lambda: api.post(f"{GROUPS}/preview", json=asked),
+        "what_waits": lambda: api.get("/api/v1/rule-decisions"),
+        "stopped_by_a_fetch": lambda: take_running_rules(gc, "core")(),
+        "a_fetch": lambda: _snapshot(gc, "core"),
+    }
+    under: dict[str, list[str]] = {}
+
+    for label, read in reads.items():
+        # Nothing is kept, as after a restart.
+        gc._derived = DerivedFiles()
+        read()
+        under[label], held[:] = list(held), []
+
+    # The one is the item asked for, a single file read by name.
+    by_name = {"item": ["one"], "choice": ["one"]}
+    assert {label: names for label, names in under.items() if names} == by_name
+
+
+def test_reads_on_two_threads_see_whole_files_while_a_third_writes(api, app):
+    add_feed(api)
+    add_items(app, "core", {"id": "one", "title": "even"}, {"id": "two", "title": "kept"})
+    gc = app.state.gitcrud
+    done = threading.Event()
+    seen: list[tuple[str, ...]] = []
+    failed: list[Exception] = []
+    started = [threading.Event(), threading.Event()]
+
+    def reader(read_once: threading.Event) -> None:
+        try:
+            while not done.is_set():
+                items = read_feed_files(gc).items["core"]
+                seen.append(tuple(items[item_id].title for item_id in ("one", "two")))
+                read_once.set()
+        except Exception as exc:  # a thread's failure is otherwise lost
+            failed.append(exc)
+
+    readers = [threading.Thread(target=reader, args=(event,), daemon=True) for event in started]
+    for thread in readers:
+        thread.start()
+    try:
+        assert all(event.wait(60) for event in started), failed
+        for turn in range(20):
+            title = "odd" if turn % 2 else "even"
+            doc = {"id": "one", "title": title, "body": "reads: []", "path": "a.yaml"}
+            gc.put("catalogue", "core/one", doc, "test")
+    finally:
+        done.set()
+        for thread in readers:
+            thread.join(60)
+
+    assert not any(thread.is_alive() for thread in readers)
+    assert failed == []
+    assert set(seen) <= {("even", "kept"), ("odd", "kept")}
+    assert read_feed_files(gc).items["core"]["one"].title == "odd"
+
+
+_SIGMAHQ = 3163
+
+
+@pytest.fixture
+def parsed(monkeypatch) -> list[str]:
+    """The name of each YAML text parsed from here on."""
+    names: list[str] = []
+    load = yaml_utils._safe_load
+
+    def counted(text: str, name: str) -> Any:
+        names.append(name)
+        return load(text, name)
+
+    monkeypatch.setattr(yaml_utils, "_safe_load", counted)
+    return names
+
+
+def test_a_feed_the_size_of_sigmahq_is_read_again_without_parsing_it(api, app, parsed):
+    add_feed(api)
+    add_group(api)
+    entries = []
+    for n in range(_SIGMAHQ):
+        item = f"item-{n:04d}"
+        rule = rule_name("wef", "core", item)
+        entries.append(f"- {{rule_name: {rule}, orgs: a}}\n")
+        _write(app, f"catalogue/core/{item}", _item_text(item, item))
+        origin = f"origin: {{feed: core, item: {item}, source: wef}}\n"
+        _write(app, f"rules/{rule}", origin)
+    hunt = (
+        "customers: [org_a]\ncustomer_tenant_ids: {org_a: [org_a]}\n"
+        "org_lists: {a: [org_a]}\nrules:\n"
+    )
+    _write(app, "hunts/feeds_wef", hunt + "".join(entries))
+    gc = app.state.gitcrud
+    asked = {"feed": "core", "match": {"level": ["high"]}, "orgs": ["org_a"]}
+    reads = {
+        "feeds": lambda: api.get(FEEDS),
+        "items": lambda: api.get(f"{FEEDS}/core/items"),
+        "item": lambda: api.get(f"{FEEDS}/core/items/item-0001"),
+        "groups": lambda: api.get(GROUPS),
+        "group": lambda: api.get(f"{GROUPS}/windows"),
+        "preview": lambda: api.post(f"{GROUPS}/preview", json=asked),
+    }
+    for read in reads.values():
+        read()
+    take_running_rules(gc, "core")()
+    parsed.clear()
+
+    answers = {label: read() for label, read in reads.items()}
+    stopped_by_a_fetch = take_running_rules(gc, "core")()
+
+    scaled = ("/catalogue/", "/rules/", "/hunts/")
+    # The one is the file the item route was asked for, read by itself.
+    again = [Path(name).stem for name in parsed if any(folder in name for folder in scaled)]
+    assert again == ["item-0001"]
+    assert {answer.status_code for answer in answers.values()} == {200}
+    assert answers["group"].json()["counts"]["running"] == _SIGMAHQ
+    assert len(stopped_by_a_fetch) == _SIGMAHQ
+    assert len(take_hunt_entries(gc)()["wef"]) == _SIGMAHQ

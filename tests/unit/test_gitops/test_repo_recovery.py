@@ -11,16 +11,24 @@ import os
 import signal
 import subprocess
 import sys
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
 import pytest
+from dulwich import porcelain
 
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.factory import build_gitcrud
-from dfe_engine.gitops.repo import GitopsIgnoredPathError, GitopsRepo, GitopsUnavailableError
+from dfe_engine.gitops.repo import (
+    GitopsIgnoredPathError,
+    GitopsRefusedError,
+    GitopsRepo,
+    GitopsUnavailableError,
+)
 from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.settings import GitopsSettings
 from tests.support.deploy_remote import remote_files, seeded_remote
+from tests.support.killed_write import REACHED
 
 _POLICIES = ("governance/policies/",)
 _ROOT = Path(__file__).resolve().parents[3]
@@ -41,6 +49,19 @@ def _killed(clone: Path, branch: str, point: str, remote: str = "-") -> None:
         check=False,
     )
     assert killed.returncode == -signal.SIGKILL, killed.stderr
+    assert REACHED in killed.stdout, "it died before the kill point"
+
+
+def _empty_pair(tmp_path: Path) -> tuple[Path, Path]:
+    """A remote with no commit, and its clone, which was made before it had a remote."""
+    remote, clone = tmp_path / "remote.git", tmp_path / "deploy"
+    porcelain.init(str(remote), bare=True)
+    GitopsRepo(local_path=str(clone)).ensure()
+    return remote, clone
+
+
+def _batch(crud: GitCrud, batched: bool) -> AbstractContextManager[None]:
+    return crud.batch("cfg: batch") if batched else nullcontext()
 
 
 def _started(clone: Path, branch: str, remote: str = "") -> GitCrud:
@@ -63,6 +84,93 @@ def test_a_killed_write_is_undone_at_the_next_start(tmp_path: Path, point: str):
     assert crud.list("policies") == []
     crud.put_many([("policies", "next", {"type": "x"})], "t", "cfg: next")
     assert remote_files(remote, _POLICIES) == {"governance/policies/next.yaml"}
+
+
+@pytest.mark.parametrize("point", ["committed", "batched"])
+def test_a_commit_the_remote_never_got_is_not_shown(tmp_path: Path, point: str):
+    remote, branch = seeded_remote(tmp_path)
+    clone = tmp_path / "deploy"
+    _killed(clone, branch, point, str(remote))
+    aside = remote.rename(tmp_path / "unreachable")
+
+    crud = _started(clone, branch, str(remote))
+
+    assert crud.list("policies") == []
+    aside.rename(remote)
+    crud.put_many([("policies", "next", {"type": "x"})], "t", "cfg: next")
+    assert remote_files(remote, _POLICIES) == {"governance/policies/next.yaml"}
+
+
+def test_a_first_commit_the_remote_never_got_is_not_kept(tmp_path: Path):
+    remote, clone = _empty_pair(tmp_path)
+    _killed(clone, "main", "committed", str(remote))
+
+    crud = _started(clone, "main", str(remote))
+
+    assert crud.repo.head_revision() is None
+    assert crud.list("policies") == []
+    crud.put_many([("policies", "next", {"type": "x"})], "t", "cfg: next")
+    assert remote_files(remote, _POLICIES, "main") == {"governance/policies/next.yaml"}
+
+
+def test_a_write_killed_as_it_is_made_again_keeps_the_commit_that_beat_it(tmp_path: Path):
+    remote, branch = seeded_remote(tmp_path)
+    clone = tmp_path / "deploy"
+    _killed(clone, branch, "again", str(remote))
+    remote.rename(tmp_path / "unreachable")
+
+    crud = _started(clone, branch, str(remote))
+
+    assert crud.list("policies") == ["peer"]
+
+
+def test_a_commit_on_top_of_a_killed_write_is_kept(tmp_path: Path):
+    remote, branch = seeded_remote(tmp_path)
+    clone = tmp_path / "deploy"
+    _killed(clone, branch, "committed", str(remote))
+    remote.rename(tmp_path / "unreachable")
+    porcelain.commit(str(clone), message=b"by hand", author=b"t <t@t>", committer=b"t <t@t>")
+
+    crud = _started(clone, branch, str(remote))
+
+    assert crud.list("policies") == ["killed"]
+
+
+def test_a_head_an_older_engine_noted_is_left_alone(tmp_path: Path):
+    clone = tmp_path / "deploy"
+    crud = _started(clone, "main")
+    crud.put_many([("policies", "first", {"type": "x"})], "t", "cfg: first")
+    head = crud.repo.head_revision()
+    assert head is not None
+    (clone / ".git" / "dfe-unfinished-write").write_text(f"{head}\nx.yaml", encoding="utf-8")
+
+    assert _started(clone, "main").repo.head_revision() == head
+
+
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_a_push_that_fails_leaves_nothing_to_undo(
+    tmp_path: Path, monkeypatch, empty: bool, batched: bool
+):
+    if empty:
+        (remote, clone), branch = _empty_pair(tmp_path), "main"
+    else:
+        (remote, branch), clone = seeded_remote(tmp_path), tmp_path / "deploy"
+    crud = _started(clone, branch, str(remote))
+    crud.repo.ensure()
+    before = crud.repo.head_revision()
+
+    def refused(refspec: bytes) -> None:
+        raise GitopsRefusedError("the remote refused the push")
+
+    with monkeypatch.context() as down:
+        down.setattr(crud.repo, "_push_refspec", refused)
+        with pytest.raises(GitopsRefusedError), _batch(crud, batched):
+            crud.put_many([("policies", "lost", {"type": "x"})], "t", "cfg: lost")
+
+    assert crud.repo.head_revision() == before
+    assert not (clone / ".git" / "dfe-unfinished-write").exists()
+    assert crud.list("policies") == []
 
 
 def test_a_killed_review_is_off_main_with_no_remote_to_say_so(tmp_path: Path):

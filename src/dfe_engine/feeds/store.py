@@ -8,10 +8,14 @@
 """Where the files of rule feeds are, and reading them from one revision."""
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import cache
 
 from pydantic import BaseModel
+from scalo.logger import logger
 
+from dfe_engine.derived_files import Unreadable
 from dfe_engine.feeds.models import (
     FETCH_RECORD,
     CatalogueItem,
@@ -52,18 +56,56 @@ def read[T: BaseModel](crud: GitCrud, cls_name: str, name: str, model: type[T]) 
         BrokenFileError: It doesn't read as one.
     """
     try:
-        doc = crud.get(cls_name, name)
-        found = model.model_validate(doc)
+        return _validated(cls_name, model, crud.get(cls_name, name))
     except STORED_YAML_ERRORS as exc:
         raise BrokenFileError(cls_name, name, str(exc)[:200]) from exc
+
+
+def _validated[T: BaseModel](cls_name: str, model: type[T], doc: dict) -> T:
+    found = model.model_validate(doc)
     # An emptied choice would read as one that overrules nothing, and run the rule again.
     if cls_name == CHOICES and not doc:
-        raise BrokenFileError(cls_name, name, "it is empty")
+        raise ValueError("it is empty")
     return found
 
 
+def _feed_file(_name: str, doc: dict) -> Feed:
+    return _validated(FEEDS, Feed, doc)
+
+
+def _group_file(_name: str, doc: dict) -> RuleGroup:
+    return _validated(GROUPS, RuleGroup, doc)
+
+
+def _choice_file(_name: str, doc: dict) -> RuleChoice:
+    return _validated(CHOICES, RuleChoice, doc)
+
+
+def _catalogue_file(name: str, doc: dict) -> CatalogueItem | FetchRecord:
+    model = FetchRecord if name.partition("/")[2] == FETCH_RECORD else CatalogueItem
+    return _validated(CATALOGUE, model, doc)
+
+
+@cache
+def log_skipped(name: str) -> None:
+    """Say once in this process that the file or branch *name* is skipped."""
+    logger.warning("Rule feeds skip a name they can't use", name=name)
+
+
 def listed(crud: GitCrud, cls_name: str) -> list[str]:
-    """The names of a class's files.
+    """The names of a class's files, without those :func:`listed_apart` sets aside.
+
+    Raises:
+        OSError: A directory of it is there and can't be listed.
+    """
+    return listed_apart(crud, cls_name)[0]
+
+
+def listed_apart(crud: GitCrud, cls_name: str) -> tuple[list[str], list[str]]:
+    """The names of a class's files, and apart from them those no file can be read by.
+
+    Returns:
+        The usable names, and each other file as printable ``kind/name``.
 
     Raises:
         OSError: A directory of it is there and can't be listed.
@@ -79,7 +121,18 @@ def listed(crud: GitCrud, cls_name: str) -> list[str]:
             crud.repo_path / crud.resource_class(cls_name).directory, onerror=unlistable
         ):
             pass
-        return crud.list(cls_name)
+        found = crud.list(cls_name)
+    usable: list[str] = []
+    skipped: list[str] = []
+    for name in found:
+        if crud.can_name(cls_name, name):
+            usable.append(name)
+            continue
+        # A file name that isn't UTF-8 carries surrogates, which no answer can send.
+        raw = f"{cls_name}/{name}".encode("utf-8", "surrogateescape")
+        skipped.append(raw.decode("utf-8", "backslashreplace"))
+        log_skipped(skipped[-1])
+    return usable, skipped
 
 
 def item_name(feed: str, item_id: str) -> str:
@@ -98,6 +151,7 @@ class FeedFiles:
         items: Each feed's catalogue, by item id.
         fetched: Each feed's fetch record.
         broken: Each file that can't be read, and why.
+        skipped: Each file whose name can't be used, so it counts for nothing.
     """
 
     feeds: dict[str, Feed] = field(default_factory=dict)
@@ -106,82 +160,108 @@ class FeedFiles:
     items: dict[str, dict[str, CatalogueItem]] = field(default_factory=dict)
     fetched: dict[str, FetchRecord] = field(default_factory=dict)
     broken: list[BrokenFileError] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
 
 
 def read_feed_files(crud: GitCrud) -> FeedFiles:
-    """Read every feed, group, choice and catalogue file."""
-    found = FeedFiles()
+    """Read every feed, group, choice and catalogue file.
 
-    def take[T: BaseModel](cls_name: str, name: str, model: type[T]) -> T | None:
-        try:
-            return read(crud, cls_name, name, model)
-        except BrokenFileError as exc:
-            found.broken.append(exc)
-            return None
+    The models are shared with every other reader, so no caller may change one.
+    """
+    return take_feed_files(crud)()
+
+
+def take_feed_files(crud: GitCrud) -> Callable[[], FeedFiles]:
+    """Copy the files of :func:`read_feed_files` now, and return what parses them.
+
+    Call what it returns outside :meth:`GitCrud.reading`, so no parse holds the tree.
+    """
+    skipped: list[str] = []
+
+    def take[T](cls_name: str, derive: Callable[[str, dict], T]):
+        names, unusable = listed_apart(crud, cls_name)
+        skipped.extend(unusable)
+        return crud.taken(cls_name, names, derive)
 
     with crud.reading():
-        for name in listed(crud, FEEDS):
-            if (feed := take(FEEDS, name, Feed)) is not None:
-                found.feeds[name] = feed
-        for name in listed(crud, GROUPS):
-            if (group := take(GROUPS, name, RuleGroup)) is not None:
-                found.groups[name] = group
-        for name in listed(crud, CHOICES):
+        feeds = take(FEEDS, _feed_file)
+        groups = take(GROUPS, _group_file)
+        choices = take(CHOICES, _choice_file)
+        catalogue = take(CATALOGUE, _catalogue_file)
+
+    def parse() -> FeedFiles:
+        found = FeedFiles(skipped=list(skipped))
+
+        def readable[T](cls_name: str, values: dict[str, T | Unreadable]):
+            for name, value in values.items():
+                if isinstance(value, Unreadable):
+                    found.broken.append(BrokenFileError(cls_name, name, value.reason))
+                else:
+                    yield name, value
+
+        found.feeds.update(readable(FEEDS, feeds()))
+        found.groups.update(readable(GROUPS, groups()))
+        for name, choice in readable(CHOICES, choices()):
             feed_name, _, item_id = name.partition("/")
-            if (choice := take(CHOICES, name, RuleChoice)) is not None:
-                found.choices[feed_name, item_id] = choice
-        for name in listed(crud, CATALOGUE):
+            found.choices[feed_name, item_id] = choice
+        for name, held in readable(CATALOGUE, catalogue()):
             feed_name, _, item_id = name.partition("/")
-            if item_id == FETCH_RECORD:
-                if (record := take(CATALOGUE, name, FetchRecord)) is not None:
-                    found.fetched[feed_name] = record
-            elif (item := take(CATALOGUE, name, CatalogueItem)) is not None:
-                if item.id != item_id:
-                    found.broken.append(
-                        BrokenFileError(CATALOGUE, name, f"it is the item {item.id!r}")
-                    )
-                    continue
-                found.items.setdefault(feed_name, {})[item_id] = item
-    return found
+            if isinstance(held, FetchRecord):
+                found.fetched[feed_name] = held
+            elif held.id != item_id:
+                reason = f"it is the item {held.id!r}"
+                found.broken.append(BrokenFileError(CATALOGUE, name, reason))
+            else:
+                found.items.setdefault(feed_name, {})[item_id] = held
+        return found
+
+    return parse
 
 
 RULES = "rules"
 
 
-def engine_rules(crud: GitCrud, feed: str) -> dict[str, str]:
-    """The rules the engine wrote from *feed*, each with its item. A file that can't be read is none."""
-    found: dict[str, str] = {}
-    with crud.reading():
-        for name in listed(crud, RULES):
-            try:
-                origin = feed_origin(crud.get(RULES, name))
-            except STORED_YAML_ERRORS:
-                continue
-            if origin is not None and origin["feed"] == feed:
-                found[name] = str(origin["item"])
-    return found
+def _rule_origin(_name: str, doc: dict) -> tuple[str, str] | None:
+    origin = feed_origin(doc)
+    return None if origin is None else (origin["feed"], str(origin["item"]))
 
 
-def running_rules(crud: GitCrud, feed: str) -> dict[str, str]:
-    """The rules of *feed* that a generated hunt runs for at least one org, with their items."""
-    running: set[str] = set()
+def _run_by(name: str, hunt: dict) -> frozenset[str]:
+    """The rules a stored hunt, where it is a generated one, runs for at least one org."""
+    if not is_generated_hunt(name, hunt):
+        return frozenset()
+    running = set()
+    for entry in rule_entries(hunt.get("rules")):
+        try:
+            orgs = orgs_of(hunt, entry)
+        except ValueError:
+            continue
+        if set(orgs.listed) - orgs.held:
+            running.add(entry["rule_name"])
+    return frozenset(running)
+
+
+def take_running_rules(crud: GitCrud, feed: str) -> Callable[[], dict[str, str]]:
+    """Copy the rules and hunts now, and return what works out which of *feed*'s run.
+
+    It gives each rule that a generated hunt runs for at least one org, with its item.
+    """
     with crud.reading():
-        written = engine_rules(crud, feed)
-        for name in listed(crud, HUNTS):
-            try:
-                hunt = crud.get(HUNTS, name)
-            except STORED_YAML_ERRORS:
-                continue
-            if not is_generated_hunt(name, hunt):
-                continue
-            for entry in rule_entries(hunt.get("rules")):
-                try:
-                    orgs = orgs_of(hunt, entry)
-                except ValueError:
-                    continue
-                if set(orgs.listed) - orgs.held:
-                    running.add(entry["rule_name"])
-    return {rule: item for rule, item in written.items() if rule in running}
+        rules = crud.taken(RULES, listed(crud, RULES), _rule_origin)
+        hunts = crud.taken(HUNTS, listed(crud, HUNTS), _run_by)
+
+    def work_out() -> dict[str, str]:
+        running: set[str] = set()
+        for held in hunts().values():
+            if not isinstance(held, Unreadable):
+                running |= held
+        return {
+            name: origin[1]
+            for name, origin in rules().items()
+            if isinstance(origin, tuple) and origin[0] == feed and name in running
+        }
+
+    return work_out
 
 
 def feed_item_names(crud: GitCrud, cls_name: str, feed: str) -> list[str]:

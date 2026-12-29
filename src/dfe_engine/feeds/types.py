@@ -190,3 +190,7 @@ class FeedType(Protocol):
     def bind(self, body: str, source: SourceView) -> Binding:
         """Bind an item's text to *source*."""
         ...
+
+    def for_pass(self) -> FeedType:
+        """Return the type to bind one pass with, which may resolve each source once."""
+        return self

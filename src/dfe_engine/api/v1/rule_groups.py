@@ -56,8 +56,8 @@ from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.feeds.change import Decision
 from dfe_engine.feeds.models import Feed, FeedName, OrgName, RuleGroup
-from dfe_engine.feeds.rule_pass import PassStoppedError
-from dfe_engine.feeds.states import HuntEntries, group_counts, hunt_entries, limit_of
+from dfe_engine.feeds.rule_pass import FeedsLoadingError, PassStoppedError
+from dfe_engine.feeds.states import HuntEntries, group_counts, limit_of, take_hunt_entries
 from dfe_engine.feeds.store import (
     CATALOGUE,
     FEEDS,
@@ -66,6 +66,7 @@ from dfe_engine.feeds.store import (
     FeedFiles,
     read,
     read_feed_files,
+    take_feed_files,
 )
 from dfe_engine.feeds.trial import TrialUnavailableError
 from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
@@ -171,12 +172,13 @@ def list_groups(
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _READ)
     with gc.reading():
-        found, entries = read_feed_files(gc), hunt_entries(gc)
+        feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
+    found, entries = feed_files(), hunt_files()
     rows = [
         _counted(name, _shown(group, orgs), found, entries)
         for name, group in sorted(visible_groups(found.groups, orgs).items())
     ]
-    return listed_page(rows, query, found.broken, f"{GROUPS}/", orgs=orgs)
+    return listed_page(rows, query, found, f"{GROUPS}/", orgs=orgs)
 
 
 @router.get(
@@ -201,7 +203,8 @@ def get_group(
     with gc.reading():
         group = _group(gc, name, orgs)
         etag = doc_etag(gc.get(GROUPS, name))
-        files, entries = read_feed_files(gc), hunt_entries(gc)
+        feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
+    files, entries = feed_files(), hunt_files()
     if orgs is not None and not orgs & set(group.orgs):
         raise ProblemError(404, f"There is no rule group {name!r}", code="not_found")
     if orgs is None:
@@ -334,11 +337,13 @@ def preview_group(body: RuleGroup, request: Request) -> RuleGroupPreview:
     gc = deploy_repo(request)
     with gc.reading():
         _require_feed(gc, body.feed)
-        files = read_feed_files(gc)
+        feed_files = take_feed_files(gc)
+    files = feed_files()
     held = files.items.get(body.feed, {})
     others = {feed: items for feed, items in files.items.items() if feed != body.feed}
-    unread = sorted(e.path for e in files.broken if e.path.startswith(f"{CATALOGUE}/"))
-    # A file that can't be read is in unreachable, not missing from the feed.
+    left = [*(e.path for e in files.broken), *files.skipped]
+    unread = sorted(path for path in left if path.startswith(f"{CATALOGUE}/"))
+    # A file that is left out is in unreachable, not missing from the feed.
     broken_ids = {
         path.rsplit("/", 1)[-1] for path in unread if path.startswith(f"{CATALOGUE}/{body.feed}/")
     }
@@ -395,7 +400,8 @@ def _described(decision: Decision, files: FeedFiles) -> RuleDecision:
         503: {
             "description": (
                 "No deploy repo, or this engine runs no feeds pass (code not_configured), or "
-                "ClickHouse can't be reached to count (code clickhouse_unreachable)"
+                "ClickHouse can't be reached to count (code clickhouse_unreachable), or the "
+                "rules are still loading after a restart (code feeds_loading, with Retry-After)"
             )
         },
     },
@@ -412,6 +418,9 @@ def list_rule_decisions(
     orgs = visible_orgs(request, user, _READ)
     try:
         found = rule_pass.decisions()
+    except FeedsLoadingError as exc:
+        headers = {"Retry-After": str(exc.retry_after_seconds)}
+        raise ProblemError(503, str(exc), code="feeds_loading", headers=headers) from exc
     except PassStoppedError as exc:
         raise unreadable(exc, orgs) from exc
     except TrialUnavailableError as exc:

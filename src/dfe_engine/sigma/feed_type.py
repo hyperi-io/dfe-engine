@@ -11,10 +11,11 @@ An item is one rule, its text as upstream wrote it. A group matches on the rule'
 ``product``, ``category``, ``service``, ``level`` and ``status``.
 """
 
+import copy
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
-from typing import Any
+from typing import Any, Self
 
 import yaml
 from sigma.collection import SigmaCollection, deep_dict_update
@@ -36,6 +37,7 @@ from dfe_engine.fieldmap.registry import FieldMapError, FieldMapRegistry
 from dfe_engine.sigma.convert import NoReadableFieldError, convert_detection_to_where
 from dfe_engine.sigma.log_source import UnboundLogSourceError
 from dfe_engine.sigma.naming import UnknownMappingError, lower_logsource
+from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import rule_fields, serves
 from dfe_engine.source.models import Source
 
@@ -67,6 +69,14 @@ class SigmaFeedType:
         """Keep where the field maps and the deployment's naming standard are read from."""
         self._field_maps = field_maps
         self._default_standard = default_standard
+        # By source and standard, in a copy for one pass only: a map may change later.
+        self._resolved: dict[tuple[str, str], RuleFields] | None = None
+
+    def for_pass(self) -> Self:
+        """Return a copy that resolves each source's fields once."""
+        held = copy.copy(self)
+        held._resolved = {}
+        return held
 
     def parse(self, path: str, text: str) -> list[Item]:
         """Return each rule of one file. A file of anything else has none.
@@ -112,12 +122,7 @@ class SigmaFeedType:
         if field_maps is None:
             return Waiting("the field maps aren't loaded")
         try:
-            fields = rule_fields(
-                model,
-                column_types=source.column_types,
-                field_maps=field_maps,
-                default_standard=standard,
-            )
+            fields = self._fields(model, source, field_maps, standard)
             converted = convert_detection_to_where(rule, fields)
         except (
             UnboundLogSourceError,
@@ -134,6 +139,20 @@ class SigmaFeedType:
             fields.columns_behind(field["text"] for field in converted.bound_condition["fields"]),
             tuple(converted.missing),
         )
+
+    def _fields(
+        self, model: Source, source: SourceView, field_maps: FieldMapRegistry, standard: str
+    ) -> RuleFields:
+        """:func:`rule_fields` of *source*, kept where this copy is for one pass."""
+        kept = {} if self._resolved is None else self._resolved
+        if (found := kept.get((source.name, standard))) is None:
+            found = kept[source.name, standard] = rule_fields(
+                model,
+                column_types=source.column_types,
+                field_maps=field_maps,
+                default_standard=standard,
+            )
+        return found
 
 
 def _with_requirement(error: Exception, rule: Mapping[str, Any]) -> str:

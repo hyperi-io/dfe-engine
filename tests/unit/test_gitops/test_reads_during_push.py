@@ -14,6 +14,7 @@ drop the commit.
 """
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dulwich import porcelain
@@ -61,6 +62,34 @@ class _ParkedPush:
             self.parked.set()
             assert self.release.wait(timeout=_JOIN_SECONDS * 3)
         self._real(refspec)
+
+
+def test_a_file_is_parsed_once_and_holds_up_no_read_or_write(tmp_path: Path) -> None:
+    remote, branch = _remote(tmp_path)
+    crud = _clone(tmp_path, "a", remote, branch)
+    crud.put("sources", "syslog", {"source": "syslog"}, "kaz")
+    inside, let_go = threading.Event(), threading.Event()
+    parsed: list[str] = []
+
+    def derive(name: str, doc: dict) -> str:
+        parsed.append(name)
+        inside.set()
+        assert let_go.wait(60)
+        return doc["source"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        try:
+            first = pool.submit(crud.derived, "sources", ["syslog"], derive)
+            assert inside.wait(60)
+            pool.submit(crud.put, "sources", "wef", {"source": "wef"}, "kaz").result(60)
+            listed = pool.submit(crud.list, "sources").result(60)
+            second = pool.submit(crud.derived, "sources", ["syslog"], derive)
+        finally:
+            let_go.set()
+
+    assert listed == ["syslog", "wef"]
+    assert first.result() == second.result() == {"syslog": "syslog"}
+    assert parsed == ["syslog"]
 
 
 def test_a_read_carries_on_while_a_push_is_in_flight(tmp_path: Path, monkeypatch) -> None:

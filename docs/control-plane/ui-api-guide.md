@@ -80,6 +80,7 @@ interface FieldError {
 | 413 | `payload_too_large` | Request body over the size limit |
 | 422 | `validation_error` | Request body validation failed |
 | 500 | `internal_error` | Unexpected server error |
+| 503 | `feeds_loading` | `/rule-decisions` while the rules load after a restart. Retry after `Retry-After` seconds |
 | 503 | `not_configured` | Required backend not available |
 
 A 413 means the body is over `api.max_request_body_bytes` (4 MiB, `DFE_ENGINE_API_MAX_REQUEST_BODY_BYTES`), or over a file upload's limit.
@@ -210,12 +211,15 @@ A raw query needs `raw_query:execute`, which only `admin` holds.
 
 | Path | Method | Purpose |
 |---|---|---|
-| `/feeds`, `/feeds/{feed}` | GET, PUT, DELETE | The feeds and what each last fetched |
+| `/feeds` | GET | The feeds and what each last fetched |
+| `/feeds/{feed}` | GET, PUT, DELETE | One feed |
 | `/feeds/{feed}/sync` | POST | Fetch a feed now |
 | `/feeds/{feed}/items` | GET | The catalogue a feed brought |
 | `/feeds/{feed}/items/{item}` | GET | One item, with its text and where it runs |
 | `/feeds/{feed}/items/{item}/choice` | GET, PUT, DELETE | Overrule the engine for one item |
-| `/rule-groups`, `/rule-groups/preview` | GET, PUT, DELETE, POST | Which items run for which orgs, and how many do |
+| `/rule-groups` | GET | Which items run for which orgs, and how many do |
+| `/rule-groups/{name}` | GET, PUT, DELETE | One group |
+| `/rule-groups/preview` | POST | The items a group would ask for, writing nothing |
 | `/rule-decisions` | GET | What waits on a person |
 
 [Rule feeds and rule groups](../data-plane/sigma.md) says how they work.

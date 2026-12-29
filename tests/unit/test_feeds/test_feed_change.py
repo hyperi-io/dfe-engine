@@ -168,6 +168,56 @@ def test_a_source_removed_takes_its_rules_and_hunt():
     assert list(world.rules) == [rule_name("wef", "core", "one")]
 
 
+def test_the_test_world_settles_however_many_sources_it_counts():
+    world = World()
+    world.sources = {name: source(name=name) for name in (f"s{at}" for at in range(25))}
+
+    world.settle()
+
+    assert len(world.hunts) == 25
+
+
+def test_an_item_asked_for_with_no_source_to_take_it_is_said_to_wait():
+    world = World()
+    world.sources = {}
+
+    change = world.settle()
+
+    [decision] = change.decisions
+    said = (decision.state, decision.feed, decision.item, decision.source)
+    assert said == ("waiting", "core", "one", "")
+    assert "no source" in decision.detail
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["left_out_of_the_sources", "among_them"])
+@pytest.mark.parametrize("runs", [False, True], ids=["no_rule_yet", "rule_runs"])
+def test_an_item_whose_only_source_is_blocked_is_not_said_to_have_none(runs: bool, listed: bool):
+    world = World()
+    if runs:
+        world.settle()
+    world.blocked = {"wef": "its hunt can't be written"}
+    if not listed:
+        world.sources = {}
+
+    change = world.settle()
+
+    assert change.decisions == []
+    assert bool(world.rules) is runs
+
+
+def test_an_unedited_rule_says_what_its_body_says():
+    world = World()
+    world.set_item(title="Body", level="high", author="Us", tags=["attack.t1105"])
+    stored = {"title": "Stored", "level": "low", "author": "Them", "tags": ["attack.t1059"]}
+    world.items["core"]["one"] = world.items["core"]["one"].model_copy(update=stored)
+
+    world.settle()
+
+    rule = world.rule()
+    said = (rule["name"], rule["severity"], rule["origin"]["author"], rule["origin"]["tags"])
+    assert said == ("Body", "high", "Us", ["attack.t1105"])
+
+
 def test_an_org_with_no_events_a_day_old_waits():
     world = World()
     world.sources["wef"] = source(ready="acme")
@@ -438,6 +488,7 @@ def test_an_item_that_cannot_bind_any_more_runs_the_old_while_it_can(change_it, 
             lambda w: w.choose(sources={"wef": {"acme": {"stop": True}}}), ["beta"], id="a_stop"
         ),
         pytest.param(lambda w: w.groups.clear(), [], id="group_gone"),
+        pytest.param(lambda w: w.sources.clear(), [], id="sources_gone"),
         pytest.param(
             lambda w: w.groups.update(g=RuleGroup(feed="core", match={}, orgs=["beta"])),
             ["beta"],

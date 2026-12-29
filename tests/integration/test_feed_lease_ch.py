@@ -13,13 +13,15 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import clickhouse_connect
 import pytest
 
-from dfe_engine.feeds.lease import clickhouse_lease
+from dfe_engine.feeds.lease import Held, clickhouse_lease
 from dfe_engine.feeds.rule_pass import PassState
 from dfe_engine.schema.plan import LOCK_ID, render_one
 from tests.support.deploy_remote import remote_files
@@ -50,21 +52,38 @@ def _lease(client, database: str, name: str, seconds: int):
     return clickhouse_lease(client, data_database=database, name=name, seconds=seconds)
 
 
+@contextmanager
+def _taken(client, database: str, name: str, seconds: int) -> Generator[Held]:
+    """The lease, asked for again while a slow claim is given up."""
+    until = time.monotonic() + 60
+    while True:
+        with _lease(client, database, name, seconds) as held:
+            if held is not None:
+                yield held
+                return
+        assert time.monotonic() < until, f"the lease {name} was never free"
+        time.sleep(0.5)
+
+
 def test_a_lease_has_one_holder_and_is_free_once_left(ch_client, lease_database):
-    with _lease(ch_client, lease_database, "one", 30) as first:
+    with _taken(ch_client, lease_database, "one", 30):
         with _lease(ch_client, lease_database, "one", 30) as second:
-            assert (first is not None, second) == (True, None)
-        with _lease(ch_client, lease_database, "other", 30) as other:
-            assert other is not None
-    with _lease(ch_client, lease_database, "one", 30) as after:
-        assert after is not None
+            assert second is None
+        with _taken(ch_client, lease_database, "other", 30):
+            pass
+    with _taken(ch_client, lease_database, "one", 30):
+        pass
 
 
 def test_a_held_lease_is_renewed_past_its_own_length(ch_client, lease_database):
-    with _lease(ch_client, lease_database, "long", 3) as held:
-        time.sleep(7)
-        with _lease(ch_client, lease_database, "long", 3) as second:
-            assert second is None
+    seconds = 9
+    with _taken(ch_client, lease_database, "long", seconds) as held:
+        # Asked all the way past the length, so no lapse between renewals goes unseen.
+        until = time.monotonic() + seconds * 1.5
+        while time.monotonic() < until:
+            with _lease(ch_client, lease_database, "long", seconds) as second:
+                assert second is None
+            time.sleep(0.5)
         held.check()
 
 
@@ -72,7 +91,8 @@ def test_a_held_lease_is_renewed_past_its_own_length(ch_client, lease_database):
 def test_a_pass_killed_part_way_is_finished_once_its_lease_runs_out(
     tmp_path: Path, ch_params, ch_client, lease_database: str, point: str
 ):
-    seconds = 6
+    # Long enough that no host lets it run out between the kill and the first look.
+    seconds = 30
     Lab(tmp_path).seed()
     command = [sys.executable, "-m", "tests.support.killed_pass", str(tmp_path)]
     killed = subprocess.run(
@@ -90,12 +110,18 @@ def test_a_pass_killed_part_way_is_finished_once_its_lease_runs_out(
     restarted.crud.repo.recover_unfinished()
     restarted.lease = lambda name: _lease(ch_client, lease_database, name, seconds)
 
+    restarted.counter.matches = {("x", "beta"): 4210}
+
     while_held = restarted.pass_.run()
-    time.sleep(seconds + 1)
-    finished = restarted.pass_.run()
+    finished = while_held
+    until = time.monotonic() + seconds * 3
+    while finished.state is PassState.BUSY and time.monotonic() < until:
+        time.sleep(1)
+        finished = restarted.pass_.run()
 
     assert while_held.state is PassState.BUSY, while_held.detail
     assert finished.state is PassState.DONE, finished.detail
     assert "config/hunts/feeds_wef.yaml" in remote_files(restarted.remote, _OUTPUTS)
     assert len(remote_files(restarted.remote, _OUTPUTS)) == 2
+    assert restarted.held_orgs() == ["beta"]
     assert restarted.pass_.run().state is PassState.SKIPPED

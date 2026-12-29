@@ -20,14 +20,16 @@ every doc-level operation keeps working against the manifest unchanged.
 """
 
 import builtins
-from collections.abc import Callable, Collection, Generator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from scalo.logger import logger
 
+from dfe_engine.derived_files import DerivedFiles, Unreadable
 from dfe_engine.gitops.repo import (
     GitopsFileExistsError,
     GitopsHeadMovedError,
@@ -35,9 +37,20 @@ from dfe_engine.gitops.repo import (
     GitopsRepo,
     PublishResult,
 )
-from dfe_engine.yaml_utils import yaml_dump_string, yaml_load_scoped, yaml_load_string
+from dfe_engine.yaml_utils import (
+    STORED_YAML_ERRORS,
+    yaml_dump_string,
+    yaml_load_bytes,
+    yaml_load_scoped,
+    yaml_load_string,
+)
 
-from .commit_policy import validate_name, validate_resource_path, with_actor
+from .commit_policy import (
+    ResourceNameError,
+    validate_name,
+    validate_resource_path,
+    with_actor,
+)
 from .registry import ResourceClass, ResourceClassRegistry, default_registry
 
 _MISSING = object()
@@ -180,6 +193,7 @@ class GitCrud:
     ) -> None:
         self._repo = repo
         self._registry = registry or default_registry()
+        self._derived = DerivedFiles()
         if repo.held:
             return
         try:
@@ -222,6 +236,14 @@ class GitCrud:
             validate_resource_path(name)
         else:
             validate_name(name)
+
+    def can_name(self, cls_name: str, name: str) -> bool:
+        """Whether a file of the class can be read and written by *name*."""
+        try:
+            self._check_name(self._cls(cls_name), name)
+        except ResourceNameError:
+            return False
+        return True
 
     def _rel(self, cls: ResourceClass, name: str) -> str:
         # Single chokepoint for every read/write path: the name must be safe to
@@ -389,6 +411,73 @@ class GitCrud:
         if not isinstance(doc, dict):
             raise UnreadableResourceError(f"{rel} is not a YAML mapping")
         return doc
+
+    def derived[T](
+        self, cls_name: str, names: Iterable[str], derive: Callable[[str, dict], T]
+    ) -> dict[str, T | Unreadable]:
+        """Return *derive* of each named resource's doc, parsed only where its bytes changed.
+
+        It parses outside the tree lock, unless the caller holds :meth:`reading`.
+
+        Args:
+            cls_name: The resource class.
+            names: Every name *derive* is asked about, as :meth:`list` gives them.
+            derive: A module-level function, which is what its results are kept under.
+                Every caller shares a result, so it must be one none of them changes.
+
+        Returns:
+            By name, what *derive* made of the doc, or :class:`Unreadable` where the file
+            doesn't read, or *derive* raised one of ``STORED_YAML_ERRORS``.
+        """
+        return self.taken(cls_name, names, derive)()
+
+    def taken[T](
+        self, cls_name: str, names: Iterable[str], derive: Callable[[str, dict], T]
+    ) -> Callable[[], dict[str, T | Unreadable]]:
+        """Copy each named resource's bytes now, and return what gives :meth:`derived` of them.
+
+        Call it inside one :meth:`reading` block to copy several classes from one revision,
+        and call what it returns after the block, so no parse holds the tree.
+        """
+        cls = self._cls(cls_name)
+
+        def from_bytes(name: str, raw: bytes) -> T | Unreadable:
+            rel = self._rel(cls, name)
+            try:
+                doc = yaml_load_bytes(raw, str(self._repo.path / rel)) or {}
+                if not isinstance(doc, dict):
+                    raise UnreadableResourceError(f"{rel} is not a YAML mapping")
+                return derive(name, doc)
+            except STORED_YAML_ERRORS as exc:
+                return Unreadable(str(exc)[:200])
+
+        with self.reading():
+            contents = builtins.list(self._contents(cls, names))
+        return lambda: self._derived.values((cls_name, derive), contents, from_bytes)
+
+    def _contents(
+        self, cls: ResourceClass, names: Iterable[str]
+    ) -> Generator[tuple[str, bytes | Unreadable]]:
+        """Each named resource's bytes. Caller holds the guard."""
+        root = self._repo.path.resolve()
+        inside: dict[Path, bool] = {}
+        for name in names:
+            rel = self._rel(cls, name)
+            path = self._repo.path / rel
+            folder = path.parent
+            if folder not in inside:
+                inside[folder] = folder.resolve().is_relative_to(root)
+            try:
+                # _readable resolves every part of a path, too slow for thousands of files.
+                plain = inside[folder] and S_ISREG(path.lstat().st_mode)
+                if not plain and not self._readable(path):
+                    yield name, Unreadable(f"{rel} is a link out of the deploy repo")
+                    continue
+                raw = path.read_bytes()
+            except OSError:
+                yield name, Unreadable(f"{rel} can't be read")
+                continue
+            yield name, raw
 
     def get_remote(self, cls_name: str, name: str) -> dict:
         """Read a resource's YAML doc as the REMOTE deploy repo holds it right now.

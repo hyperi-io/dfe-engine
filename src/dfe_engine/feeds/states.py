@@ -7,17 +7,18 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Read from the generated hunts alone, so nothing is bound or counted."""
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
+from dfe_engine.derived_files import Unreadable
 from dfe_engine.feeds.change import is_hunt_whole, rule_name
 from dfe_engine.feeds.models import RuleGroup
 from dfe_engine.feeds.store import HUNTS, FeedFiles, listed
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.hunts.customers import ORG_LISTS, hunt_tenant_ids
 from dfe_engine.hunts.rule_names import GENERATED_HUNT_PREFIX, is_generated_hunt
-from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 RUNNING = "running"
 PAUSED = "paused"
@@ -71,28 +72,40 @@ def _why_paused(hunt: dict[str, Any]) -> str:
     return "an org the source's hunt names has no tenant ids" if unresolved else ""
 
 
-def hunt_entries(crud: GitCrud) -> dict[str, dict[str, dict[str, Any]]]:
-    """Return each source's hunted rules by name, each with its ``orgs`` and why it's ``paused``.
+def _frozen(value: Any) -> Any:
+    """*value* with its mappings and lists made read-only."""
+    if isinstance(value, dict):
+        return MappingProxyType({key: _frozen(held) for key, held in value.items()})
+    if isinstance(value, list):
+        return tuple(map(_frozen, value))
+    return value
 
-    A hunt that can't be read is left out.
+
+def _entries(name: str, hunt: dict) -> Mapping[str, Mapping[str, Any]] | None:
+    if not (is_generated_hunt(name, hunt) and is_hunt_whole(hunt)):
+        return None
+    paused = _why_paused(hunt)
+    found = {}
+    for entry in hunt["rules"]:
+        orgs = frozenset(hunt[ORG_LISTS][entry["orgs"]])
+        found[entry["rule_name"]] = _frozen(entry | {"orgs": orgs, "paused": paused})
+    return MappingProxyType(found)
+
+
+def take_hunt_entries(crud: GitCrud) -> Callable[[], HuntEntries]:
+    """Copy the generated hunts now, and return what parses them.
+
+    It gives each source's hunted rules by name, each with its ``orgs`` and why it's
+    ``paused``. A hunt that can't be read is left out.
     """
-    found: dict[str, dict[str, dict[str, Any]]] = {}
     with crud.reading():
-        for name in listed(crud, HUNTS):
-            if not name.startswith(GENERATED_HUNT_PREFIX):
-                continue
-            try:
-                hunt = crud.get(HUNTS, name)
-            except STORED_YAML_ERRORS:
-                continue
-            if is_generated_hunt(name, hunt) and is_hunt_whole(hunt):
-                paused = _why_paused(hunt)
-                found[name.removeprefix(GENERATED_HUNT_PREFIX)] = {
-                    entry["rule_name"]: entry
-                    | {"orgs": set(hunt[ORG_LISTS][entry["orgs"]]), "paused": paused}
-                    for entry in hunt["rules"]
-                }
-    return found
+        names = [n for n in listed(crud, HUNTS) if n.startswith(GENERATED_HUNT_PREFIX)]
+        hunts = crud.taken(HUNTS, names, _entries)
+    return lambda: {
+        name.removeprefix(GENERATED_HUNT_PREFIX): rules
+        for name, rules in hunts().items()
+        if rules is not None and not isinstance(rules, Unreadable)
+    }
 
 
 def limit_of(files: FeedFiles, feed: str, item: str, source: str, org: str) -> int:

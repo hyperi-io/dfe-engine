@@ -1,5 +1,9 @@
 """Tests for FieldMapRegistry -- CRUD, listing, and the shipped base."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait
+from pathlib import Path
+
 import pytest
 
 from dfe_engine.fieldmap.models import FieldMap
@@ -350,21 +354,122 @@ class TestMultiStandard:
         assert specific.mappings["User"] == "account_name"
 
 
-def test_a_map_changed_on_disk_tells_the_listeners_once(tmp_path):
-    registry = FieldMapRegistry(tmp_path, refresh_interval=0, shipped_directory=tmp_path / "none")
+@pytest.mark.parametrize(
+    ("operator", "file"),
+    [
+        pytest.param("own", "own/acme/_default.yaml", id="operators"),
+        pytest.param("own", "own/acme/windows.yml", id="operators_yml"),
+        pytest.param("own", "shipped/acme/_default.yaml", id="shipped"),
+        pytest.param("", "shipped/acme/_default.yaml", id="shipped_with_no_operator"),
+    ],
+)
+def test_a_map_changed_on_disk_tells_the_listeners_once(tmp_path, operator, file):
+    registry = FieldMapRegistry(
+        tmp_path / operator if operator else "",
+        refresh_interval=0,
+        shipped_directory=tmp_path / "shipped",
+    )
     seen: list[str] = []
     registry.on_change(lambda: seen.append("changed"))
     assert registry.check_for_change() is False
 
     # A standard no listener could have named in advance, added as a file.
-    yaml_dump(
-        {"standard": "acme", "mappings": {"who": "user_name"}}, tmp_path / "acme" / "_default.yaml"
-    )
-    present(registry._store).refresh()
+    yaml_dump({"standard": "acme", "mappings": {"who": "user_name"}}, tmp_path / file)
 
     assert registry.check_for_change() is True
     assert registry.check_for_change() is False
     assert seen == ["changed"]
+    source = None if Path(file).stem == "_default" else Path(file).stem
+    assert registry.get_map("acme", source).mappings == {"who": "user_name"}
+    registry.close()
+
+
+def test_a_shipped_map_is_watched_with_no_operator_directory(tmp_path):
+    shipped = tmp_path / "shipped" / "acme" / "_default.yaml"
+    yaml_dump({"standard": "acme", "mappings": {}}, shipped)
+    registry = FieldMapRegistry("", refresh_interval=1, shipped_directory=tmp_path / "shipped")
+    heard = threading.Event()
+    registry.on_change(heard.set)
+
+    yaml_dump({"standard": "acme", "mappings": {"who": "user_name"}}, shipped)
+
+    assert heard.wait(60)
+    registry.close()
+
+
+def test_a_look_returns_only_after_another_has_told_the_listeners(tmp_path):
+    registry = FieldMapRegistry(tmp_path, refresh_interval=0, shipped_directory=tmp_path / "none")
+    inside, let_go = threading.Event(), threading.Event()
+
+    def listener() -> None:
+        inside.set()
+        let_go.wait(60)
+
+    registry.on_change(listener)
+    yaml_dump({"standard": "acme", "mappings": {}}, tmp_path / "acme" / "_default.yaml")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            watcher = pool.submit(registry.check_for_change)
+            assert inside.wait(60)
+            # What a write does once its file is down, which the watcher has just seen.
+            writer = pool.submit(registry.check_for_change)
+            returned, _ = wait([writer], timeout=0.5)
+        finally:
+            let_go.set()
+
+    assert not returned
+    assert (watcher.result(), writer.result()) == (True, False)
+    registry.close()
+
+
+def test_a_write_succeeds_beside_a_map_with_keys_of_two_types(tmp_path):
+    registry = FieldMapRegistry(tmp_path, refresh_interval=0, shipped_directory=tmp_path / "none")
+    seen: list[str] = []
+    registry.on_change(lambda: seen.append("changed"))
+    odd = tmp_path / "acme" / "odd.yaml"
+    odd.parent.mkdir(parents=True)
+    odd.write_text("standard: acme\nmappings: {4688: a, User: b}\n", encoding="utf-8")
+
+    registry.save_map(FieldMap(standard="acme", mappings={"who": "user_name"}))
+
+    assert seen == ["changed"]
+    registry.close()
+
+
+def test_a_shipped_file_is_parsed_again_only_when_its_bytes_change(tmp_path):
+    shipped = tmp_path / "shipped" / "acme" / "_default.yaml"
+    shipped.parent.mkdir(parents=True)
+    text = "standard: acme\nmappings: {who: user_name}\nsigma: {windows: [{fields: {a: b}}]}\n"
+    shipped.write_text(text, encoding="utf-8")
+    registry = FieldMapRegistry("", shipped_directory=tmp_path / "shipped")
+
+    parsed = registry._in_force("acme")
+    registry.get_map("acme").mappings.clear()
+    present(registry.document("acme")).clear()
+    registry.rule_steps("acme")["windows"].clear()
+
+    assert registry._in_force("acme") is parsed
+    assert registry.get_map("acme").mappings == {"who": "user_name"}
+    assert present(registry.document("acme"))["mappings"] == {"who": "user_name"}
+    assert len(registry.rule_steps("acme")["windows"]) == 1
+
+    shipped.write_text(text.replace("user_name", "host_name"), encoding="utf-8")
+
+    assert registry.get_map("acme").mappings == {"who": "host_name"}
+    assert present(registry.document("acme"))["mappings"] == {"who": "host_name"}
+
+
+def test_a_write_tells_the_listeners_before_it_returns(tmp_path):
+    registry = FieldMapRegistry(tmp_path, refresh_interval=0, shipped_directory=tmp_path / "none")
+    seen: list[str] = []
+    registry.on_change(lambda: seen.append("changed"))
+
+    registry.save_map(FieldMap(standard="acme", mappings={"who": "user_name"}))
+    assert seen == ["changed"]
+
+    registry.delete_map("acme")
+    assert seen == ["changed", "changed"]
     registry.close()
 
 

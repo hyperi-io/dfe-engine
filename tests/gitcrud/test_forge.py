@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 from scalo.crypto import CryptoProfile, TlsException
@@ -191,13 +191,24 @@ class TestGitLab:
 _BRANCH = "dfe/governance/gov_settings-hunts/abc"
 _OPEN_PR = {
     "number": 7,
+    "state": "open",
     "html_url": "http://forge/pr/7",
     "head": {"ref": _BRANCH, "repo_id": 1},
     "base": {"ref": "main", "repo_id": 1},
 }
 _OTHER_PR = _OPEN_PR | {"html_url": "http://forge/pr/6", "head": {"ref": "other", "repo_id": 1}}
 _FORK_PR = _OPEN_PR | {"html_url": "http://forge/pr/8", "head": {"ref": _BRANCH, "repo_id": 2}}
-_OPEN_MR = {"iid": 3, "web_url": "http://gl/mr/3", "source_project_id": 1, "target_project_id": 1}
+_OPEN_MR = {
+    "iid": 3,
+    "state": "opened",
+    "web_url": "http://gl/mr/3",
+    "source_project_id": 1,
+    "target_project_id": 1,
+}
+_SHUT_PR = _OPEN_PR | {"number": 2, "state": "closed", "html_url": "http://forge/pr/2"}
+_LOCKED_MR = _OPEN_MR | {"state": "locked"}
+_SHUT_MR = _OPEN_MR | {"iid": 2, "state": "closed", "web_url": "http://gl/mr/2"}
+_MERGED_MR = _SHUT_MR | {"state": "merged"}
 _FORK_MR = _OPEN_MR | {"source_project_id": 2}
 _FORGEJO_PATH = "/api/v1/repos/acme/deploy/pulls?state=open&sort=recentupdate&limit=50&page=1"
 
@@ -262,6 +273,86 @@ class TestFindOpenPullRequest:
         finally:
             srv.stop()
 
+    @pytest.mark.parametrize(
+        ("forge_cls", "held", "number", "closed"),
+        [
+            pytest.param(ForgejoForge, [_OPEN_PR], 7, False, id="forgejo_open"),
+            pytest.param(ForgejoForge, [_SHUT_PR], 2, True, id="forgejo_closed"),
+            pytest.param(ForgejoForge, [_SHUT_PR, _OPEN_PR], 7, False, id="forgejo_opened_again"),
+            pytest.param(
+                ForgejoForge,
+                [_SHUT_PR | {"number": 9}, _OPEN_PR],
+                9,
+                True,
+                id="forgejo_newest_is_closed",
+            ),
+            pytest.param(ForgejoForge, [], None, False, id="forgejo_none"),
+            pytest.param(GitHubForge, [_OPEN_PR], 7, False, id="github_open"),
+            pytest.param(GitHubForge, [_SHUT_PR], 2, True, id="github_closed"),
+            pytest.param(GitHubForge, [_SHUT_PR, _OPEN_PR], 7, False, id="github_opened_again"),
+            pytest.param(
+                GitHubForge,
+                [_OPEN_PR, _SHUT_PR | {"number": 9}],
+                9,
+                True,
+                id="github_newest_is_closed",
+            ),
+            pytest.param(GitHubForge, [], None, False, id="github_none"),
+            pytest.param(GitLabForge, [_OPEN_MR], 3, False, id="gitlab_open"),
+            pytest.param(GitLabForge, [_LOCKED_MR], 3, False, id="gitlab_merging"),
+            pytest.param(GitLabForge, [_SHUT_MR], 2, True, id="gitlab_closed"),
+            pytest.param(GitLabForge, [_MERGED_MR], 2, True, id="gitlab_merged"),
+            pytest.param(GitLabForge, [_SHUT_MR, _OPEN_MR], 3, False, id="gitlab_opened_again"),
+            pytest.param(
+                GitLabForge,
+                [_OPEN_MR, _SHUT_MR | {"iid": 9}],
+                9,
+                True,
+                id="gitlab_newest_is_closed",
+            ),
+            pytest.param(GitLabForge, [], None, False, id="gitlab_none"),
+        ],
+    )
+    def test_finds_the_open_one_and_else_a_closed_one(self, forge_cls, held, number, closed):
+        def answer(path: str, headers: dict) -> list | dict:
+            if path.endswith(f"/pulls/main/{quote(_BRANCH, safe='')}"):
+                return held[0]
+            asked = parse_qs(urlsplit(path).query)
+            state = asked.get("state", ["open"])[0]
+            if asked.get("page", ["1"]) != ["1"]:
+                return []
+            return [pr for pr in held if state in ("all", pr["state"])]
+
+        # Forgejo answers 404 for a branch pair that never had a pull request.
+        missing = forge_cls is ForgejoForge and not held
+        srv = _start_server(status=404 if missing else 200, response=answer if held else [])
+        try:
+            forge = forge_cls(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
+            found = forge.find_pull_request(head=_BRANCH, base="main")
+        finally:
+            srv.stop()
+
+        assert (found and found.number) == number
+        assert bool(found and found.closed) is closed
+
+    def test_a_long_history_of_other_pull_requests_is_not_read(self):
+        others = _pages(*[[_OTHER_PR | {"state": "closed"}]] * 200)
+
+        def answer(path: str, headers: dict) -> list | dict:
+            if "/pulls/main/" in path:
+                return _SHUT_PR
+            return [] if "state=open" in path else others(path, headers)
+
+        srv = _start_server(status=200, response=answer)
+        try:
+            forge = ForgejoForge(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
+            found = forge.find_pull_request(head=_BRANCH, base="main")
+            assert found
+            assert found.closed
+            assert len(srv.captured.paths) == 2
+        finally:
+            srv.stop()
+
     def test_forgejo_reads_on_to_a_later_page(self):
         srv = _start_server(status=200, response=_pages([_OTHER_PR], [_FORK_PR], [_OPEN_PR]))
         try:
@@ -287,14 +378,28 @@ class TestFindOpenPullRequest:
         finally:
             srv.stop()
 
-    def test_the_time_limit_covers_the_whole_lookup_and_not_one_request(self, monkeypatch):
+    @pytest.mark.parametrize(
+        ("own", "left"),
+        [
+            pytest.param(0.5, None, id="its_own"),
+            pytest.param(60, 0.5, id="what_the_caller_has_left"),
+            pytest.param(60, 0, id="none_left"),
+        ],
+    )
+    def test_the_time_limit_covers_the_whole_lookup_and_not_one_request(
+        self, monkeypatch, own: float, left: float | None
+    ):
         # A list that never ends: each page is answered at once, the lookup never is.
-        monkeypatch.setattr(forge_module, "_LOOKUP_TIMEOUT_SECONDS", 0.5)
-        srv = _start_server(status=200, response=[_OTHER_PR])
+        monkeypatch.setattr(forge_module, "_LOOKUP_TIMEOUT_SECONDS", own)
+
+        def answer(path: str, headers: dict) -> list | dict:
+            return _SHUT_PR if "/pulls/main/" in path else [_OTHER_PR]
+
+        srv = _start_server(status=200, response=answer)
         try:
             forge = ForgejoForge(api_base=srv.base_url, owner="acme", repo="deploy", token="TKN")
             with pytest.raises(ForgeError, match="timed out"):
-                forge.find_open_pull_request(head=_BRANCH, base="main")
+                forge.find_pull_request(head=_BRANCH, base="main", seconds=left)
         finally:
             srv.stop()
 

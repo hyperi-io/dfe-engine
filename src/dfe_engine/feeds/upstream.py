@@ -28,7 +28,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import SplitResult, urljoin, urlsplit
 
 from scalo.http import AsyncHttpClient
 
@@ -51,6 +51,7 @@ _RULE_KEYS = frozenset({"title", "id", "logsource", "detection", "correlation"})
 _IDLE_SECONDS = 30
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _MOST_REDIRECTS = 5
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 # Characters JSON leaves bare that YAML reads as a line break or refuses.
 _YAML_UNSAFE = re.compile("[\x7f-\x9f\u2028\u2029]")
 
@@ -167,7 +168,6 @@ def read_git(
 
     deadline = deadline or Deadline()
     authed = authed_https_url(url, username, token)
-    context = tls_context(url, tls, connection="feed git")
     scratch = None
     try:
         work.mkdir(parents=True, exist_ok=True)
@@ -177,6 +177,9 @@ def read_git(
             pool: dict[str, Any] = {}
             manager = None
             if urlsplit(url).scheme in ("https", "http"):
+                # A redirect may take plain http to https, so the profile is set for both.
+                secure = urlsplit(url)._replace(scheme="https").geturl()
+                context = tls_context(secure, tls, connection="feed git")
                 manager = pool_manager(config, base_url=url, context=context, timeout=_IDLE_SECONDS)
                 _hold_replies(manager, bounds.bytes, deadline)
                 pool["pool_manager"] = manager
@@ -208,15 +211,33 @@ def _over(bounds_bytes: int) -> UpstreamError:
     return UpstreamError(f"the repository is over {bounds_bytes} bytes")
 
 
+def _port(parts: SplitResult) -> int | None:
+    """The port *parts* connects to, None where it names one that isn't a port."""
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return _DEFAULT_PORTS.get(parts.scheme) if port is None else port
+
+
 def _same_place(url: str, target: str) -> None:
-    """Follow a redirect only to the host already checked, and never down from https.
+    """Follow a redirect only to the host and port already checked, or from plain http to https.
+
+    The step to https is taken only between the two default ports, and never back.
 
     Raises:
         UpstreamError: *target* is anywhere else.
     """
     asked, given = urlsplit(url), urlsplit(target)
     downgraded = asked.scheme == "https" and given.scheme != "https"
-    if given.scheme not in ("http", "https") or given.hostname != asked.hostname or downgraded:
+    stepped_up = (asked.scheme, _port(asked), given.scheme, _port(given)) == (
+        "http",
+        _DEFAULT_PORTS["http"],
+        "https",
+        _DEFAULT_PORTS["https"],
+    )
+    moved = given.hostname != asked.hostname or not (stepped_up or _port(given) == _port(asked))
+    if given.scheme not in ("http", "https") or moved or downgraded:
         named = redact_credentials(given._replace(query="", fragment="").geturl())
         raise UpstreamError(f"it redirects to {named}, which isn't followed")
 
@@ -224,7 +245,7 @@ def _same_place(url: str, target: str) -> None:
 def _hold_replies(manager: Any, most: int, deadline: Deadline) -> None:
     """Count what every reply through *manager* gives, decoded, and stop past *most*.
 
-    Redirects are followed here, so one to another host is never connected to.
+    Redirects are followed here, so one to another address is never connected to.
     """
     send = manager.request
     received = 0
