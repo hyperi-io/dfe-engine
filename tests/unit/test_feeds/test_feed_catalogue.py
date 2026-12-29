@@ -119,10 +119,10 @@ def test_a_tree_changes_the_catalogue(before, after, edited, holds, written, gon
             {"a.yaml": [ONE], "b.yaml": [TWO]},
             {"b.yaml": []},
             {"a.yaml": "it is too large"},
-            "one",
-            "two",
+            "one two",
+            "",
             "too large",
-            id="skipped_keeps_its_paths_items",
+            id="a_file_left_out_whole_holds_every_removal",
         ),
         pytest.param(
             {"a.yaml": [ONE], "b.yaml": [TWO]},

@@ -145,7 +145,9 @@ A fetch reads the whole feed or nothing, and commits the difference from the cat
 
 - Where writes are reviewed, that change is one pull request. The next fetch waits until its branch is merged or deleted, and the feed shows the branch. To turn a fetch down, close its pull request and delete its branch.
 - An item goes when its id has left the feed or upstream has retired it (`deprecated` or `unsupported`). An item with a person's edit stays.
-- A file that can't be read is named in the feed's `problems`, and its items stay.
+- A file that doesn't parse is named in the feed's `problems`, and its items stay.
+- A file skipped for its size or encoding is named there too. While there is one, only what upstream retired is removed.
+- After a change of location, branch or directory, an item the new place doesn't show goes, whatever couldn't be read there.
 - Two files that give one id different texts are both named, and the item stays as it was.
 - A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. Sync again with the `stops_hash` you were shown.
 - A feed with `enabled: false` isn't fetched, and its rules run on.
@@ -212,6 +214,10 @@ Each detection carries the rule's author and tags as `rule_author` and `rule_tag
 | `waiting` | no source can run it yet, or the org has no events a day old |
 | `rejected` | the text can't run here |
 | `name_taken` | a file the engine didn't write has the rule's name |
+
+Each has the item's title and level. One about an org has the `limit` it accepts.
+
+A rule group's `counts` say how many of its items run, are held or are idle. An item's `runs` give its state for each source and org it was tried for.
 
 A choice, at `PUT /api/v1/feeds/{feed}/items/{item}/choice`, changes that:
 
@@ -311,11 +317,12 @@ dfe-schemas ships a default Sigma map, `registries/field-maps/sigma/_default.yam
 
 | Path | Permission |
 |---|---|
-| `/api/v1/feeds`, items, choices and sync | `feeds:read`, `feeds:write` |
+| `/api/v1/feeds` and sync | `feeds:read`, `feeds:write` |
+| a feed's items and choices | `rule_groups:read`, `rule_groups:write` |
 | `/api/v1/rule-groups` and `/preview` | `rule_groups:read`, `rule_groups:write` |
 | `/api/v1/rule-decisions` | `rule_groups:read` |
 
-Feeds are for `admin`. `data_analyst` writes rule groups. A caller bound to orgs sees the decisions of their own. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
+Feeds are for `admin`. `data_analyst` writes rule groups and choices. A caller bound to orgs sees the decisions of their own. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
 
 ## Query cost attribution + the cost leaderboard
 

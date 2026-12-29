@@ -11,6 +11,7 @@ import pytest
 
 from dfe_engine.feeds.types import Bound, Rejected, SourceView, UnreadableFileError, Waiting
 from dfe_engine.fieldmap.registry import FieldMapRegistry
+from dfe_engine.sigma import feed_type
 from dfe_engine.sigma.feed_type import SigmaFeedType
 from dfe_engine.source.models import SourceWriteRequest, source_from_write
 
@@ -142,6 +143,29 @@ _FEWER_ALIASES = _aliases(5)
 def test_a_file_that_cannot_be_read_says_so(sigma, text: str):
     with pytest.raises(UnreadableFileError):
         sigma.parse("a.yml", text)
+
+
+def test_a_collection_is_measured_as_it_is_merged(sigma, monkeypatch: pytest.MonkeyPatch):
+    made = []
+    merge = feed_type._merged
+
+    def counted(docs):
+        for doc in merge(docs):
+            made.append(doc)
+            yield doc
+
+    def read_too_soon(*_: object, **__: object) -> None:
+        raise AssertionError("pySigma read the collection before it was measured")
+
+    monkeypatch.setattr(feed_type, "_merged", counted)
+    monkeypatch.setattr(feed_type.SigmaCollection, "from_dicts", read_too_soon)
+    shared = f"action: global\nfalsepositives: [{', '.join(['a'] * 50_000)}]\n"
+    text = "---\n".join([shared, *(_rule() for _ in range(20))])
+
+    with pytest.raises(UnreadableFileError, match="values"):
+        sigma.parse("a.yml", text)
+
+    assert len(made) < 5
 
 
 def test_a_collection_s_rules_keep_what_their_author_wrote(sigma):

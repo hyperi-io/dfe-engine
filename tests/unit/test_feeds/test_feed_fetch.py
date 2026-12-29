@@ -549,6 +549,20 @@ def test_a_feed_that_cannot_be_scheduled_or_holds_a_credential_is_refused(fields
 
 
 @pytest.mark.parametrize(
+    ("kind", "written", "read"),
+    [
+        pytest.param("git", "HTTPS://Host.example/R.git", "https://Host.example/R.git", id="case"),
+        pytest.param("git", " https://a.example/r.git\n", "https://a.example/r.git", id="space"),
+        pytest.param("files", "Rules://Current", "Rules://Current", id="a_directory"),
+    ],
+)
+def test_a_location_has_one_spelling(kind: str, written: str, read: str):
+    feed = Feed.model_validate({"type": NAME, "from": kind, "location": written})
+
+    assert feed.location == read
+
+
+@pytest.mark.parametrize(
     ("seconds", "lost", "held"),
     [
         pytest.param(None, False, True, id="unheld"),
@@ -882,14 +896,20 @@ async def test_valhalla_follows_a_redirect_to_the_same_host_only(location: str, 
 
 
 @pytest.mark.parametrize(
-    ("location", "taken"),
+    ("scheme", "location", "taken"),
     [
-        pytest.param("{server}/moved{path}", True, id="same_host"),
-        pytest.param("http://127.0.0.2:9{path}", False, id="another_host"),
+        pytest.param("http", "{server}/moved{path}", True, id="same_host"),
+        pytest.param("http", "http://127.0.0.2:9{path}", False, id="another_host"),
+        pytest.param("HTTP", "http://127.0.0.2:9{path}", False, id="another_host_upper_case"),
     ],
 )
 def test_git_follows_a_redirect_to_the_same_host_only(
-    origin, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, location: str, taken: bool
+    origin,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scheme: str,
+    location: str,
+    taken: bool,
 ):
     for name in ("http_proxy", "all_proxy", "HTTP_PROXY", "ALL_PROXY"):
         monkeypatch.delenv(name, raising=False)
@@ -913,7 +933,7 @@ def test_git_follows_a_redirect_to_the_same_host_only(
 
     def read() -> Any:
         return read_git(
-            f"http://127.0.0.1:{server.server_port}/",
+            f"{scheme}://127.0.0.1:{server.server_port}/",
             branch,
             "rules",
             (".yaml",),

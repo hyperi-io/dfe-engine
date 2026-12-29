@@ -176,7 +176,7 @@ def read_git(
             config = repo.get_config_stack()
             pool: dict[str, Any] = {}
             manager = None
-            if url.startswith(("https://", "http://")):
+            if urlsplit(url).scheme in ("https", "http"):
                 manager = pool_manager(config, base_url=url, context=context, timeout=_IDLE_SECONDS)
                 _hold_replies(manager, bounds.bytes, deadline)
                 pool["pool_manager"] = manager

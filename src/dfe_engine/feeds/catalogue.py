@@ -31,6 +31,7 @@ class Parsed:
     items: tuple[tuple[str, Item], ...]
     unread: dict[str, str]
     unread_text: tuple[str, ...] = ()
+    textless: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +80,7 @@ def parse_tree(
         if max_text is not None and held > max_text:
             raise UpstreamError(f"its items hold over {max_text} characters")
         items.extend((file.path, item) for item in parsed)
-    return Parsed(tuple(items), unread, tuple(texts))
+    return Parsed(tuple(items), unread, tuple(texts), textless=bool(tree.skipped))
 
 
 def _taken(parsed: Parsed) -> tuple[dict[str, tuple[str, Item]], set[str], list[str]]:
@@ -108,7 +109,8 @@ def _kept_by_unread(
 ) -> Callable[[CatalogueItem], bool]:
     """Whether an item that upstream no longer shows stays because a file went unread."""
     known = {item.path for item in old.values()}
-    if any(path not in known for path in parsed.unread):
+    # A file left out for its size or encoding has no text that would name a moved item.
+    if parsed.textless or any(path not in known for path in parsed.unread):
         return lambda item: True
 
     def held(item: CatalogueItem) -> bool:
@@ -138,7 +140,7 @@ def catalogue_change(
         old: The catalogue there is, by id.
         edited: The ids a person edited.
         link: Where a person reads a path upstream.
-        moved: The catalogue came from another upstream, so no unread file keeps any of it.
+        moved: The catalogue came from another upstream, so nothing unread keeps any of it.
     """
     taken, left, problems = _taken(parsed)
     problems += [f"{path}: {why}" for path, why in sorted(parsed.unread.items())]
@@ -164,7 +166,7 @@ def catalogue_change(
         if item_id in after:
             continue
         retired = item_id in taken and taken[item_id][1].retired
-        if item_id in left or (not retired and not moved and held_back(item)):
+        if not moved and (item_id in left or (not retired and held_back(item))):
             after[item_id] = item
         elif item_id in edited:
             after[item_id] = item.model_copy(update={"dropped": True})

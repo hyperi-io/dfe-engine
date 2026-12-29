@@ -821,7 +821,9 @@ def _report(
             work.decide("noisy", feed, item, source=source, org=org, matches=held["matches"])
     waiting = rule.doc.get("next") or {}
     if why := waiting.get("uncounted"):
-        work.decide("version_waiting", feed, item, source=source, detail=why)
+        for org, state in sorted(rule.tried.items()):
+            if state.held is None:
+                work.decide("version_waiting", feed, item, source=source, org=org, detail=why)
     over = _over(waiting.get("counts", {}), waiting.get("was", {}), rule.limits)
     for org, matches in sorted(over.items()):
         if org in rule.tried and rule.tried[org].held is None:

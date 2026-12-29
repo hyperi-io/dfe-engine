@@ -708,7 +708,9 @@ def test_a_rule_a_feed_takes_while_it_is_deleted_is_a_conflict(api, app, monkeyp
 def test_what_waits_is_listed_to_each_org_for_itself(api, app, api_settings, sample_source):
     add_source(api, api_settings, sample_source)
     add_feed(api, trial={"days": 1})
-    add_items(app, "core", {"id": "one", "labels": {"level": "high"}, "body": "wants: x"})
+    add_items(
+        app, "core", {"id": "one", "level": "high", "labels": {"level": "high"}, "body": "wants: x"}
+    )
     add_group(api, orgs=["org_a", "org_b"])
     counter = Counter()
     counter.ready_tenants = {"org_a", "org_b"}
@@ -722,6 +724,57 @@ def test_what_waits_is_listed_to_each_org_for_itself(api, app, api_settings, sam
 
     assert [(row["org"], row["matches"]) for row in every] == [("org_a", 500), ("org_b", 600)]
     assert [(row["state"], row["org"]) for row in own] == [("noisy", "org_a")]
+    assert [(row["title"], row["level"], row["limit"]) for row in own] == [("one", "high", 100)]
+
+
+_RUNNING_B = [("org_a", "noisy", 500, 100), ("org_b", "running", 600, 600)]
+
+
+def test_a_group_and_an_item_say_what_runs_for_the_orgs_a_caller_sees(
+    api, app, api_settings, sample_source
+):
+    add_source(api, api_settings, sample_source)
+    add_feed(api, trial={"days": 1})
+    high = {"labels": {"level": "high"}}
+    add_items(
+        app,
+        "core",
+        {"id": "one", "body": "wants: x", **high},
+        {"id": "two", "body": "reads: [nowhere]", **high},
+        {"id": "low", "body": "wants: x", "labels": {"level": "low"}},
+    )
+    add_group(api, orgs=["org_a", "org_b"])
+    accepted = {"sources": {"test-source": {"org_b": {"limit": 600}}}}
+    assert put(api, f"{FEEDS}/core/items/one/choice", accepted).status_code == 200
+    counter = Counter()
+    counter.ready_tenants = {"org_a", "org_b"}
+    counter.matches = {("x", "org_a"): 500, ("x", "org_b"): 600}
+    app.state.rule_trials = counter
+
+    def counts() -> dict[str, int]:
+        [listed] = api.get("/api/v1/rule-groups").json()["items"]
+        assert api.get("/api/v1/rule-groups/windows").json()["counts"] == listed["counts"]
+        return listed["counts"]
+
+    def runs() -> list[tuple[str, str, int, int]]:
+        found = api.get("/api/v1/feeds/core/items/one").json()["runs"]
+        assert {run["source"] for run in found} <= {"test-source"}
+        return [(run["org"], run["state"], run["matches"], run["limit"]) for run in found]
+
+    assert (counts(), runs()) == ({"items": 2, "running": 0, "held": 0, "idle": 2}, [])
+    assert pass_now(app).state is PassState.DONE
+
+    assert (counts(), runs()) == ({"items": 2, "running": 1, "held": 0, "idle": 1}, _RUNNING_B)
+    gc = app.state.gitcrud
+    hunt = gc.get("hunts", "feeds_test-source")
+    for stops in ({"enabled": False}, {"customer_tenant_ids": {"org_b": ["org_b"]}}):
+        gc.put("hunts", "feeds_test-source", hunt | stops, "test")
+        assert counts() == {"items": 2, "running": 0, "held": 1, "idle": 1}
+        assert runs()[1][:2] == ("org_b", "paused")
+    gc.put("hunts", "feeds_test-source", hunt, "test")
+    _org_admin(api, app, "org_a")
+    assert counts() == {"items": 2, "running": 0, "held": 1, "idle": 1}
+    assert runs() == _RUNNING_B[:1]
 
 
 def test_a_source_no_rule_is_written_for_is_named_in_the_feed(api, sample_source):

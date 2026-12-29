@@ -36487,11 +36487,19 @@
         },
         "responses": {
           "202": {
-            "description": "Successful Response",
+            "description": "Accepted: poll the operation at Location until done",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Operation_TaskInfo_Any_"
+                }
+              }
+            },
+            "headers": {
+              "Location": {
+                "description": "The operation to poll",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -49004,6 +49012,14 @@
           "link": {
             "type": "string",
             "title": "Link"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/ItemRun"
+            },
+            "type": "array",
+            "title": "Runs",
+            "description": "Each source and org it was tried for. One not here has no trial yet, or the item is off"
           }
         },
         "type": "object",
@@ -49020,10 +49036,61 @@
           "author",
           "body",
           "path",
-          "link"
+          "link",
+          "runs"
         ],
         "title": "ItemDetail",
         "description": "One item with its text."
+      },
+      "ItemRun": {
+        "properties": {
+          "source": {
+            "type": "string",
+            "title": "Source"
+          },
+          "org": {
+            "type": "string",
+            "title": "Org"
+          },
+          "state": {
+            "type": "string",
+            "title": "State",
+            "description": "running, paused, noisy, unmeasured or stopped"
+          },
+          "matches": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matches",
+            "description": "The most it matched in a day, over the feed's limit"
+          },
+          "limit": {
+            "type": "integer",
+            "title": "Limit",
+            "description": "The most matches a day the org accepts from it"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "description": "Why it couldn't be measured"
+          }
+        },
+        "type": "object",
+        "required": [
+          "source",
+          "org",
+          "state",
+          "matches",
+          "limit",
+          "detail"
+        ],
+        "title": "ItemRun",
+        "description": "What one org does with an item on one source, as main has it."
       },
       "ItemSummary": {
         "properties": {
@@ -56482,6 +56549,18 @@
             "type": "string",
             "title": "Item"
           },
+          "title": {
+            "type": "string",
+            "title": "Title",
+            "description": "The item's title",
+            "default": ""
+          },
+          "level": {
+            "type": "string",
+            "title": "Level",
+            "description": "The item's severity",
+            "default": ""
+          },
           "source": {
             "type": "string",
             "title": "Source",
@@ -56503,6 +56582,18 @@
             ],
             "title": "Matches",
             "description": "The most it matched in a day"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit",
+            "description": "The most matches a day the org accepts from it"
           },
           "detail": {
             "type": "string",
@@ -56766,6 +56857,39 @@
         "title": "RuleGroup",
         "description": "``config/rule_groups/<name>.yaml``: which items of a feed run for which orgs."
       },
+      "RuleGroupCounts": {
+        "properties": {
+          "items": {
+            "type": "integer",
+            "title": "Items",
+            "description": "The items it asks for"
+          },
+          "running": {
+            "type": "integer",
+            "title": "Running",
+            "description": "Those that run for one of its orgs or more"
+          },
+          "held": {
+            "type": "integer",
+            "title": "Held",
+            "description": "Those tried, that none of its orgs runs"
+          },
+          "idle": {
+            "type": "integer",
+            "title": "Idle",
+            "description": "Those turned off, not tried yet or taken by no source"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "running",
+          "held",
+          "idle"
+        ],
+        "title": "RuleGroupCounts",
+        "description": "How many of a group's items run, as main has them."
+      },
       "RuleGroupItem": {
         "properties": {
           "id": {
@@ -56871,6 +56995,17 @@
           },
           "group": {
             "$ref": "#/components/schemas/RuleGroup"
+          },
+          "counts": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleGroupCounts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Given on a read alone"
           },
           "dry_run": {
             "type": "boolean",

@@ -22,6 +22,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -111,6 +112,18 @@ class Feed(_Doc):
         default=True, description="Whether it is fetched. Its rules run either way"
     )
     trial: Trial = Field(default_factory=Trial)
+
+    @field_validator("location")
+    @classmethod
+    def _one_spelling(cls, value: str, info: ValidationInfo) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("location is empty")
+        # What is fetched is decided by scheme, which a URL may write in any case.
+        scheme, separator, rest = value.partition("://")
+        if not separator or info.data.get("from_") is FeedFrom.FILES:
+            return value
+        return f"{scheme.lower()}{separator}{rest}"
 
     @field_validator("every")
     @classmethod

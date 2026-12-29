@@ -120,7 +120,7 @@ def authed_https_url(
     :func:`remove_reflogs`.
     """
     token = (token or "").strip()
-    if not token or not url.startswith(("http://", "https://")):
+    if not token or urlsplit(url).scheme not in ("http", "https"):
         return url
     user = quote(username or default_username, safe="")
     scheme, rest = url.split("://", 1)
