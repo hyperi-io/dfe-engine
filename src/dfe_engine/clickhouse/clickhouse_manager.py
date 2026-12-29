@@ -778,13 +778,6 @@ class ClickHouseManager:
                 connect_params["secure"] = True
                 connect_params["verify"] = True
 
-            authenticated = user is not None or password is not None
-            if host == "localhost" and authenticated and not self._connect_failures:
-                logger.warning(
-                    "Connecting to localhost with authentication. "
-                    "Ensure your local cluster has proper auth configured."
-                )
-
             # Log connection params (without password)
             log_params = {k: v for k, v in connect_params.items() if k != "password"}
             log_params.pop("pool_mgr", None)  # Don't log pool manager object

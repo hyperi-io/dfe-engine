@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Config",
-  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept. Not every setting takes effect without\na restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`, `org_id`,\n  `default_org_id`, `unwrap_nested_json`, `accumulate`, `oversize`,\n  `self_regulation` -- each source re-reads them on each tick, and `org_id`\n  and `default_org_id` are also re-read for each extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` -- transport config bound at startup\n- the topic suffix, for the Vector extractor -- its topics are built once at\n  start\n- `ingest.*` -- HTTP server binds at startup, auth token resolved once\n- `extractors.*` -- containers and Vector instances spawned at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `buffer.*` -- memory guard created at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
+  "description": "Main configuration struct.\n\n## Hot-reload behaviour\n\nThe config file is re-read on SIGHUP, when the file changes, and every\n`config_reload_secs` when that is set. A reload that does not validate is\nrefused and the running config kept, and an intake that cannot start on its\nnew settings goes back to its last working ones, or stays stopped when its\ntoken, `allow_unauthenticated`, `allow_insecure_transport` or TLS changed.\nNot every setting takes effect without a restart.\n\n**Hot-reloaded:**\n- `scheduler.default_interval_secs`, `scheduler.jitter_percent`,\n  `cursor.default_window_hours`, `cursor.on_missing_cursor` -- the scheduler\n  re-reads them on each tick\n- `sources.*.filter`, `output.routes`, `output.topic_suffix`,\n  `kafka.topic_suffix`, `org_id`, `default_org_id`, `unwrap_nested_json`,\n  `accumulate`, `oversize`, `self_regulation` -- each source re-reads them\n  on each tick, and `org_id` and `default_org_id` are also re-read for each\n  extractor record\n- adding, removing or changing a source, `enabled` and credentials\n  included -- its fetch task is started, stopped or rebuilt, its `env:` and\n  `vault:` specs resolved first\n- `ingest.*` -- the listener is closed and started again, `auth_token`\n  resolved first\n- `extractors.*` -- a container extractor added, removed or changed is\n  started, stopped or replaced, and the Vector extractor is rebuilt, as it\n  is when the topic suffix changes\n\n**Requires pod restart:**\n- `output.*` other than the two above -- transports and destinations are\n  built at startup\n- `kafka.*` other than `topic_suffix` -- transport config bound at startup\n- `metrics.*` -- metrics server binds at startup\n- `instance_id` -- cursor key prefix set at startup\n- `cursor.directory` -- cursor store created at startup\n- `scheduler.max_concurrent_fetches` -- semaphore created at startup\n- `dlq.*` -- DLQ created at startup\n- `memory.*` -- memory guard created at startup\n- `config_reload_secs` -- the reloader's own intervals are set at startup\n- `rest_client.*` -- the REST client and credential exchange client are\n  built at startup",
   "type": "object",
   "properties": {
     "scheduler": {
@@ -167,6 +167,8 @@
         "vector": {
           "enabled": false,
           "grpc_bind_address": "0.0.0.0:6000",
+          "listen_tls": null,
+          "allow_insecure_transport": false,
           "image": null,
           "instances": [],
           "acknowledgements": {
@@ -221,14 +223,6 @@
         "librdkafka_overrides": {}
       }
     },
-    "buffer": {
-      "description": "Buffer and memory configuration.",
-      "$ref": "#/$defs/BufferConfig",
-      "default": {
-        "memory_limit": 0,
-        "pressure_threshold": 0.8
-      }
-    },
     "metrics": {
       "description": "Metrics configuration.",
       "$ref": "#/$defs/MetricsConfig",
@@ -244,9 +238,9 @@
         "enabled": true,
         "mode": "cascade",
         "queue_capacity": 10000,
+        "max_queued_bytes": 67108864,
         "batch_size": 256,
         "flush_interval_ms": 100,
-        "max_payload_bytes": 524288,
         "file": {
           "enabled": true,
           "path": "/var/spool/dfe/dlq",
@@ -257,6 +251,7 @@
           },
           "max_bytes": null,
           "max_files": null,
+          "max_total_bytes": null,
           "naming": "stamped",
           "durable": false,
           "file_mode": null,
@@ -353,7 +348,7 @@
       }
     },
     "self_regulation": {
-      "description": "The memory-pressure brake on framework sources: when the memory guard\ncrosses `pause_above` a source stops polling its provider until the\nbuffer drains below `resume_below`.",
+      "description": "The memory-pressure brake on framework sources: when the memory guard\ncrosses `pause_above` a source stops polling its provider until the\nbuffer drains below `resume_below`, or for `max_hold_secs`.",
       "$ref": "#/$defs/SelfRegulationConfig",
       "default": {
         "enabled": true,
@@ -616,7 +611,7 @@
           }
         },
         "object_store": {
-          "description": "Object-store source family configuration (S3 / GCS / Azure Blob).\n\nThe S3 backend is live; GCS and Azure Blob are stubs that log-and-skip,\nso naming them here does not fail the tick.",
+          "description": "Object-store source configuration: S3, and the stores that speak its API.",
           "$ref": "#/$defs/ObjectStoreSourceConfig",
           "default": {
             "enabled": false,
@@ -707,6 +702,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "interval_secs": {
@@ -818,7 +815,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "endpoint_override": {
           "description": "Endpoint URL override for testing.",
@@ -882,6 +881,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "subscription_id": {
@@ -1008,7 +1009,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "subscription_id": {
           "description": "Subscription ID.",
@@ -1093,6 +1096,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "interval_secs": {
@@ -1218,7 +1223,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "management_url_override": {
           "description": "Management API (manage.office.com) base URL override for testing.",
@@ -1288,6 +1295,8 @@
             "string",
             "null"
           ],
+          "x-scalo-secret": true,
+          "writeOnly": true,
           "default": null
         },
         "interval_secs": {
@@ -1392,7 +1401,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base URL override for testing.",
@@ -1459,7 +1470,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base URL override for testing (e.g. wiremock).",
@@ -1562,7 +1575,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base URL override for testing.",
@@ -1620,7 +1635,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1723,7 +1740,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1776,7 +1795,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1872,7 +1893,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -1918,7 +1941,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.\nProduction default: `https://events.1password.com`.\nEU-region tenants: `https://events.ent.1password.eu`.",
@@ -2007,7 +2032,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2067,7 +2094,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "interval_secs": {
           "description": "Fetch interval override in seconds.",
@@ -2163,7 +2192,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "interval_secs": {
           "description": "Per-connection fetch-interval override in seconds.",
@@ -2189,7 +2220,7 @@
           "default": false
         },
         "token": {
-          "description": "Org-admin user token (xoxa-... or xoxb-...) with `auditlogs:read`.\nAlways redacted on serialisation.",
+          "description": "Org-admin user token (`xoxp-...`) with `auditlogs:read`.\nAlways redacted on serialisation.",
           "type": [
             "string",
             "null"
@@ -2202,7 +2233,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2291,7 +2324,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2344,7 +2379,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override (default `https://api.bitwarden.com`).\nSelf-hosted: `https://your-host/api`.",
@@ -2447,7 +2484,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override.",
@@ -2514,7 +2553,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "signature_version": {
           "description": "Which version of Duo's request signing the tenant verifies; `v5`\nunless an older tenant needs `v2`, which signs SHA-1 and warns.",
@@ -2637,7 +2678,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing.",
@@ -2838,7 +2881,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "admin_email": {
           "description": "Admin email the SA impersonates (the `sub` claim of the signed JWT).\nMust be a Workspace admin in the target tenant; without this the\nReports API returns 403.",
@@ -2948,7 +2993,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "admin_email": {
           "description": "Admin email the SA impersonates (the `sub` claim of the signed JWT).",
@@ -3015,7 +3062,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "api_url_override": {
           "description": "API base override for testing\n(default `https://pubsub.googleapis.com`).",
@@ -3177,7 +3226,9 @@
               "type": [
                 "string",
                 "null"
-              ]
+              ],
+              "x-scalo-secret": true,
+              "writeOnly": true
             },
             "settle_secs": {
               "description": "Seconds an object must age before it is read, used only where the\nstore refuses `ListMultipartUploads`. Default 300 (the profile's).",
@@ -3344,7 +3395,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "client_secret": {
           "description": "Connected app consumer secret. client-credentials flow only.",
@@ -3360,7 +3413,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "instance_url_override": {
           "description": "Pin the API instance URL instead of using the token response's\n`instance_url`. For testing or custom-domain deployments.",
@@ -3477,7 +3532,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "client_secret": {
           "description": "Connected app consumer secret (client-credentials flow only).",
@@ -3493,7 +3550,9 @@
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "x-scalo-secret": true,
+          "writeOnly": true
         },
         "instance_url_override": {
           "description": "Pin the API instance URL for this connection.",
@@ -3795,7 +3854,8 @@
             "step": null,
             "lookback": "3600s",
             "delay": null,
-            "overlap": null
+            "overlap": null,
+            "retention": null
           }
         },
         "probe": {
@@ -4017,7 +4077,7 @@
           "const": "oauth2_client_credentials"
         },
         {
-          "description": "A keyed digest over a canonical string of the built request, in the\ndigest, the canonical string and the placement the profile's\n[`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and\n`duo_v2` presets of it; `duo_hmac` is the old spelling of the mode, and\na profile on that spelling with no `signature` block signs the `duo_v2`\nthe name used to mean.",
+          "description": "A keyed digest over a canonical string of the built request, in the\ndigest, the canonical string and the placement the profile's\n[`SignatureSpec`] names. Duo's Admin API signing is the `duo_v5` and\n`duo_v2` presets of it. A profile that accepts this mode with no\n`signature` block is refused at load.",
           "type": "string",
           "const": "signature"
         },
@@ -4327,7 +4387,7 @@
       ]
     },
     "SignatureDigest": {
-      "description": "The digest a signature is made with.\n\nThe same digest hashes the body and the signed headers where the canonical\nstring carries those, because every supported scheme uses one hash\nthroughout. `sha1` is for Duo's legacy v2 scheme, which a signature block\nthat names no scheme falls back to.",
+      "description": "The digest a signature is made with.\n\nThe same digest hashes the body and the signed headers where the canonical\nstring carries those, because every supported scheme uses one hash\nthroughout. `sha1` is for Duo's legacy v2 scheme.",
       "oneOf": [
         {
           "description": "SHA-1; Duo v2 only.",
@@ -4716,6 +4776,18 @@
             }
           ],
           "default": null
+        },
+        "retention": {
+          "description": "How far back the provider still serves records. Set it only where the\nprovider refuses a request for older ones: a unit further behind starts\na minute inside it, and the span it skipped is logged and counted when\nit next reads.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DurationText"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false
@@ -4992,7 +5064,7 @@
           }
         },
         "quoted": {
-          "description": "Each framed row is a JSON string whose content is the row (AWS\nConfig's `Results`); it is unquoted before it is a row.",
+          "description": "Each framed row is a JSON string holding the row, unquoted\nbefore the row builder runs.",
           "type": "boolean",
           "default": false
         },
@@ -5009,7 +5081,7 @@
           "default": null
         },
         "content": {
-          "description": "What the rows are made of, `json` or `binary`, as a template rendered\nonce when the unit is bound (so a builder whose output a var decides\ncan say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a\nbinary row is emitted verbatim, never enriched, filtered, routed or\nunwrapped, and a dump unit cannot be binary.",
+          "description": "What the rows are made of, `json`, `json_verbatim` (its string fields\nare never unwrapped) or `binary`, as a template rendered\nonce when the unit is bound (so a builder whose output a var decides\ncan say `{{ vars.output_format == 'otlp' ? 'binary' : 'json' }}`); a\nbinary row is emitted verbatim, never enriched, filtered, routed or\nunwrapped, and a dump unit cannot be binary.",
           "type": "string",
           "default": "json"
         }
@@ -5434,6 +5506,16 @@
           "const": "cloudtrail_event"
         },
         {
+          "description": "An AWS Config rule passes as it came, unless its `CreatedBy` names the\nservice that made it: AWS refuses that rule's evaluations to anyone else.",
+          "type": "string",
+          "const": "config_rule"
+        },
+        {
+          "description": "An AWS Config evaluation gets the rule the lookup asked about, as\n`DescribeConfigRules` gave it, under `ConfigRuleInfo`.",
+          "type": "string",
+          "const": "config_evaluation"
+        },
+        {
           "description": "A row's event time, from the field the unit's `time_field` var names,\nis also stamped as the `timestamp` the common header reads. The rest\nof the record is untouched, and a row with no usable time lands as it\ncame.",
           "type": "string",
           "const": "event_time"
@@ -5844,7 +5926,7 @@
           "default": null
         },
         "max_pages": {
-          "description": "Page ceiling per batch.",
+          "description": "Page ceiling per batch. A batch with pages past it fails the unit: at\nonce when it reads a window or is a dump, else after the other batches\nare read.",
           "type": [
             "integer",
             "null"
@@ -5852,9 +5934,48 @@
           "format": "uint32",
           "minimum": 0,
           "default": null
+        },
+        "skip_refused": {
+          "description": "The one refusal passed over rather than failing the unit, as of an item\ndeleted since the listing. Needs a `batch` of 1 and a unit that reads no\nwindow and is no dump. The unit still fails when every batch is refused.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SkipRefusedSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "additionalProperties": false
+    },
+    "SkipRefusedSpec": {
+      "description": "The provider's answer for an item that is gone, which its status alone does\nnot tell from a credential the provider no longer takes.",
+      "type": "object",
+      "properties": {
+        "status": {
+          "description": "The status the refusal carries.",
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "body_contains": {
+          "description": "The provider's error code, or other text only this refusal has.",
+          "type": "string"
+        },
+        "name": {
+          "description": "A template over `ids` for the name the warning gives the item.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "body_contains",
+        "name"
+      ]
     },
     "ManifestSpec": {
       "description": "A manifest: the endpoint's rows are POINTERS to content, and the rows\nof the unit are what one request per pointer returns (the OMAP content\nlist, whose items name blobs of records). Each framed row of the pages\nis an item the templates read as `{{ item }}`. With `key` and\n`position` set, every row of an item carries an item checkpoint mark\nthat the driver commits once the row is acknowledged.",
@@ -5955,8 +6076,13 @@
           ],
           "default": null
         },
+        "resume": {
+          "description": "The listing request reads `checkpoint` (`checkpoint.position`, RFC 3339,\nand `checkpoint.key`, both empty before the first commit) and lists only\nthe items after it, in `(position, key)` order. The cap then ends the\ntick and the next one lists the rest, over the same window. Needs `key`\nand `position`, no `keyset`, and a unit that is no dump.",
+          "type": "boolean",
+          "default": false
+        },
         "max_items": {
-          "description": "Items fetched per key per tick. A lister with `key` and `position`\nlists the rest on the next tick, from its committed item checkpoint.\nA unit that reads the window, or a dump, fails the tick past the cap\nrather than skip items. Any other unit stops paging at the cap and\ncounts the items left on that page.",
+          "description": "Items fetched per key per tick. A lister with `key` and `position`, or\na manifest with `resume`, lists the rest on the next tick, from its\ncommitted item checkpoint. Any other unit that reads the window, and a\ndump, fails the tick past the cap rather than skip items. The rest stop\npaging at the cap and count the items left on that page.",
           "type": [
             "integer",
             "null"
@@ -6625,7 +6751,7 @@
           "default": 1000
         },
         "in_flight": {
-          "description": "Concurrent sends per flush on a transport without a native batch call.\n\nDefaults to 1000, the default `max_rows`, and does not follow a\n`max_rows` set higher: scalo's Kafka transport awaits each produce's\ndelivery report, so a bound below `max_rows` serialises the flush\nagainst the broker's round trip. The batch does not grow with it, as\nit is already in memory and already leased.",
+          "description": "Records of a flush sent at a time: as one block when every default\noutput is Kafka, else as concurrent sends.\n\nDefaults to 1000, the default `max_rows`, and does not follow a\n`max_rows` set higher. Each block or send waits for its delivery\nreport, so a bound below `max_rows` serialises the flush against the\nbroker's round trip. The batch does not grow with it, as it is already\nin memory and already leased.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -6666,6 +6792,23 @@
           "x-scalo-secret": true,
           "writeOnly": true,
           "default": ""
+        },
+        "tls": {
+          "description": "`clickhouse` only: scalo's client TLS section, as `rest_client.tls`\ntakes it, for an `https://` connection string. With only the stock OS\nroots trusted (no CA file, no `SSL_CERT_FILE` or `SSL_CERT_DIR`) and no\nexception named, the client takes `clickhouse-public`, which adds\n`secp256r1` to what `public-rest` adds. `server_name` is\nrefused. The other engines take TLS from the connection string.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClientTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "`clickhouse` only: take an `http://` connection string off loopback in\nproduction. Default `false`: production refuses it, because the login\nand the rows would cross the network in the clear.",
+          "type": "boolean",
+          "default": false
         },
         "interval_secs": {
           "description": "Fetch interval; the scheduler default when unset.",
@@ -6805,6 +6948,265 @@
           "description": "SAP HANA, read by the `hana` engine. Not an ODBC dialect.",
           "type": "string",
           "const": "hana"
+        }
+      ]
+    },
+    "ClientTlsConfig": {
+      "description": "The `tls:` section every TLS client reads: a profile, a trust choice, CA\nfiles, an optional client certificate, key pins, the name the server's\ncertificate is checked against, and the key share sent first.\n\nA transport that cannot honour a key says so at config load: Kafka takes no\npin, server name or key share, and `platform` trust only on Windows.",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client\nreaching public sites. A Kafka connection rejects `public-web`.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "cnsa2"
+        },
+        "exception": {
+          "description": "What this connection adds to `cnsa2` for a peer that can't meet it,\nwith the reason, as in [`TlsException`]. Kafka takes groups, signatures\nand TLS 1.2 suites, never TLS 1.3 suites.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsException"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "trust": {
+          "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
+          "$ref": "#/$defs/TrustChoice",
+          "default": "native"
+        },
+        "ca_paths": {
+          "description": "CA PEM files, trusted beside the OS store under `native` and\n`platform`, and alone under `bundle`. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "client_cert_path": {
+          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_key_path": {
+          "description": "Client private key PEM for mutual TLS, with `client_cert_path`. May\nname the same file when it holds both.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "pin_sha256": {
+          "description": "SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the\nchain verifies, the key must match one. Empty checks no key.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SpkiPin"
+          },
+          "default": []
+        },
+        "server_name": {
+          "description": "The name checked against the server's certificate and sent as SNI.\nDefault the endpoint's host.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_share": {
+          "description": "`profile` (default) sends the profile's first group, a post-quantum\none. `classical` sends a classical share first.",
+          "$ref": "#/$defs/KeyShare",
+          "default": "profile"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CryptoProfile": {
+      "description": "The TLS profile.",
+      "oneOf": [
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. CNSA 2.0 post-quantum key\nexchange with a classical fallback.",
+          "type": "string",
+          "const": "cnsa2"
+        },
+        {
+          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 alone: the IETF\nCNSA 2.0 TLS profile, draft-becker-cnsa2-tls-profile. Takes no\nexception.",
+          "type": "string",
+          "const": "cnsa2-strict"
+        },
+        {
+          "description": "Clients only: `cnsa2`, then TLS 1.2, AES-128-GCM, the ECDHE AES-GCM\nTLS 1.2 suites, X25519MLKEM768, X25519 and P-256, and the RSA and\nECDSA schemes public CAs sign with.",
+          "type": "string",
+          "const": "public-web"
+        }
+      ]
+    },
+    "TlsException": {
+      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": [
+            "public-rest"
+          ]
+        },
+        {
+          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
+          "type": "object",
+          "properties": {
+            "name": {
+              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
+              "type": "string",
+              "default": ""
+            },
+            "reason": {
+              "description": "Why this peer can't do the profile, logged once at startup.",
+              "type": "string",
+              "default": ""
+            },
+            "extends": {
+              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "versions": {
+              "description": "Versions to add, such as `tls12`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "ciphers": {
+              "description": "Cipher suites to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "groups": {
+              "description": "Key-exchange groups to add.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            },
+            "signatures": {
+              "description": "Signature schemes to add, such as `public_pki`.",
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": [
+                      "string",
+                      "integer"
+                    ]
+                  }
+                }
+              ],
+              "default": []
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "TrustChoice": {
+      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
+      "oneOf": [
+        {
+          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
+          "type": "string",
+          "const": "native"
+        },
+        {
+          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
+          "type": "string",
+          "const": "platform"
+        },
+        {
+          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
+          "type": "string",
+          "const": "bundle"
+        }
+      ]
+    },
+    "SpkiPin": {
+      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
+      "type": "string",
+      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
+    },
+    "KeyShare": {
+      "description": "Which key share a client sends first.",
+      "oneOf": [
+        {
+          "description": "The profile's order: a post-quantum group first.",
+          "type": "string",
+          "const": "profile"
+        },
+        {
+          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
+          "type": "string",
+          "const": "classical"
         }
       ]
     },
@@ -7092,7 +7494,7 @@
       "type": "object",
       "properties": {
         "paths": {
-          "description": "Globs of the files to read.",
+          "description": "Globs of the files to read. A symbolic link that leads to nothing or out\nof the directory a glob starts in is skipped, and `**` enters no linked\nfolder. A `lost+found` at the root of a volume is skipped while it can't\nbe read. Anything else a glob reaches and can't read fails the tick. A\nfile is missed only when it lands after the listing with the change time\nof the last file read and a path that sorts before it.",
           "type": "array",
           "items": {
             "type": "string"
@@ -7212,7 +7614,7 @@
       "type": "object",
       "properties": {
         "include": {
-          "description": "Globs of the files to follow.",
+          "description": "Globs of the files to follow. Symbolic links are followed wherever they\nlead, as `/var/log/containers` needs.",
           "type": "array",
           "items": {
             "type": "string"
@@ -7379,6 +7781,8 @@
           "default": {
             "enabled": false,
             "grpc_bind_address": "0.0.0.0:6000",
+            "listen_tls": null,
+            "allow_insecure_transport": false,
             "image": null,
             "instances": [],
             "acknowledgements": {
@@ -7408,13 +7812,13 @@
           ]
         },
         "mode": {
-          "description": "Run mode: \"scheduled\" (one-shot per tick) or \"continuous\" (long-running).",
-          "type": "string",
+          "description": "Run mode.",
+          "$ref": "#/$defs/ContainerMode",
           "default": "scheduled"
         },
         "communication": {
-          "description": "Communication mode: \"stdout\" (JSON lines) or \"http\" (POST to /ingest).",
-          "type": "string",
+          "description": "How the container's records reach the fetcher.",
+          "$ref": "#/$defs/Communication",
           "default": "stdout"
         },
         "topic": {
@@ -7489,8 +7893,8 @@
           "default": null
         },
         "pull_policy": {
-          "description": "Image pull policy: \"always\", \"if-not-present\", \"never\". Default: \"if-not-present\".",
-          "type": "string",
+          "description": "Image pull policy.",
+          "$ref": "#/$defs/PullPolicy",
           "default": "if-not-present"
         },
         "max_restart_attempts": {
@@ -7521,6 +7925,56 @@
         "topic"
       ]
     },
+    "ContainerMode": {
+      "description": "How a container extractor runs.",
+      "oneOf": [
+        {
+          "description": "One run per tick.",
+          "type": "string",
+          "const": "scheduled"
+        },
+        {
+          "description": "Long-running, restarted when it stops.",
+          "type": "string",
+          "const": "continuous"
+        }
+      ]
+    },
+    "Communication": {
+      "description": "How a container extractor's records reach the fetcher.",
+      "oneOf": [
+        {
+          "description": "JSON lines on stdout.",
+          "type": "string",
+          "const": "stdout"
+        },
+        {
+          "description": "POST to `/ingest`.",
+          "type": "string",
+          "const": "http"
+        }
+      ]
+    },
+    "PullPolicy": {
+      "description": "When a container extractor's image is pulled.",
+      "oneOf": [
+        {
+          "description": "Before every launch.",
+          "type": "string",
+          "const": "always"
+        },
+        {
+          "description": "Only when the runtime has no copy.",
+          "type": "string",
+          "const": "if-not-present"
+        },
+        {
+          "description": "The image must already be there.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
     "VectorExtractorConfig": {
       "description": "Vector.dev extractor configuration.",
       "type": "object",
@@ -7534,6 +7988,23 @@
           "description": "The shared gRPC listener for Vector sink data, the one the chart\npublishes. Its pushes land on the topic of the one instance with no\n`grpc_bind_address` of its own, or on `vector` when there is none.",
           "type": "string",
           "default": "0.0.0.0:6000"
+        },
+        "listen_tls": {
+          "description": "TLS for every listener of this section, as every scalo listener reads\nit. `client_auth: required` is the one way a listener checks who is\npushing. Unset, the listeners serve plaintext, which production refuses\noff loopback without `allow_insecure_transport`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ServerTlsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "allow_insecure_transport": {
+          "description": "Let the listeners serve plaintext off loopback in production. Default\n`false`. Set `true` only where something else protects the traffic,\nsuch as a mesh that encrypts it.",
+          "type": "boolean",
+          "default": false
         },
         "image": {
           "description": "The image a container-mode instance runs when it names none, pinned by\ndigest (`timberio/vector:<tag>@sha256:<digest>`). Unset, a container\ninstance without its own `image` is refused at load. A deployment sets\nit from the stack's pinned Vector, `DFE_FETCHER_EXTRACTORS__VECTOR__IMAGE`.",
@@ -7560,6 +8031,124 @@
         }
       }
     },
+    "ServerTlsConfig": {
+      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: cnsa2\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
+      "type": "object",
+      "properties": {
+        "profile": {
+          "description": "`cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients\nonly and fails here.",
+          "$ref": "#/$defs/CryptoProfile",
+          "default": "cnsa2"
+        },
+        "exception": {
+          "description": "What this listener adds to `cnsa2` for clients that can't meet it,\nwith the reason, as in [`TlsException`].",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsException"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "cert_file": {
+          "description": "PEM certificate chain, leaf first.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cert_secret": {
+          "description": "Secret spec for the PEM certificate chain.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_file": {
+          "description": "PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "key_secret": {
+          "description": "Secret spec for the PEM private key.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ca_files": {
+          "description": "PEM CA files client certificates must chain to. One path or a list.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": []
+        },
+        "ca_secret": {
+          "description": "Secret spec for the PEM CA bundle.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "client_auth": {
+          "description": "Whether clients are asked for a certificate. Default `none`.",
+          "$ref": "#/$defs/ClientAuth",
+          "default": "none"
+        },
+        "reload_interval_secs": {
+          "description": "How often the sources are re-read, in seconds. `0` turns reload off.\nDefault 30.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 30
+        },
+        "handshake_timeout_ms": {
+          "description": "How long a client has to finish its handshake, in milliseconds.\nDefault 10,000.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "default": 10000
+        }
+      },
+      "additionalProperties": false
+    },
+    "ClientAuth": {
+      "description": "Whether a server asks clients for a certificate.",
+      "oneOf": [
+        {
+          "description": "No client certificate is asked for.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "A client certificate is checked against the CA when one is presented.",
+          "type": "string",
+          "const": "optional"
+        },
+        {
+          "description": "Every client presents a certificate that chains to the CA.",
+          "type": "string",
+          "const": "required"
+        }
+      ]
+    },
     "VectorInstance": {
       "description": "A managed Vector instance configuration.",
       "type": "object",
@@ -7569,8 +8158,8 @@
           "type": "string"
         },
         "mode": {
-          "description": "Run mode: \"container\" or \"sidecar\".",
-          "type": "string",
+          "description": "Run mode.",
+          "$ref": "#/$defs/VectorMode",
           "default": "container"
         },
         "image": {
@@ -7611,6 +8200,21 @@
       "required": [
         "name",
         "topic"
+      ]
+    },
+    "VectorMode": {
+      "description": "How a Vector instance runs.",
+      "oneOf": [
+        {
+          "description": "The fetcher runs it as a container.",
+          "type": "string",
+          "const": "container"
+        },
+        {
+          "description": "It runs beside the fetcher and pushes to it.",
+          "type": "string",
+          "const": "sidecar"
+        }
       ]
     },
     "AcknowledgementsConfig": {
@@ -7670,7 +8274,7 @@
       }
     },
     "KafkaConfig": {
-      "description": "Legacy Kafka producer configuration.\n\n**Deprecated:** Use `output.kafka` (scalo `KafkaConfig`) instead.\nThis struct is kept for backward compatibility with existing config files\nthat use the top-level `kafka:` section. Will be removed in next major version.\n\nMigration: move your `kafka:` settings under `output.kafka:` using scalo\n`KafkaConfig` format (profiles, `librdkafka_overrides`, standard field names).",
+      "description": "The Kafka producer. `output.kafka`, scalo's own section with its profiles,\nreplaces everything here but `topic_suffix` when set.",
       "type": "object",
       "properties": {
         "brokers": {
@@ -7737,7 +8341,7 @@
           }
         },
         "librdkafka_overrides": {
-          "description": "Raw librdkafka properties, winning over `producer` and every setting\nscalo derives, on each producer this section builds: the output, the\nDLQ, and a bus destination with no broker settings of its own.\n`message.max.bytes` here sets the producer's record ceiling, and\n`producer.batch_size` is held under it. Not read when `output.kafka`\nis set, which replaces this section.",
+          "description": "Raw librdkafka properties, winning over `producer` and every setting\nscalo derives, on each producer this section builds: the output, the\nDLQ, and a bus destination with no broker settings of its own.\n`message.max.bytes` here sets the producer's record ceiling, and\n`producer.batch_size` is held under it. Not read when `output.kafka`\nis set.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
@@ -7859,184 +8463,6 @@
         }
       }
     },
-    "CryptoProfile": {
-      "description": "The TLS profile.",
-      "oneOf": [
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 then SecP384r1MLKEM1024 then\nP-384, ECDSA P-384 and ML-DSA-87 signatures. CNSA 2.0 post-quantum key\nexchange with a classical fallback.",
-          "type": "string",
-          "const": "cnsa2"
-        },
-        {
-          "description": "TLS 1.3 only, AES-256-GCM, ML-KEM-1024 and ML-DSA-87 alone: the IETF\nCNSA 2.0 TLS profile, draft-becker-cnsa2-tls-profile. Takes no\nexception.",
-          "type": "string",
-          "const": "cnsa2-strict"
-        },
-        {
-          "description": "Clients only: `cnsa2`, then TLS 1.2, AES-128-GCM, the ECDHE AES-GCM\nTLS 1.2 suites, X25519MLKEM768, X25519 and P-256, and the RSA and\nECDSA schemes public CAs sign with.",
-          "type": "string",
-          "const": "public-web"
-        }
-      ]
-    },
-    "TlsException": {
-      "description": "A built-in exception's name, or an exception spelt out with a name, a reason and the axes it widens.",
-      "anyOf": [
-        {
-          "type": "string",
-          "enum": [
-            "public-rest"
-          ]
-        },
-        {
-          "description": "A [`TlsException`] as config writes it. Each axis takes a list, or one\nstring of comma-separated names, which is how an env var sets it.",
-          "type": "object",
-          "properties": {
-            "name": {
-              "description": "Labels the exception's handshakes on `tls_handshakes_total`: letters,\ndigits, `.`, `_` and `-`, at most 63, and not `none`.",
-              "type": "string",
-              "default": ""
-            },
-            "reason": {
-              "description": "Why this peer can't do the profile, logged once at startup.",
-              "type": "string",
-              "default": ""
-            },
-            "extends": {
-              "description": "Published configurations to add: `mozilla-modern`,\n`mozilla-intermediate` or `iana-recommended`.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "versions": {
-              "description": "Versions to add, such as `tls12`.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "ciphers": {
-              "description": "Cipher suites to add.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "groups": {
-              "description": "Key-exchange groups to add.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            },
-            "signatures": {
-              "description": "Signature schemes to add, such as `public_pki`.",
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "array",
-                  "items": {
-                    "type": [
-                      "string",
-                      "integer"
-                    ]
-                  }
-                }
-              ],
-              "default": []
-            }
-          },
-          "additionalProperties": false
-        }
-      ]
-    },
-    "TrustChoice": {
-      "description": "Which certificates a client accepts a server's certificate from.\n\nEvery choice trusts the CA files given beside it, and `bundle` trusts\nnothing else.",
-      "oneOf": [
-        {
-          "description": "The OS root store, read through `rustls-native-certs` and checked by\nrustls.",
-          "type": "string",
-          "const": "native"
-        },
-        {
-          "description": "The OS verifier, through `rustls-platform-verifier`, so Windows and\nmacOS apply their own policy and revocation checks.",
-          "type": "string",
-          "const": "platform"
-        },
-        {
-          "description": "Only the CA files given: an exclusive pin, with no OS root trusted.",
-          "type": "string",
-          "const": "bundle"
-        }
-      ]
-    },
-    "SpkiPin": {
-      "description": "SHA-256 of a server certificate's SubjectPublicKeyInfo, in base64 or 64 hex digits.",
-      "type": "string",
-      "pattern": "^([0-9A-Fa-f]{64}|[A-Za-z0-9+/]{43}=)$"
-    },
-    "KeyShare": {
-      "description": "Which key share a client sends first.",
-      "oneOf": [
-        {
-          "description": "The profile's order: a post-quantum group first.",
-          "type": "string",
-          "const": "profile"
-        },
-        {
-          "description": "A classical group first, with the post-quantum groups listed but not\nshared, for a receiver behind a middlebox that drops the larger\nClientHello. A server that prefers a post-quantum group asks for it in\na second round trip.",
-          "type": "string",
-          "const": "classical"
-        }
-      ]
-    },
     "ProducerConfig": {
       "description": "Kafka producer settings.\n\nEvery field is unset by default and a field left unset is not sent, so the\nproducer runs on scalo's own settings (batch size, linger, codec at its\nlevel, acks, retries) and a change to those reaches the fetcher. Set a\nfield to override scalo for that one property.",
       "type": "object",
@@ -8099,25 +8525,6 @@
         }
       }
     },
-    "BufferConfig": {
-      "description": "Buffer and memory configuration.",
-      "type": "object",
-      "properties": {
-        "memory_limit": {
-          "description": "Memory guard limit in bytes. 0 auto-detects 85% of the cgroup limit (of\nsystem memory outside a cgroup), or cgroup v2 `memory.high` when that is lower.",
-          "type": "integer",
-          "format": "uint",
-          "minimum": 0,
-          "default": 0
-        },
-        "pressure_threshold": {
-          "description": "Memory pressure threshold (0.0-1.0).",
-          "type": "number",
-          "format": "double",
-          "default": 0.8
-        }
-      }
-    },
     "MetricsConfig": {
       "description": "Metrics configuration.",
       "type": "object",
@@ -8149,11 +8556,18 @@
           "default": "cascade"
         },
         "queue_capacity": {
-          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000.",
+          "description": "Bounded mpsc capacity. When the queue is full, `try_send` returns\n`QueueFull` (overflow=Drop). Sized for failure-burst tolerance.\nDefault 10_000. 0 counts as 1.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 10000
+        },
+        "max_queued_bytes": {
+          "description": "Bytes of entries that wait in the queue or in a write, each rounded up\nto 1 KiB. Past it the queue is full, as at `queue_capacity`. An entry\nlarger than the limit waits for an empty queue. 0 is no limit. Default\n[`DEFAULT_MAX_QUEUED_BYTES`].",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0,
+          "default": 67108864
         },
         "batch_size": {
           "description": "Drain coalesces up to this many entries into one backend write.\nDefault 256.",
@@ -8163,21 +8577,20 @@
           "default": 256
         },
         "flush_interval_ms": {
-          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms.",
+          "description": "Flush a partial batch after this duration, even if not full.\nDefault 100 ms. 0 counts as 1.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
           "default": 100
         },
         "max_payload_bytes": {
-          "description": "Bytes an entry's payload and copied header values keep together: a\nlonger payload is cut and the entry marked `truncated` with its\noriginal length, so it lands where the whole record could not, and a\nheader value that does not fit is left out. `None` keeps every\npayload whole. Default [`DEFAULT_MAX_PAYLOAD_BYTES`].",
+          "description": "Bytes an entry's payload and copied header values keep together, on\nevery backend: a longer payload is cut and the entry marked `truncated`\nwith its original length, and a header value that does not fit is left\nout. Unset, the default, cuts only what Kafka is given, to\n[`DEFAULT_MAX_PAYLOAD_BYTES`] or to fit a lower `message.max.bytes`, and\na file or HTTP backend gets the whole entry. `null` in a config file\ncuts nothing, as `Some(usize::MAX)` does.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint",
-          "minimum": 0,
-          "default": 524288
+          "minimum": 0
         },
         "file": {
           "description": "File backend configuration.",
@@ -8192,6 +8605,7 @@
             },
             "max_bytes": null,
             "max_files": null,
+            "max_total_bytes": null,
             "naming": "stamped",
             "durable": false,
             "file_mode": null,
@@ -8220,7 +8634,7 @@
           "const": "cascade"
         },
         {
-          "description": "Write every batch to all enabled backends. The write succeeds when at\nleast one backend takes the whole batch, and fails only when none does.",
+          "description": "Write every batch to all enabled backends. The write succeeds once each\nentry of the batch is in at least one of them.",
           "type": "string",
           "const": "fan_out"
         },
@@ -8230,7 +8644,7 @@
           "const": "file_only"
         },
         {
-          "description": "Kafka backend only (matches a typical consumer's current behaviour).",
+          "description": "Kafka backend only.",
           "type": "string",
           "const": "kafka_only"
         }
@@ -8297,7 +8711,7 @@
           }
         },
         "max_bytes": {
-          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: no size\nrotation. Works beside the time rotation: either rotates.",
+          "description": "Rotate before a write that would take the file past this many bytes.\nA write into an empty file always lands, however large. Unset: an eighth\nof `max_total_bytes`, or no size rotation without one. Works beside the\ntime rotation: either rotates.",
           "type": [
             "integer",
             "null"
@@ -8316,6 +8730,16 @@
           "minimum": 0,
           "default": null
         },
+        "max_total_bytes": {
+          "description": "The most bytes the file and its rotated files take together. The oldest\nrotated ones are deleted at each rotation, and `max_bytes` is an eighth\nof this when unset. Unset or `0`: no limit. The file DLQ has a default of\nits own, 1 GiB or twice `max_bytes`, unless `max_files` is set with\n`max_bytes`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": null
+        },
         "naming": {
           "description": "How rotated files are named: `stamped` (default) or `numbered`.",
           "$ref": "#/$defs/RotatedNaming",
@@ -8327,7 +8751,7 @@
           "default": false
         },
         "file_mode": {
-          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport, where it is `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
+          "description": "Mode for files the writer creates, before the umask. Unset: `0666`\nbefore the umask, except in the file transport and the file DLQ, where it\nis `0600`.\nUnix only: a Windows file takes its folder's ACL. Existing files keep\ntheirs.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -8339,7 +8763,7 @@
           "default": null
         },
         "dir_mode": {
-          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport, where it is\n`0700`. Unix only.",
+          "description": "Mode for directories the writer creates, before the umask. Unset:\n`0777` before the umask, except in the file transport and the file DLQ,\nwhere it is `0700`. Unix only.",
           "anyOf": [
             {
               "$ref": "#/$defs/FileMode"
@@ -8420,7 +8844,7 @@
           "default": null
         },
         "send_timeout_ms": {
-          "description": "How long a `flush` or the shutdown waits for the broker to ack the\nentries queued to Kafka, in milliseconds. Entries still unacked then\nare purged and counted as dropped. The purge adds a wait of up to 5 s\nfor the purged entries' delivery reports, so `0` skips the ack wait\nbut not that one. Default 5000.",
+          "description": "How long a `flush` or the shutdown waits for the broker to ack the\nentries queued to Kafka, in milliseconds. Entries still unacked then\nare purged and counted as dropped. The purge adds a wait of up to 5 s\nfor the purged entries' delivery reports, so `0` skips the ack wait\nbut not that one. Entries rejected in a shared batch are sent again\nwith a second wait as long. Default 5000.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -8477,7 +8901,7 @@
           "default": null
         },
         "topic_suffix": {
-          "description": "Suffix appended to source topic names (e.g., \"_land\").\nIf set, takes precedence over legacy `kafka.topic_suffix`.",
+          "description": "Suffix appended to source topic names (e.g., \"_land\").\nIf set, takes precedence over `kafka.topic_suffix`.",
           "type": [
             "string",
             "null"
@@ -8827,7 +9251,7 @@
           "const": "production"
         },
         {
-          "description": "Development/test profile: fast iteration, low memory.\n\nCooperative rebalancing, fast reconnects, debug logging.\nSSL certificate verification disabled by default.",
+          "description": "Development/test profile: fast iteration, low memory.\n\nCooperative rebalancing, fast reconnects, debug logging.",
           "type": "string",
           "const": "devtest"
         }
@@ -8865,87 +9289,6 @@
         "preferred_suffix",
         "suppressed_suffix"
       ]
-    },
-    "ClientTlsConfig": {
-      "description": "The `tls:` section every TLS client reads: a profile, a trust choice, CA\nfiles, an optional client certificate, key pins, the name the server's\ncertificate is checked against, and the key share sent first.\n\nA transport that cannot honour a key says so at config load: Kafka takes no\npin, server name or key share, and `platform` trust only on Windows.",
-      "type": "object",
-      "properties": {
-        "profile": {
-          "description": "`cnsa2` (default), `cnsa2-strict`, or `public-web` for an HTTP client\nreaching public sites. A Kafka connection rejects `public-web`.",
-          "$ref": "#/$defs/CryptoProfile",
-          "default": "cnsa2"
-        },
-        "exception": {
-          "description": "What this connection adds to `cnsa2` for a peer that can't meet it,\nwith the reason, as in [`TlsException`]. Kafka takes groups, signatures\nand TLS 1.2 suites, never TLS 1.3 suites.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TlsException"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "trust": {
-          "description": "`native` (default), `platform` or `bundle`, as in [`TrustChoice`].",
-          "$ref": "#/$defs/TrustChoice",
-          "default": "native"
-        },
-        "ca_paths": {
-          "description": "CA PEM files, trusted beside the OS store under `native` and\n`platform`, and alone under `bundle`. One path or a list.",
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          ],
-          "default": []
-        },
-        "client_cert_path": {
-          "description": "Client certificate PEM for mutual TLS, with `client_key_path`.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "client_key_path": {
-          "description": "Client private key PEM for mutual TLS, with `client_cert_path`. May\nname the same file when it holds both.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "pin_sha256": {
-          "description": "SHA-256 pins on the server's public key, as in [`SpkiPin`]. Once the\nchain verifies, the key must match one. Empty checks no key.",
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SpkiPin"
-          },
-          "default": []
-        },
-        "server_name": {
-          "description": "The name checked against the server's certificate and sent as SNI.\nDefault the endpoint's host.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_share": {
-          "description": "`profile` (default) sends the profile's first group, a post-quantum\none. `classical` sends a classical share first.",
-          "$ref": "#/$defs/KeyShare",
-          "default": "profile"
-        }
-      },
-      "additionalProperties": false
     },
     "KafkaSizingConfig": {
       "description": "Kafka sizing surface: profile + named per-knob overrides + raw escape hatch.\n\nResolution precedence (lowest to highest), the same on every producer and\nconsumer path:\n1. `SelfRegulationProfile` defaults\n2. Named knobs in `consumer` / `producer` (explicit `Some(v)` wins)\n3. Raw librdkafka maps `consumer_librdkafka` / `producer_librdkafka`\n4. [`KafkaConfig::librdkafka_overrides`], which the transport applies after\n   this whole surface\n\nThe raw maps are logged (one line per key) when they override a property\nthat the sizing surface depends on (the fetch byte sizes and\n`enable.auto.commit`).",
@@ -9222,7 +9565,7 @@
           "default": null
         },
         "allow_insecure_transport": {
-          "description": "Let `listen` serve plaintext in production. Default `false`: the build\nrefuses a production listener with no `listen_tls`, so data never\narrives in the clear by accident. A loopback `listen` (127.0.0.0/8,\n`::1` or `localhost`) needs no opt-in. Set `true` only for an audited\ncase, such as mesh-encrypted in-cluster traffic.",
+          "description": "Let `listen` serve plaintext in production. Default `false`: the build\nrefuses a production listener with no `listen_tls`, so data never\narrives in the clear by accident. A loopback `listen` (127.0.0.0/8 or\n`::1`) needs no opt-in. Set `true` only for an audited\ncase, such as mesh-encrypted in-cluster traffic.",
           "type": "boolean",
           "default": false
         },
@@ -9263,14 +9606,14 @@
           "default": 16777216
         },
         "max_batch_records": {
-          "description": "Records and headers one `RouteBatch` may hold, a header counting as\none. The receiver refuses a message past it with `ResourceExhausted`\nbefore decoding it, and the sender splits a block to stay within it.\nA Vector push counts its events, log fields, map entries, list items\nand metric tags against it the same way.\nEvery gRPC receiver in a process decodes with the lowest set. `0` is\nno limit. Default 1,000,000, about 100 MiB decoded.",
+          "description": "Records and headers one `RouteBatch` may hold, a header counting as\none. The receiver refuses a message past it with `OutOfRange`\nbefore decoding it, and the sender splits a block to stay within it.\nA Vector push counts its events, log fields, map entries, list items\nand metric tags against it the same way.\nEvery gRPC receiver in a process decodes with the lowest set. `0` is\nno limit. Default 1,000,000, about 100 MiB decoded.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
           "default": 1000000
         },
         "max_queued_bytes": {
-          "description": "Payload bytes the receive queue holds before a push is refused with\n`ResourceExhausted`, or `Unavailable` for a Vector push, which senders\nretry. A push into an empty queue is always taken. `0` turns it off.\nDefault 64 MiB.",
+          "description": "Payload, key and header bytes the receive queue holds before a push is refused with\n`ResourceExhausted`, or `Unavailable` for a Vector push, which senders\nretry. A push into an empty queue is always taken. `0` turns it off.\nDefault 64 MiB.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -9297,6 +9640,16 @@
           "minimum": 0,
           "default": 10000
         },
+        "tcp_recv_buffer_bytes": {
+          "description": "Receive buffer (`SO_RCVBUF`) of each connection the receive server\naccepts, in bytes. `0` leaves the size to the kernel. Unset, 128 KiB\nwith a pressure governor or memory guard attached, else the kernel's.\nA set size caps one connection at about that much per round trip.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0,
+          "default": null
+        },
         "http2_keepalive_interval_ms": {
           "description": "How often the server PINGs an idle connection, in milliseconds. `0`\nturns the PING off. Default 60 s.",
           "type": "integer",
@@ -9305,7 +9658,7 @@
           "default": 60000
         },
         "http2_keepalive_timeout_ms": {
-          "description": "How long a PING may go unanswered before the server closes the\nconnection, in milliseconds. Default 20 s.",
+          "description": "How long a PING may go unanswered, or a new connection go without its\nHTTP/2 preface, before the server closes it, in milliseconds. `0` waits\nfor the preface for ever. Default 20 s.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -9390,124 +9743,6 @@
           }
         }
       }
-    },
-    "ServerTlsConfig": {
-      "description": "The `tls:` section every TLS server reads: a profile, and where its\ncertificate, key and client CA come from.\n\nThe certificate and key each take a `*_file` path or a `*_secret` spec,\nnever both, and the client CA takes `ca_files` or `ca_secret`. A spec is\nanything `scalo::secrets::resolve` reads (`vault:`, `file:`, `aws:`,\n`env:`) and needs the `secrets` feature.\n\n```yaml\ntls:\n  profile: cnsa2\n  cert_file: /etc/tls/tls.crt       # or cert_secret: vault:kv/app/tls:cert\n  key_file: /etc/tls/tls.key        # or key_secret\n  ca_files: /etc/tls/ca.crt         # or a list, or ca_secret\n  client_auth: none                 # none | optional | required\n  reload_interval_secs: 30\n  handshake_timeout_ms: 10000\n```",
-      "type": "object",
-      "properties": {
-        "profile": {
-          "description": "`cnsa2` (default) or `cnsa2-strict`. `public-web` is for clients\nonly and fails here.",
-          "$ref": "#/$defs/CryptoProfile",
-          "default": "cnsa2"
-        },
-        "exception": {
-          "description": "What this listener adds to `cnsa2` for clients that can't meet it,\nwith the reason, as in [`TlsException`].",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TlsException"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "cert_file": {
-          "description": "PEM certificate chain, leaf first.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "cert_secret": {
-          "description": "Secret spec for the PEM certificate chain.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_file": {
-          "description": "PEM private key.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "key_secret": {
-          "description": "Secret spec for the PEM private key.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "ca_files": {
-          "description": "PEM CA files client certificates must chain to. One path or a list.",
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            }
-          ],
-          "default": []
-        },
-        "ca_secret": {
-          "description": "Secret spec for the PEM CA bundle.",
-          "type": [
-            "string",
-            "null"
-          ],
-          "default": null
-        },
-        "client_auth": {
-          "description": "Whether clients are asked for a certificate. Default `none`.",
-          "$ref": "#/$defs/ClientAuth",
-          "default": "none"
-        },
-        "reload_interval_secs": {
-          "description": "How often the sources are re-read, in seconds. `0` turns reload off.\nDefault 30.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 30
-        },
-        "handshake_timeout_ms": {
-          "description": "How long a client has to finish its handshake, in milliseconds.\nDefault 10,000.",
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 10000
-        }
-      },
-      "additionalProperties": false
-    },
-    "ClientAuth": {
-      "description": "Whether a server asks clients for a certificate.",
-      "oneOf": [
-        {
-          "description": "No client certificate is asked for.",
-          "type": "string",
-          "const": "none"
-        },
-        {
-          "description": "A client certificate is checked against the CA when one is presented.",
-          "type": "string",
-          "const": "optional"
-        },
-        {
-          "description": "Every client presents a certificate that chains to the CA.",
-          "type": "string",
-          "const": "required"
-        }
-      ]
     },
     "CoalesceConfig": {
       "description": "How `send_batch` joins small blocks for one endpoint into one `RouteBatch`\ncall.\n\nWhen a call slot is free, the next queued block goes out with every block\nqueued behind it, up to `max_batch_bytes` and `max_message_size` encoded,\nwith no timer. A block at that cap or over it is sent at once on its own.\n`send_timeout_ms` bounds the wait for a slot too.",
@@ -9639,7 +9874,7 @@
           "default": ""
         },
         "default_window_hours": {
-          "description": "The widest span one tick fetches, in hours, and the lookback when no\ncursor exists -- a source further behind than this drains a span per\ntick, floored at the fetch interval.",
+          "description": "The widest span one tick fetches, in hours, and the lookback when no\ncursor exists -- a source further behind than this drains a span per\ntick, floored at the time from one tick to the next.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -9683,7 +9918,7 @@
           "default": 0.8
         },
         "runtime_feed": {
-          "description": "Let `ServiceRuntime` feed the pressure from the process: the memory\nguard's reading into the memory gate and the `scaling_memory_pressure`\ngauge once a second, and whatever the app hands to\n`feed_component`, `feed_kafka_lag` and `feed_sink_circuit`.\n\nOff by default, because it changes what KEDA scales on. With it on,\nmemory at `memory_gate_threshold` of the limit serves 100.0, and an open\nsink circuit serves 0.0, which a service that never fed either did not.",
+          "description": "Let `ServiceRuntime` feed the pressure from the process: the memory\nguard's reading into the memory gate and the `scaling_memory_pressure`\ngauge once a second, and whatever the app hands to\n`feed_component`, `feed_kafka_lag` and `feed_sink_circuit`. The batch\nengine also reports a sink that has failed for 10 s.\n\nOff by default, because it changes what KEDA scales on. With it on,\nmemory at `memory_gate_threshold` of the limit serves 100.0, and an open\nsink circuit or a failing sink serves 0.0, which a service that fed\nneither did not.",
           "type": "boolean",
           "default": false
         }

@@ -775,12 +775,12 @@ def _awaiting_restart(settings: Any) -> dict[IngestListener, list[str]]:
         for name in {restart.telemetry_name for restart in recorded.values()}
     }
     waiting: dict[IngestListener, list[str]] = {}
-    taken: list[IngestListener] = []
+    taken: dict[IngestListener, appconfig.ListenerRestart] = {}
     for listener, restart in recorded.items():
         start = started[restart.telemetry_name]
-        # Whole seconds, which is all an app's start time may carry.
-        if start is not None and start >= int(restart.since):
-            taken.append(listener)
+        # A start time may carry whole seconds only, so one in the write's second may precede it.
+        if start is not None and start > int(restart.since):
+            taken[listener] = restart
         else:
             waiting[listener] = [restart.command]
     if taken:

@@ -12,6 +12,7 @@ the whole point of this layer is that the overlay stopped short of the container
 so proving the overlay changed would prove nothing.
 """
 
+import dataclasses
 import os
 import shutil
 import uuid
@@ -1223,19 +1224,22 @@ class TestWhatTakingTheChangeCosts:
         assert rendered[RECEIVER].restart_required
 
     @pytest.mark.parametrize(
-        ("path", "value"),
+        ("path", "value", "restarts"),
         [
-            ("config.server.ip_filter.mode", "allowlist"),
-            ("config.server.rate_limit.enabled", True),
-            ("config.server.auth.mode", "bearer"),
-            ("config.server.max_body_size", 1024),
+            ("config.server.ip_filter.mode", "allowlist", True),
+            ("config.server.rate_limit.enabled", True, True),
+            ("config.server.max_body_size", 1024, True),
+            ("config.server.auth.mode", "bearer", False),
+            ("config.splunk_hec.auth.mode", "bearer", False),
+            ("config.grpc.auth.mode", "bearer", True),
+            ("config.otlp.auth.mode", "bearer", True),
+            ("config.grpc.auth.bearer.refresh_interval_secs", 5, False),
+            ("config.health.enabled", False, True),
         ],
     )
-    def test_a_server_setting_the_http_listener_binds_restarts_the_receiver(
-        self, crud, tmp_path, path, value
+    def test_a_listener_setting_restarts_the_receiver_only_where_it_binds_it(
+        self, crud, tmp_path, path, value, restarts
     ):
-        # The HTTP listener reads these once when it starts serving. Only the
-        # bearer tokens reload.
         settings = _settings(tmp_path)
         app = _deploy(crud, RECEIVER, config__routing__default_source="main")
         appconfig.render(crud, settings)
@@ -1245,7 +1249,63 @@ class TestWhatTakingTheChangeCosts:
 
         rendered = {r.service: r for r in appconfig.render(crud, settings)}
 
-        assert rendered[RECEIVER].restart_required
+        assert rendered[RECEIVER].restart_required is restarts
+
+    @pytest.mark.parametrize(
+        ("started", "steps"),
+        [
+            ("none", [("mode", "bearer"), ("mode", "none")]),
+            ("bearer", [("mode", "none"), ("mode", "bearer")]),
+            ("none", [("mode", "bearer"), ("bearer.refresh_interval_secs", 5)]),
+        ],
+        ids=["on-then-back-off", "off-then-back-on", "edited-while-pending"],
+    )
+    def test_a_change_to_a_pending_auth_switch_still_waits_on_a_restart(
+        self, crud, tmp_path, started, steps
+    ):
+        settings = _settings(tmp_path)
+        app = _deploy(crud, RECEIVER, config__grpc__auth__mode=started)
+        appconfig.render(crud, settings)
+
+        for key, value in steps:
+            doc = instances.read_overlay(crud, app)
+            set_path(doc, f"config.grpc.auth.{key}", value)
+            _put(crud, app, doc)
+            rendered = {r.service: r for r in appconfig.render(crud, settings)}
+
+            assert rendered[RECEIVER].restart_required
+            assert "grpc" in appconfig.listener_restarts(settings)
+
+    def test_a_restart_replaced_since_it_was_read_is_not_dropped(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        app = _deploy(crud, RECEIVER, config__grpc__auth__mode="none")
+        appconfig.render(crud, settings)
+        read = []
+        for key, value in [("mode", "bearer"), ("bearer.refresh_interval_secs", 5)]:
+            doc = instances.read_overlay(crud, app)
+            set_path(doc, f"config.grpc.auth.{key}", value)
+            _put(crud, app, doc)
+            appconfig.render(crud, settings)
+            read.append(appconfig.listener_restarts(settings))
+
+        appconfig.drop_listener_restarts(settings, read[0])
+        kept = appconfig.listener_restarts(settings)
+        appconfig.drop_listener_restarts(settings, read[1])
+
+        assert kept == read[1]
+        assert appconfig.listener_restarts(settings) == {}
+
+    @pytest.mark.parametrize(
+        ("previous", "rendered"),
+        [("{}\n", "a: {b: {c: 1}}\n"), ("a: {b: {c: 1}}\n", "{}\n")],
+        ids=["added", "removed"],
+    )
+    def test_a_reloaded_key_leaves_no_emptied_section_behind(self, previous, rendered):
+        app = dataclasses.replace(
+            descriptor(RECEIVER), restart_paths=("config.a",), reload_paths=("config.a.b.c",)
+        )
+
+        assert not appconfig._rebinds(app, previous, rendered)
 
     def test_a_routing_change_is_still_taken_where_it_stands(self, crud, tmp_path):
         # The router is rebuilt in place, so the restart paths leave it hot.

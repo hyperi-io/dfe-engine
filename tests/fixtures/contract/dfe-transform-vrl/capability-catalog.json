@@ -46,7 +46,8 @@
               "json",
               "yaml",
               "auto"
-            ]
+            ],
+            "schema_path": "enrichment_tables[].source.format"
           }
         ]
       },

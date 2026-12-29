@@ -104,33 +104,39 @@ class ProducerFile:
 # release, never to a branch: a branch compares against whatever merged last.
 DFE_LOADER = Producer(
     repo="dfe-loader",
-    ref="v1.18.79-rc.1",
+    ref="v1.18.79-rc.2",
     dir_env="DFE_LOADER_DIR",
-    files=("src/config/pipeline.rs", "docs/config-schema.json"),
+    files=("src/config/pipeline.rs", "docs/config-schema.json", "docs/capability-catalog.json"),
 )
 DFE_RECEIVER = Producer(
     repo="dfe-receiver",
-    ref="v1.15.75-rc.1",
+    ref="v1.15.75-rc.2",
     dir_env="DFE_RECEIVER_DIR",
-    files=("docs/config-schema.json",),
+    files=("docs/config-schema.json", "docs/capability-catalog.json"),
 )
 SCALO_RS = Producer(
     repo="scalo-rs",
-    ref="v2.14.86",
+    ref="v2.15.1",
     dir_env="SCALO_RS_DIR",
     files=("tests/fixtures/cel_classifier_parity.json",),
 )
 DFE_TRANSFORM_VRL = Producer(
     repo="dfe-transform-vrl",
-    ref="v1.1.54-rc.1",
+    ref="v1.1.54-rc.2",
     dir_env="DFE_TRANSFORM_VRL_DIR",
-    files=("docs/config-schema.json",),
+    files=("docs/config-schema.json", "docs/capability-catalog.json"),
 )
 DFE_TRANSFORM_VECTOR = Producer(
     repo="dfe-transform-vector",
-    ref="v1.0.71-rc.1",
+    ref="v1.0.71-rc.2",
     dir_env="DFE_TRANSFORM_VECTOR_DIR",
-    files=("docs/config-schema.json",),
+    files=("docs/config-schema.json", "docs/capability-catalog.json"),
+)
+DFE_FETCHER = Producer(
+    repo="dfe-fetcher",
+    ref="v1.4.64-rc.2",
+    dir_env="DFE_FETCHER_DIR",
+    files=("docs/config-schema.json", "docs/capability-catalog.json"),
 )
 DFE_DEPLOY = Producer(
     repo="dfe-deploy",
@@ -153,6 +159,7 @@ PRODUCERS = (
     SCALO_RS,
     DFE_TRANSFORM_VRL,
     DFE_TRANSFORM_VECTOR,
+    DFE_FETCHER,
     DFE_DEPLOY,
 )
 

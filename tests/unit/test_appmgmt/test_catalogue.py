@@ -11,11 +11,57 @@ These assert the shipped manifest's VALUES, not that a parse succeeded: the
 model's refusals are only as trustworthy as the transports declared here.
 """
 
+import json
+import re
+from pathlib import Path
+
 import pytest
 
 from dfe_engine.appmgmt import catalogue
 from dfe_engine.appmgmt.catalogue import CatalogueError, load_catalogue
 from dfe_engine.yaml_utils import yaml_dump
+
+_CONTRACTS = Path(__file__).parents[2] / "fixtures" / "contract"
+_RESTART_HEADING = "**Requires pod restart"
+_BULLET = re.compile(
+    r"(?P<keys>`[^`]+`(?:, `[^`]+`)*)(?: other than (?P<other>`[^`]+`|the two above))?"
+)
+_TICKED = re.compile(r"`([^`]+)`")
+
+
+def _startup_bound(description: str) -> tuple[set[str], set[str]]:
+    """The keys a schema says take a restart, and the ones it excepts from those."""
+    above, heading, below = description.partition(_RESTART_HEADING)
+    assert heading, "no restart list"
+    bullets: list[str] = []
+    for line in below.rstrip().splitlines()[1:]:
+        if line.startswith("- "):
+            bullets.append(line[2:])
+        else:
+            assert line.startswith("  "), f"unparsed line {line!r}"
+            assert bullets, f"a continuation with no bullet {line!r}"
+            bullets[-1] += line
+    assert bullets, "an empty restart list"
+
+    bound: set[str] = set()
+    excepted: set[str] = set()
+    for bullet in bullets:
+        head, separator, _ = " ".join(bullet.split()).partition(" -- ")
+        found = _BULLET.fullmatch(head)
+        assert separator, f"a bullet with no reason {bullet!r}"
+        assert found, f"unparsed bullet {bullet!r}"
+        keys = [key.removesuffix(".*") for key in _TICKED.findall(found["keys"])]
+        bound.update(keys)
+        if found["other"] is None:
+            continue
+        (section,) = keys
+        if found["other"] == "the two above":
+            named = {k for k in _TICKED.findall(above) if k.startswith(f"{section}.")}
+            assert len(named) == 2, f"{section}: {sorted(named)} above, not two"
+        else:
+            named = {f"{section}.{found['other'].strip('`')}"}
+        excepted.update(named)
+    return bound, excepted
 
 
 class TestAMountedManifestWithoutOwnership:
@@ -164,6 +210,28 @@ class TestShippedManifest:
         assert reloaded <= written
         assert written - reloaded <= set(fetcher.restart_paths)
         assert not reloaded & set(fetcher.restart_paths)
+
+    @pytest.mark.parametrize(
+        "service",
+        sorted(s for s, a in catalogue.APP_CATALOGUE.items() if a.hot_reload),
+    )
+    def test_every_key_an_app_says_takes_a_restart_is_one_it_is_restarted_for(self, service):
+        app = catalogue.descriptor(service)
+        schema = json.loads((_CONTRACTS / service / "config-schema.json").read_text())
+        # The receiver's schema carries no such list.
+        if service == "dfe-receiver":
+            assert _RESTART_HEADING not in schema["description"]
+            return
+
+        bound, reloaded = _startup_bound(schema["description"])
+
+        unbound = {
+            key
+            for key in bound
+            if not any(f"config.{key}.".startswith(f"{path}.") for path in app.restart_paths)
+        }
+        assert unbound == set()
+        assert {f"config.{key}" for key in reloaded} <= set(app.reload_paths)
 
     def test_vector_reloads_its_transform_files_in_place(self):
         # It SIGHUPs Vector when only the transform files changed. The enrichment
@@ -585,10 +653,35 @@ class TestManifestParsing:
         with pytest.raises(CatalogueError, match="declares hot_reload false"):
             load_catalogue(path)
 
-    def test_a_restart_path_outside_the_config_block_is_refused(self, tmp_path):
-        path = self._manifest(tmp_path, {"hot_reload": True, "restart_paths": ["replicaCount"]})
+    @pytest.mark.parametrize(
+        "entry", ["replicaCount", "config.", "config.listen.", "config..listen"]
+    )
+    def test_a_restart_path_that_names_no_config_key_is_refused(self, tmp_path, entry):
+        path = self._manifest(tmp_path, {"hot_reload": True, "restart_paths": [entry]})
 
         with pytest.raises(CatalogueError, match=r"must be a config\. overlay path"):
+            load_catalogue(path)
+
+    def test_reload_paths_are_parts_of_the_restart_paths(self, tmp_path):
+        app = {"hot_reload": True, "restart_paths": ["config.listen"]}
+        path = self._manifest(tmp_path, {**app, "reload_paths": ["config.listen.auth"]})
+        assert load_catalogue(path)["dfe-thing"].reload_paths == ("config.listen.auth",)
+
+    @pytest.mark.parametrize(
+        ("reload_paths", "said"),
+        [
+            (["config.sinks.auth"], "below no restart_paths entry"),
+            (["config.listen"], "below no restart_paths entry"),
+            (["config.listener.auth"], "below no restart_paths entry"),
+            ("config.listen.auth", "must be a list"),
+            (["config.listen."], "has an empty segment"),
+            (["config.listen.auth."], "has an empty segment"),
+        ],
+    )
+    def test_other_reload_paths_are_refused(self, tmp_path, reload_paths, said):
+        app = {"hot_reload": True, "restart_paths": ["config.listen"]}
+        path = self._manifest(tmp_path, {**app, "reload_paths": reload_paths})
+        with pytest.raises(CatalogueError, match=said):
             load_catalogue(path)
 
     def test_restart_paths_that_are_not_a_list_are_refused(self, tmp_path):

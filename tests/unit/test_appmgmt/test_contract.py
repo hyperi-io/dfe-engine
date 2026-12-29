@@ -12,6 +12,8 @@ descending or starts double counting shows up as a changed leaf total rather tha
 as a plausible-looking list nobody checks.
 """
 
+import copy
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -60,12 +62,12 @@ HOLDING_BLOCKS = [
 # What each app's contract flattens to. Asserted exactly: these move only when an
 # app changes its own config or the flattener changes what it counts as an option.
 LEAF_COUNTS = {
-    "dfe-receiver": 411,
-    "dfe-loader": 212,
-    "dfe-archiver": 116,
-    "dfe-fetcher": 400,
-    "dfe-transform-vrl": 97,
-    "dfe-transform-vector": 123,
+    "dfe-receiver": 436,
+    "dfe-loader": 210,
+    "dfe-archiver": 118,
+    "dfe-fetcher": 413,
+    "dfe-transform-vrl": 101,
+    "dfe-transform-vector": 122,
 }
 
 APPS = sorted(LEAF_COUNTS)
@@ -218,10 +220,14 @@ class TestFlattening:
         assert by_path["config.clickhouse.insert_format"].enum == ["rowbinary", "jsoneachrow"]
 
     def test_the_capability_catalogue_supplies_an_enum_the_schema_omits(self):
-        by_path = {f.path: f for f in contract.resolve_config(_contract("dfe-loader"), {}).fields}
-        # The schema calls protocol a plain string. Only the catalogue says native
-        # is refused at startup.
-        assert by_path["config.clickhouse.protocol"].enum == ["native", "http"]
+        loader = _contract("dfe-loader")
+        schema = copy.deepcopy(loader.schema)
+        del schema["$defs"]["ClickHouseConfig"]["properties"]["protocol"]["enum"]
+
+        view = contract.resolve_config(dataclasses.replace(loader, schema=schema), {})
+
+        by_path = {f.path: f for f in view.fields}
+        assert by_path["config.clickhouse.protocol"].enum == ["http", "native"]
 
     @pytest.mark.parametrize(
         ("held", "shown"),
