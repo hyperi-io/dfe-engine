@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The estimate stored on a fire is the preview of its compiled rules, read-only."""
 
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -111,6 +112,25 @@ def test_what_the_batches_matched_counts_towards_the_estimate():
 
     estimate = CostEstimate.model_validate_json(raw)
     assert (estimate.estimated_rows, estimate.rows_in_window) == (30, 100)
+
+
+def test_counts_that_run_long_stop_and_leave_the_rest_unmeasured():
+    class _Slow(_ClickHouse):
+        def query(self, sql: str, settings: dict | None = None) -> SimpleNamespace:
+            time.sleep(0.02)
+            return super().query(sql, settings)
+
+    client = _Slow([(10, 2), (10, 2)])
+    rules = [_RULE, _RULE.model_copy(update={"where_clause": "b = 1"})]
+    spec = HuntSpec(hunt_id="h", interval_seconds=60, tenant_ids=["acme"], queries=rules)
+
+    _window, raw = measure_hunt_cost(
+        client, spec, DetectionGuardSettings(preview_timeout_seconds=0.01)
+    )
+
+    estimate = CostEstimate.model_validate_json(raw)
+    assert (len(client.queries), estimate.estimated_rows) == (1, 2)
+    assert "took all the time allowed" in " ".join(estimate.warnings)
 
 
 def test_a_direct_query_is_not_estimated_and_reads_nothing():

@@ -756,7 +756,7 @@ class ChCoordinator:
         ``completed`` is a fire whose statements committed, with *error* naming any rule
         the hunt ran without. ``failed`` is one that raised. A failed *run_now* fire keeps its ``requested`` status with the error
         beside it, so the request stays pending until a fire succeeds. An *alert* goes
-        on the row in the same write.
+        on the row in the same write. Without one, an alert the row still waits on stays.
         """
         if status not in ("completed", "failed"):
             raise ValueError(f"a finished fire is completed or failed, not {status!r}")
@@ -768,22 +768,42 @@ class ChCoordinator:
             stored = "requested"
             # The executions list tells a failed attempt from a queued one by its error.
             error = error or "failed"
-        row = [
-            hunt_id,
-            fire,
-            stored,
-            int(rows_written),
-            error,
-            float(duration_ms),
-            int(cost_window_minutes),
-            cost_estimate,
-        ]
         if alert is None:
-            self._ch.insert("hunt_run", [row], column_names=_RUN_COLUMNS, database=self._db)
-            return
-        # A retry reads the row back, so it is written as a lease is.
-        row.extend(alert.columns()[column] for column in _ALERT_COLUMNS)
-        self._insert_kept("hunt_run", [row], _RUN_COLUMNS + _ALERT_COLUMNS)
+            owed = ", ".join(
+                f"anyIf({column}, alert_status = {{waiting:String}})" for column in _ALERT_COLUMNS
+            )
+            bound: dict[str, str | int] = {"waiting": AlertStatus.WAITING.value}
+        else:
+            owed = (
+                "{alert_status:String}, {alert_tries:UInt32}, "
+                "{alert_error:String}, {alert_owed:String}"
+            )
+            bound = alert.columns()
+        self._with_quorum(
+            lambda: self._ch.command(
+                f"INSERT INTO {self._qdb}.hunt_run "  # noqa: S608 - quoted configured database, values bound
+                f"({', '.join(_RUN_COLUMNS + _ALERT_COLUMNS)}, updated) "
+                "SELECT {hunt_id:String}, {fire:Int64}, {status:String}, {rows_written:UInt64}, "
+                "{error:String}, {duration_ms:Float64}, {cost_window_minutes:UInt32}, "
+                f"{{cost_estimate:String}}, {owed}, "
+                # An aggregate with no GROUP BY gives one row even where the fire has none yet.
+                "greatest(now64(3), max(updated) + toIntervalMillisecond(1)) "
+                f"FROM {self._qdb}.hunt_run FINAL "
+                "WHERE hunt_id = {hunt_id:String} AND fire = {fire:Int64}",
+                parameters={
+                    "hunt_id": hunt_id,
+                    "fire": fire,
+                    "status": stored,
+                    "rows_written": int(rows_written),
+                    "error": error,
+                    "duration_ms": float(duration_ms),
+                    "cost_window_minutes": int(cost_window_minutes),
+                    "cost_estimate": cost_estimate,
+                    **bound,
+                },
+                settings={**self._lease_writes(), **READ_SETTINGS},
+            )
+        )
 
     # ---- alerts still owed --------------------------------------------
 
@@ -791,7 +811,7 @@ class ChCoordinator:
         """Rewrite the fire's run row with *alert*, keeping every other column.
 
         Returns:
-            False when the fire has no row to hold it.
+            False when the row no longer waits on this alert as its sender last saw it.
         """
         columns = alert.columns()
         result = self._with_quorum(
@@ -802,10 +822,16 @@ class ChCoordinator:
                 # A later version than the row it replaces, whatever the replica's clock says.
                 "greatest(now64(3), r.updated + toIntervalMillisecond(1)) AS updated) "
                 f"FROM {self._qdb}.hunt_run AS r FINAL "
-                "WHERE r.hunt_id = {h:String} AND r.fire = {f:Int64}",
+                "WHERE r.hunt_id = {h:String} AND r.fire = {f:Int64} "
+                "AND r.alert_status = {waiting:String} AND r.alert_tries = {was:UInt32} "
+                # A fire run again can put another alert on the row at the same try.
+                "AND JSONExtractInt(r.alert_owed, 'since') = {since:Int64}",
                 parameters={
                     "h": hunt_id,
                     "f": fire,
+                    "waiting": AlertStatus.WAITING.value,
+                    "was": alert.row_tries,
+                    "since": alert.since,
                     "status": columns["alert_status"],
                     "tries": columns["alert_tries"],
                     "error": columns["alert_error"],
@@ -849,9 +875,18 @@ class ChCoordinator:
         return RunAlert.waiting(int(tries), str(error), str(owed))
 
     def fire_held(self, hunt_id: str, fire: int) -> bool:
-        """Whether a runner holds the hunt's own lease for *fire*."""
-        lease = self.current_lease(hunt_id)
-        return lease is not None and lease.fire == fire and lease.lease_until > self.now()
+        """Whether any runner's marker on the hunt is live for *fire*.
+
+        A rival's dropped claim can be the hunt's latest row while the holder still runs.
+        """
+        rows = self._ch.query(
+            f"SELECT count() FROM {self._qdb}.hunt_lease FINAL "  # noqa: S608 - quoted configured database, values bound
+            "WHERE startsWith(hunt_id, {prefix:String}) AND fire = {f:Int64} "
+            "AND lease_until > {now:Int64}",
+            parameters={"prefix": f"{hunt_id}{_MARKER}", "f": fire, "now": self.now()},
+            settings=READ_SETTINGS,
+        ).result_rows
+        return int(rows[0][0]) > 0
 
     def record_misses(
         self,

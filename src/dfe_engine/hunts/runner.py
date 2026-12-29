@@ -454,41 +454,47 @@ class HuntRunner:
 
     def _record_failure(
         self,
-        hunt_id: str,
+        spec: HuntSpec,
         fire: int,
         exc: BaseException,
         duration_s: float,
         *,
         run_now: bool,
+        stopped: str | None,
     ) -> None:
-        """Store a fire that raised, unless the worker already stored the completed one.
+        """Store a fire that raised, with the alert it owes, unless the worker finished it.
 
         A notifier that fails after the statements committed must not replace that
         completed row with a failure, nor may one that lost its lease replace a peer's.
-        A failed run-now stays queued. Recording itself
-        must not escape the tick.
+        An alert that no row takes is sent from here. A failed run-now stays queued.
+        Recording itself must not escape the tick.
         """
-        if self._worker.fire_recorded(hunt_id, fire) or isinstance(exc, LeaseLostError):
-            return
-        # The executions list shows this. HuntFailures.failed logs the error's own text.
-        text = caller_message(exc) or type(exc).__name__
-        try:
-            self._coord.record_run(
-                hunt_id,
-                fire,
-                0,
-                status="failed",
-                error=text[:2000],
-                duration_ms=duration_s * 1000,
-                run_now=run_now,
-            )
-        except Exception as record_exc:
-            logger.warning(
-                "hunt execution was not recorded", hunt_id=hunt_id, error=str(record_exc)
-            )
+        hunt_id = spec.hunt_id
+        alert = self._worker.failed_alert(spec, stopped)
+        if not (self._worker.fire_recorded(hunt_id, fire) or isinstance(exc, LeaseLostError)):
+            # The executions list shows this. HuntFailures.failed logs the error's own text.
+            text = caller_message(exc) or type(exc).__name__
+            try:
+                self._coord.record_run(
+                    hunt_id,
+                    fire,
+                    0,
+                    status="failed",
+                    error=text[:2000],
+                    duration_ms=duration_s * 1000,
+                    run_now=run_now,
+                    alert=alert,
+                )
+                return
+            except Exception as record_exc:
+                logger.warning(
+                    "hunt execution was not recorded", hunt_id=hunt_id, error=str(record_exc)
+                )
+        if alert:
+            self._worker.send_unrecorded(spec, alert)
 
-    def _auto_disable(self, spec: HuntSpec, fire: int, reason: str, now: int) -> None:
-        """Stop a hunt that kept tripping a resource limit: record, count, alert.
+    def _auto_disable(self, spec: HuntSpec, reason: str, now: int) -> None:
+        """Stop a hunt that kept tripping a resource limit: record and count it.
 
         A query that busts the memory limit on its own fails at 3am too, and each
         retry fails whatever else is allocating, so the hunt stops until an operator
@@ -510,10 +516,6 @@ class HuntRunner:
                 error=str(exc),
             )
         self._metrics.auto_disabled(spec.hunt_id, reason=reason)
-        try:
-            self._worker.alert_auto_disabled(spec, fire, reason)
-        except Exception as exc:
-            logger.warning("auto-disable alert not sent", hunt_id=spec.hunt_id, error=str(exc))
 
     def _smooth(self, smoother: PhaseSmoother | None, now: int) -> None:
         """Run the smoother's cycle if one is due. A failed cycle costs nothing but the cycle."""
@@ -642,16 +644,17 @@ class HuntRunner:
                 self._failures.failed(
                     spec.hunt_id, fire, now, exc, requested=requested.get(spec.hunt_id)
                 )
+                reason = self._failures.limit_tripped(spec.hunt_id, now, exc)
                 self._record_failure(
-                    spec.hunt_id,
+                    spec,
                     fire,
                     exc,
                     time.monotonic() - run_began,
                     run_now=requested.get(spec.hunt_id) == fire,
+                    stopped=reason,
                 )
-                reason = self._failures.limit_tripped(spec.hunt_id, now, exc)
                 if reason is not None:
-                    self._auto_disable(spec, fire, reason, now)
+                    self._auto_disable(spec, reason, now)
         self._worker.retry_alerts()
         self._smooth(smoother, now)
         self._metrics.tick_completed(time.monotonic() - tick_began)

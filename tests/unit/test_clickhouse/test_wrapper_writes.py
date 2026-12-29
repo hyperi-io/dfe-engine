@@ -12,6 +12,7 @@ coordinator built over it must be able to insert rows, not only query them.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -30,9 +31,17 @@ class _RecordingConnectClient:
 
     def __init__(self) -> None:
         self.inserts: list[tuple[str, list, dict]] = []
+        self.commands: list[tuple[str, Any]] = []
 
     def insert(self, table, data, **kwargs):
         self.inserts.append((table, data, kwargs))
+        return None
+
+    def query(self, sql, **_kwargs):
+        return SimpleNamespace(result_rows=[])
+
+    def command(self, sql, parameters=None, **_kwargs):
+        self.commands.append((sql, parameters))
         return None
 
 
@@ -69,9 +78,10 @@ def test_a_coordinator_over_the_api_client_queues_a_run(wrapper_over_recorder):
 def test_a_coordinator_over_the_api_client_records_a_completed_run(wrapper_over_recorder):
     client, recorder = wrapper_over_recorder
     ChCoordinator(client, database="dfe").record_run("visible_hunt", 42, 7)
-    table, data, _kwargs = recorder.inserts[0]
-    assert table == "hunt_run"
-    assert data == [["visible_hunt", 42, "completed", 7, "", 0.0, 0, ""]]
+    [(sql, bound)] = recorder.commands
+    assert sql.startswith("INSERT INTO `dfe`.hunt_run ")
+    assert (bound["hunt_id"], bound["fire"]) == ("visible_hunt", 42)
+    assert (bound["status"], bound["rows_written"]) == ("completed", 7)
 
 
 def test_an_insert_carries_the_attribution_tag(wrapper_over_recorder):

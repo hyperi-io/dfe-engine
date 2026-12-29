@@ -23,6 +23,7 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 from scalo.logger import logger
 
 from dfe_engine.hunts.ch_coordinator import LeaseLostError
+from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.org_fence import rule_settings
 from dfe_engine.hunts.rule_batches import HuntFaultError
@@ -264,13 +265,51 @@ def _steps(lost_at: int) -> list[str]:
 
 
 def test_a_fire_that_loses_its_lease_writes_nothing_more():
-    written = ["insert", "insert", "insert", "record_misses", "set_watermark"]
+    written = ["insert", "insert", "insert", "record_misses", "record_run", "set_watermark"]
     whole = [step for write in written for step in ("check", write)]
 
     # The rule's detections, its summary at the cap, and the direct query.
-    assert _steps(0) == [*whole, "record_run"]
+    assert _steps(0) == whole
     for lost_at in range(1, len(written) + 1):
         assert _steps(lost_at) == whole[: 2 * lost_at - 1]
+
+
+@pytest.mark.parametrize(
+    ("matches", "stored", "first", "want"),
+    [
+        pytest.param(1, 0, 1, "detected **1** result", id="stored_by_this_try"),
+        pytest.param(0, 1, 0, None, id="stored_by_an_earlier_try"),
+    ],
+)
+def test_a_failed_fire_of_shared_rules_alerts_only_what_this_try_stored(
+    matches, stored, first, want
+):
+    found = [[1, "acme", matches, 0, 0, stored, [(1, 1, UUID(int=1))] * first]]
+
+    def query(sql: str, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(result_rows=found if "groupArraySortedIf" in sql else [[0]])
+
+    def unrecorded(*_args: object, **_kwargs: object) -> None:
+        raise DatabaseError("Code: 999. DB::Exception: no")
+
+    coord = SimpleNamespace(
+        now=lambda: 0,
+        check_lease=lambda _hunt_id: None,
+        get_watermark=lambda _hunt_id: 1_000_000,
+        get_safe_horizon_mark=lambda _hunt_id, _mark: None,
+        record_misses=unrecorded,
+    )
+    ch = SimpleNamespace(query=query, command=lambda _sql, **_kwargs: _FakeSummary(1))
+    notifier = MatchNotifier(global_channels=["json://example.invalid/x"])
+    worker = HuntWorker(ch, coord, notifier=notifier)  # ty: ignore[invalid-argument-type]
+    spec = batch_spec([batch_rule("r0", "dfe")])
+
+    with pytest.raises(DatabaseError):
+        worker.run(spec, 1_000_000 + INTERVAL)
+    alert = worker.failed_alert(spec, None)
+
+    assert (alert is None) if want is None else (alert is not None and want in alert.body)
+    assert worker.failed_alert(spec, None) is None
 
 
 class _Recording:

@@ -98,6 +98,7 @@ from dfe_engine.hunts.rule_compiler import (
     UNSEEN_TOKEN,
     summary_sql,
 )
+from dfe_engine.hunts.run_alert import RunAlert
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.safe_horizon import DEFERRED_SINCE, SAFE_FROM, read_safe_horizon
 from dfe_engine.settings import (
@@ -227,6 +228,26 @@ class _Turn:
     reasons: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _Stored:
+    """What one try of a fire has newly stored, which is what it alerts if it fails.
+
+    Attributes:
+        rows: Rows written, none of them by an earlier try.
+        matched: How many records each rule matched.
+        on_row: Whether the fire's run row holds its alert.
+    """
+
+    rows: int = 0
+    matched: dict[str, int] = field(default_factory=dict)
+    on_row: bool = False
+
+    def add(self, rule_id: str, rows: int, matches: int) -> None:
+        self.rows += rows
+        if rule_id and matches:
+            self.matched[rule_id] = self.matched.get(rule_id, 0) + matches
+
+
 class HuntWorker:
     """Runs a hunt's windowed query and advances its watermark on success."""
 
@@ -282,9 +303,10 @@ class HuntWorker:
         # None leaves the fire's cost unmeasured. The runner passes the detection guard
         # only with hunts.measure_fire_cost on, because the preview runs inside the lease.
         self._guard = guard
-        # Each hunt's last fire whose execution row was written, so a later failure of
-        # the notifier is not recorded over the completed fire.
+        # Each hunt's last fire whose row and watermark were both written, so a later
+        # failure is not recorded over the completed fire.
         self._recorded: dict[str, int] = {}
+        self._stored: dict[str, _Stored] = {}
         # None tries a Sigma rule that missed again on every fire.
         self._failures = failures
         self._memory = {"max_memory_usage": str(max_memory)} if max_memory else {}
@@ -299,7 +321,7 @@ class HuntWorker:
                 del kept[hunt_id]
 
     def fire_recorded(self, hunt_id: str, fire: int) -> bool:
-        """Whether this worker stored an execution row for the hunt's latest fire, *fire*."""
+        """Whether this worker finished the hunt's latest fire, *fire*, watermark and all."""
         return self._recorded.get(hunt_id) == fire
 
     def _execution_cost(self, spec: HuntSpec, batched_per_minute: float) -> tuple[int, str]:
@@ -567,8 +589,9 @@ class HuntWorker:
         seconds: int,
         settings: dict[str, str],
         began_ms: int,
+        stored: _Stored,
     ) -> tuple[int, dict[str, str], set[str], dict[str, int]]:
-        """Run the hunt's Sigma rules over ``[read_start, end)``.
+        """Run the hunt's Sigma rules over ``[read_start, end)``, adding to *stored* as they do.
 
         Returns:
             The rows written, why each rule that missed did, those that ran for some of
@@ -665,6 +688,7 @@ class HuntWorker:
                 reason = refused.get((rule_id, one.org), "")
                 if not reason:
                     written += one.stored + len(one.first)
+                    stored.add(rule_id, len(one.first), one.matches)
                     self._metrics.detection_latency(
                         spec.hunt_id, ((now_ms - loaded) / 1000 for loaded, *_ in one.first)
                     )
@@ -673,6 +697,7 @@ class HuntWorker:
                         spec, part.group, one, fire, settings | self._memory, unwritten=reason
                     )
                     written += 1
+                    stored.add(rule_id, 1, one.matches if reason else 0)
             orgs: dict[str, set[str]] = {}
             for rule_id, org in refused:
                 orgs.setdefault(rule_id, set()).add(org)
@@ -760,6 +785,7 @@ class HuntWorker:
                 was refused or it names none. The watermark does NOT advance.
                 Raised unlogged: the runner logs it with its back-off.
         """
+        stored = self._stored[spec.hunt_id] = _Stored()
         runs_none = spec.idle or bool(spec.missed_rules)
         if spec.customers is not None and not spec.customers and not runs_none:
             raise NoHuntCustomers(
@@ -820,6 +846,7 @@ class HuntWorker:
                 seconds=statement_seconds(spec.interval_seconds, complete, end),
                 settings=settings,
                 began_ms=began_ms,
+                stored=stored,
             )
         missed = {**spec.missed_rules, **spec.skipped_rules, **failed}
         alone: set[str] = set()
@@ -888,6 +915,7 @@ class HuntWorker:
                 continue
             rows = written_rows(result)
             written += rows
+            stored.add(statement.rule_id, rows, rows)
             found = rows
             if began_ms is not None and rows and self._metrics.enabled:
                 self._detection_latency(spec, statement, began_ms, read_start, end, settings)
@@ -925,33 +953,31 @@ class HuntWorker:
             short_of = complete if released[2] else released[1]
         if short_of is not None:
             self._coord.set_safe_horizon_mark(spec.hunt_id, SAFE_FROM, short_of)
-        self._coord.check_lease(spec.hunt_id)
-        self._coord.set_watermark(spec.hunt_id, end)
-        if released is not None:
-            self._clear_safe_horizon(
-                spec.hunt_id, safe_from=short_of is None and safe_from is not None
-            )
         # Timed before the estimate, which is a preview read and not part of the fire.
         elapsed = time.monotonic() - began
         window_minutes, estimate = self._execution_cost(spec, batched_per_minute)
         alert = self._alerts.start(spec, written, matched) if self._alerts else None
-        try:
-            self._coord.record_run(
-                spec.hunt_id,
-                scheduled_start,
-                written,
-                error=skipped,
-                duration_ms=elapsed * 1000,
-                cost_window_minutes=window_minutes,
-                cost_estimate=estimate,
-                alert=alert,
-            )
-        except Exception:
-            # The watermark is past this fire, so nothing else would ever send its alert.
-            if self._alerts and alert:
-                self._alerts.send(spec, scheduled_start, alert)
-            raise
+        self._coord.check_lease(spec.hunt_id)
+        # Past the watermark no fire would find these matches again, so their alert is stored first.
+        self._coord.record_run(
+            spec.hunt_id,
+            scheduled_start,
+            written,
+            error=skipped,
+            duration_ms=elapsed * 1000,
+            cost_window_minutes=window_minutes,
+            cost_estimate=estimate,
+            alert=alert,
+        )
+        stored.on_row = True
+        self._coord.check_lease(spec.hunt_id)
+        self._coord.set_watermark(spec.hunt_id, end)
+        del self._stored[spec.hunt_id]
         self._recorded[spec.hunt_id] = scheduled_start
+        if released is not None:
+            self._clear_safe_horizon(
+                spec.hunt_id, safe_from=short_of is None and safe_from is not None
+            )
         # The ONE line a fire leaves behind: without it a hunt that stops finding
         # anything is indistinguishable from a hunt that stopped running (#357).
         logger.info(
@@ -967,10 +993,25 @@ class HuntWorker:
             self._alerts.send(spec, scheduled_start, alert)
         return end
 
-    def alert_auto_disabled(self, spec: HuntSpec, fire: int, reason: str) -> None:
-        """Owe the hunt's destinations its auto-disable alert, on the row of the failed *fire*."""
+    def failed_alert(self, spec: HuntSpec, stopped: str | None) -> RunAlert | None:
+        """The alert the hunt's failed fire owes, for its run row to hold.
+
+        Args:
+            spec: The hunt whose fire failed.
+            stopped: Why the runner stops the hunt over it, or None.
+
+        Returns:
+            The alert, or None when nothing is owed or the row holds it already.
+        """
+        stored = self._stored.pop(spec.hunt_id, None) or _Stored()
+        if self._alerts is None or (stored.on_row and stopped is None):
+            return None
+        return self._alerts.failed(spec, stored.rows, stored.matched, stopped)
+
+    def send_unrecorded(self, spec: HuntSpec, alert: RunAlert) -> None:
+        """Send an alert no run row holds, once to each destination."""
         if self._alerts:
-            self._alerts.auto_disabled(spec, fire, reason)
+            self._alerts.send_unrecorded(spec, alert)
 
     def retry_alerts(self) -> None:
         """Try again every alert a destination missed that is due. It never raises."""

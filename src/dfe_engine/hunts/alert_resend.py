@@ -16,6 +16,7 @@ the same one and a retry never holds up the hunt's own fire.
 
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from itertools import groupby
 from typing import Any
 
@@ -32,6 +33,10 @@ _TICK_SECONDS = 30.0
 
 type AlertsOf = Callable[[str], Mapping[str, Any] | None]
 """A hunt's ``alerts`` block as it is now, or None when the hunt was deleted."""
+
+
+class _LostTurnError(Exception):
+    """The run row has moved on from this sender's try, so the sender stops."""
 
 
 class RunAlerts:
@@ -83,13 +88,25 @@ class RunAlerts:
                 error=str(exc),
             )
 
-    def auto_disabled(self, spec: HuntSpec, fire: int, reason: str) -> None:
-        """Owe the hunt's destinations word that the runner stopped it, on the failed fire's row."""
+    def failed(
+        self, spec: HuntSpec, rows_written: int, matched: Mapping[str, int], stopped: str | None
+    ) -> RunAlert | None:
+        """The alert a failed fire owes: what it stored, and why the runner *stopped* the hunt."""
         now = self._coord.now()
-        alert = self._notifier.compose_auto_disabled(spec, reason, now)
-        if alert is None or self._coord.record_alert(spec.hunt_id, fire, alert):
-            return
-        # No row holds it, so it is tried this once.
+        found = self._notifier.compose(spec, rows_written, matched, now)
+        if stopped is None:
+            return found
+        try:
+            alert = self._notifier.compose_auto_disabled(spec, stopped, now)
+        except Exception as exc:  # the failed row is still written
+            logger.error("auto-disable alert not written", hunt_id=spec.hunt_id, error=str(exc))
+            return found
+        if alert and found:
+            return replace(alert, body=f"{alert.body}\n\n{found.body}")
+        return alert
+
+    def send_unrecorded(self, spec: HuntSpec, alert: RunAlert) -> None:
+        """Send an alert no run row holds, once to each destination."""
         misses = {}
         for name in alert.owed:
             miss = self._notifier.send(name, spec.alerts, alert.title, alert.body)
@@ -97,7 +114,7 @@ class RunAlerts:
                 misses[name] = miss
         if misses:
             logger.error(
-                "auto-disable alert not delivered, and no run row to hold it",
+                "hunt alert not delivered, and no run row to hold it",
                 hunt_id=spec.hunt_id,
                 missed=sorted(misses),
             )
@@ -169,7 +186,8 @@ class RunAlerts:
     ) -> None:
         """Send *alert* to each destination owed it, under the lease *lease* holds."""
         misses: dict[str, Miss] = {}
-        left = alert
+        alert = left = replace(alert, row_tries=alert.tries)
+        stores = True
         for position, name in enumerate(alert.owed, 1):
             self._coord.check_lease(lease)
             miss = down.get(name) or self._notifier.send(name, alerts, alert.title, alert.body)
@@ -180,11 +198,20 @@ class RunAlerts:
                 continue
             left = left.taken_by(name)
             # Kept as each takes it, so it isn't sent again to one that answered.
-            if position < len(alert.owed):
-                self._save(hunt_id, fire, left, count=False)
+            if stores and position < len(alert.owed):
+                try:
+                    self._save(hunt_id, fire, left, count=False)
+                except _LostTurnError:
+                    raise
+                except Exception as exc:  # the rest are sent it all the same
+                    stores = False
+                    logger.warning(
+                        "hunt alert progress not stored", hunt_id=hunt_id, error=str(exc)
+                    )
         self._save(hunt_id, fire, alert.ended(misses, self._coord.now(), self._limit))
 
     def _save(self, hunt_id: str, fire: int, alert: RunAlert, *, count: bool = True) -> None:
-        self._coord.record_alert(hunt_id, fire, alert)
+        if not self._coord.record_alert(hunt_id, fire, alert):
+            raise _LostTurnError("the run row holds a later try or another alert")
         if count:
             self._metrics.alert_tried(hunt_id, outcome=alert.status.value)

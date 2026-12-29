@@ -227,6 +227,9 @@ class _Worker:
     def retry_alerts(self) -> None:
         """Owes no alert."""
 
+    def failed_alert(self, spec, stopped: str | None) -> object | None:
+        return None
+
 
 class _CountingWorker(_Worker):
     """A worker that runs nothing and only counts."""
@@ -778,14 +781,24 @@ class _LeaselessWorker(_TableWorker):
         raise LeaseLostError("another runner may have it")
 
 
-def test_a_fire_that_lost_its_lease_leaves_the_peers_record_of_it():
+def test_a_fire_that_lost_its_lease_sends_its_alert_and_leaves_the_peers_record_of_it():
+    sent: list[object] = []
+
+    class _Owing(_LeaselessWorker):
+        def failed_alert(self, spec, stopped: str | None) -> object | None:
+            return "stored matches"
+
+        def send_unrecorded(self, spec, alert: object) -> None:
+            sent.append(alert)
+
     coord = _RunRecordingCoordinator()
     failures = HuntFailures(jitter=_exact)
-    runner, now = _due_runner(coord, _LeaselessWorker(), failures=failures)
+    runner, now = _due_runner(coord, _Owing(), failures=failures)
 
     runner.tick(now)
 
     assert coord.runs == []
+    assert sent == ["stored matches"]
     assert failures.retry_at("h") is not None
 
 
@@ -1017,7 +1030,11 @@ class _StoppingCoordinator(_RecordingCoordinator):
         super().__init__()
         self.disabled = dict(disabled or {})
         self.recorded: list[tuple[str, str, int]] = []
+        self.runs: list[dict] = []
         self._raises = raises
+
+    def record_run(self, hunt_id: str, fire: int, rows_written: int, **extra) -> None:
+        self.runs.append(extra)
 
     def auto_disabled_hunts(self) -> dict[str, str]:
         if self._raises:
@@ -1034,14 +1051,13 @@ class _LimitWorker(_Worker):
 
     def __init__(self) -> None:
         self.runs = 0
-        self.alerts: list[tuple[str, int, str]] = []
 
     def run(self, spec, fire: int) -> None:
         self.runs += 1
         raise Exception("Code: 241. DB::Exception: Query memory limit exceeded")
 
-    def alert_auto_disabled(self, spec, fire: int, reason: str) -> None:
-        self.alerts.append((spec.hunt_id, fire, reason))
+    def failed_alert(self, spec, stopped: str | None) -> object | None:
+        return stopped and f"stopped: {stopped}"
 
 
 def test_an_auto_disabled_hunt_in_hunt_state_is_never_fired():
@@ -1074,8 +1090,8 @@ def test_k_resource_limit_failures_stop_the_hunt_record_it_and_alert():
     runner.tick(fire + 1)
     assert worker.runs == 2
     assert coord.recorded == [("h", "resource_limit:241", fire + 1)]
-    # On the row of the fire that tripped it, which is still due.
-    assert worker.alerts == [("h", fire, "resource_limit:241")]
+    # In the one write of the failed fire's row, and only for the fire that tripped it.
+    assert [run["alert"] for run in coord.runs] == [None, "stopped: resource_limit:241"]
     # Stopped: the next tick fires nothing, even with the back-off at zero.
     runner.tick(fire + 2)
     assert worker.runs == 2

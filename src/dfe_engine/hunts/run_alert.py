@@ -55,6 +55,7 @@ class RunAlert:
         tries: How many times it was tried.
         error: Why a destination last missed it.
         lost: The destinations given up on, each with why.
+        row_tries: The tries its run row shows, which a rewrite must find there.
     """
 
     title: str
@@ -66,6 +67,7 @@ class RunAlert:
     tries: int = 0
     error: str = ""
     lost: tuple[str, ...] = ()
+    row_tries: int = 0
 
     def started(self, now: int, limit: int) -> RunAlert:
         """The alert as a try begins, due again after a wait that ends no later than *limit*."""
@@ -138,4 +140,5 @@ class RunAlert:
             tries=tries,
             error=error,
             lost=tuple(kept["lost"]),
+            row_tries=tries,
         )

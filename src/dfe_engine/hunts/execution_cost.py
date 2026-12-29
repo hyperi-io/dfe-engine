@@ -86,6 +86,10 @@ def measure_hunt_cost(
         if not any(read[0] == source and every.keys() == set(read[2]) for read in reads)
     ]
     for source, where, tenant_ids in reads:
+        # The fire waits on the counts, so together they get the time one may take.
+        if time.monotonic() - started > guard.preview_timeout_seconds:
+            warnings.append(unmeasured_warning("the counts before it took all the time allowed"))
+            break
         source_db, source_table = source or ("", "")
         sql = preview_sql(
             source_db,
