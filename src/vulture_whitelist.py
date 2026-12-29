@@ -59,7 +59,15 @@ _.json_column, _.landed_in_default, _.mapping_count, _.member_count
     _.orphaned_groups,
     _.peak_memory,
 )
-_.pending_reconcile, _.per_source_apps, _.preferences, _.principal, _.principals, _.processes
+(
+    _.pending_reconcile,
+    _.per_source_apps,
+    _.preferences,
+    _.previous_token_live_since,
+    _.principal,
+    _.principals,
+    _.processes,
+)
 _.provider_idle_scaling
 _.provider_max_replica_memory_gb, _.provider_min_replica_memory_gb, _.provider_replicas
 (
@@ -118,7 +126,7 @@ _.healthcheck, _.Output
 _.from_file, _.load_table_config, _.load_table_spec
 
 # Tests reset these process-wide singletons and caches between cases.
-_.reload_contracts, _.reset_instance, _.reset_settings
+_.reset_instance, _.reset_settings
 
 # Alerting code with no caller outside its tests (hunts/alert_grouping.py, alerting/dispatcher.py).
 _.AlertGroupingConfig, _.AlertStateManager, _.build_group_key, _.build_grouping_query

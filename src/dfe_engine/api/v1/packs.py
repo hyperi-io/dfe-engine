@@ -60,6 +60,7 @@ from dfe_engine.api.v1.sources import (
 from dfe_engine.api.v1.system import deployment_facts
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt.instances import HELMVARS_CLASS
+from dfe_engine.appmgmt.relay_delivery import standing_fault
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -691,6 +692,11 @@ async def converge_main(app: Any) -> MergedDeploysPass:
     outcome = await converge_merged_deploys(app)
     if gc is None:
         return outcome
+    fault = await run_blocking(functools.partial(standing_fault, gc, app.state.settings))
+    # Logged alone, because a pack's reader may not be told a relay credential exists.
+    if fault and fault != getattr(app.state, "relay_fault", ""):
+        logger.error("the deployed apps could lose a remote site's records", reason=fault)
+    app.state.relay_fault = fault
     stored = await run_blocking(functools.partial(scan_records, gc))
     left = [str(problem) for problem in stored.broken.values()] + shared_objects(stored.good)
     left += await _follow_hunts(app, gc, stored.good.values())

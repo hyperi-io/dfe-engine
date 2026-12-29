@@ -33,7 +33,7 @@ from typing import Any
 from scalo.grippo import MASK_VALUE, mask_url_userinfo
 from scalo.logger import logger
 
-from dfe_engine.appmgmt.appconfig import CONFIG_ROOT, ENV_ROOT, custom_env
+from dfe_engine.appmgmt.appconfig import CONFIG_ROOT, ENV_ROOT, custom_env, render_custom_env
 from dfe_engine.appmgmt.catalogue import APP_CATALOGUE, DEPLOY_SERVICE_PATH
 from dfe_engine.gitcrud.engine import del_path, flatten, get_path, set_path
 from dfe_engine.manifest import ManifestError, manifest_path
@@ -351,25 +351,53 @@ def load_contract(service: str, root: Path | str | None = None) -> AppContract:
     )
 
 
-_HELD: dict[str, AppContract] = {}
+type _Stamp = tuple[str, int, int, int] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Held:
+    """A contract and the stamps of the files it was read from."""
+
+    stamps: tuple[_Stamp, ...]
+    contract: AppContract
+
+
+_HELD: dict[str, _Held] = {}
 
 # Apps whose overlays were written with no contract to judge them, warned about once each.
 _UNJUDGED: set[str] = set()
 
 
+def _stamp(path: Path) -> _Stamp:
+    """The resolved path, inode, size and mtime of *path*, None when it can't be read."""
+    try:
+        # A ConfigMap mount swaps a symlink above the file, so only the target's path moves.
+        target = path.resolve()
+        found = target.stat()
+    except OSError:
+        return None
+    return str(target), found.st_ino, found.st_size, found.st_mtime_ns
+
+
 def contract(service: str, root: Path | str | None = None) -> AppContract:
-    """The mounted contract, read once and held. An explicit root is never held."""
-    if root is not None:
+    """The mounted contract, held until one of its files changes. An explicit root is never held.
+
+    Raises:
+        ContractError: A file of it is there and cannot be read.
+    """
+    base = contract_root()
+    app = APP_CATALOGUE.get(service)
+    if root is not None or base is None or app is None:
         return load_contract(service, root)
-    if service not in _HELD:
-        _HELD[service] = load_contract(service)
-    return _HELD[service]
-
-
-def reload_contracts() -> None:
-    """Drop what is held, so a remounted directory takes effect."""
-    _HELD.clear()
-    _UNJUDGED.clear()
+    # Taken before the read, so a file that changes during it is read again next time.
+    stamps = tuple(
+        _stamp(base / app.service / name) for name in (SCHEMA_FILE, CAPABILITIES_FILE, SOURCE_FILE)
+    )
+    held = _HELD.get(service)
+    if held is None or held.stamps != stamps:
+        held = _Held(stamps=stamps, contract=load_contract(service, base))
+        _HELD[service] = held
+    return held.contract
 
 
 # --- the schema, flattened to options ---
@@ -1468,6 +1496,27 @@ def _schema_items(node: dict | None, root: dict) -> dict | None:
     return None
 
 
+def reads_key(app_contract: AppContract, path: str) -> bool:
+    """Whether the app's schema has a field at ``path``, any name standing for a map's key.
+
+    Args:
+        app_contract: The app's mounted contract.
+        path: The dot path inside the app's config, such as ``routing.dlq.enabled``.
+
+    Returns:
+        False with no contract mounted.
+    """
+    root = app_contract.schema
+    node: dict | None = root
+    *parents, field_name = path.split(".")
+    for part in parents:
+        node = _schema_child(node, part, root)
+    if node is None:
+        return False
+    # An open map admits any name, so only a declared property is a field the app reads.
+    return any(field_name in (branch.get("properties") or {}) for branch in _branches(node, root))
+
+
 # A schema node carrying none of these places no constraint, so it takes a null.
 _CONSTRAINING = ("type", "anyOf", "oneOf", "allOf", "properties", "enum", "const")
 
@@ -1668,6 +1717,69 @@ def check_overlay(doc: dict) -> None:
     refused = judge(found, config).refused
     if refused:
         raise RefusedConfigError(refused)
+
+
+_DERIVED_BINDINGS = (
+    "the engine derives the ingest bindings from the ingest credentials, so change those instead"
+)
+
+
+def env_setting(service: str, name: str) -> str:
+    """The dot path *service* reads environment *name* as, empty where the name is not its own."""
+    # An app takes any case, and either one underscore or two after its own name.
+    prefix = f"{service.replace('-', '_')}_".lower()
+    read = name.strip().lower()
+    if not read.startswith(prefix):
+        return ""
+    return read.removeprefix(prefix).lstrip("_").replace("__", ".")
+
+
+def compose_env(env: dict[str, Any]) -> dict[str, str]:
+    """What a container gets from the env file the engine renders for *env*."""
+    texts: dict[str, str] = {}
+    # By line, because a value or a key can carry a second assignment.
+    for line in render_custom_env(env).splitlines():
+        name, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        texts[name.strip().removeprefix("export ").strip()] = value
+    return texts
+
+
+def binding_overrides(doc: dict, service: str) -> dict[str, Any]:
+    """Each key of *doc*, *service*'s overlay, that would cover its compiled ingest bindings."""
+    app = APP_CATALOGUE.get(service)
+    path = app.routing_paths.get("ingest_bindings") if app is not None else None
+    if path is None:
+        return {}
+    inner = path.removeprefix(f"{CONFIG_ROOT}.")
+    found: dict[str, Any] = {}
+    # The chart merges configOverrides over config, and an app reads its environment over both.
+    value = _at(doc, f"configOverrides.{inner}")
+    if not isinstance(value, _Missing):
+        found[f"configOverrides.{inner}"] = value
+    for key, item in custom_env(doc).items():
+        settings = [env_setting(service, name) for name in compose_env({key: item})]
+        if any(setting == inner or setting.startswith(f"{inner}.") for setting in settings):
+            found[f"{ENV_ROOT}.{key}"] = item
+    return found
+
+
+def check_binding_overrides(doc: dict, stored: dict, service: str) -> None:
+    """Refuse a write that adds or changes an override of the derived bindings.
+
+    Raises:
+        RefusedConfigError: *doc* holds an override that *stored* does not.
+    """
+    standing = binding_overrides(stored, service)
+    added = [
+        key
+        for key, value in binding_overrides(doc, service).items()
+        if key not in standing or standing[key] != value
+    ]
+    if added:
+        raise RefusedConfigError(dict.fromkeys(added, _DERIVED_BINDINGS))
 
 
 def check_env_value(value: Any) -> str:

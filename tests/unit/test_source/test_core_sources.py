@@ -14,6 +14,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from dfe_engine.orgs.ingest_credentials import (
+    IngestCredential,
+    RelayScope,
+    RelayWrites,
+)
+from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.schema.core_schema import landing_table_ddl, landing_table_name
 from dfe_engine.settings import load_settings
 from dfe_engine.source.core_sources import (
@@ -214,7 +220,7 @@ class TestSeeding:
         assert store.load_deploy("default", current) is None
         assert store.load_deploy("main", current) is not None
 
-    @pytest.mark.parametrize("fault", ["taken", "unparsable", "records-stay"])
+    @pytest.mark.parametrize("fault", ["taken", "unparsable", "records-stay", "written"])
     def test_a_stale_core_source_goes_only_while_it_is_one(
         self, registry, tmp_path, monkeypatch, fault
     ):
@@ -230,6 +236,18 @@ class TestSeeding:
         elif fault == "unparsable":
             path = tmp_path / "sources" / "default.yaml"
             yaml_dump({"source": "default", "resource_type": "core", "state": "no-such"}, path)
+        elif fault == "written":
+            writes = [RelayWrites(org="acme", sources=["default"])]
+            site = IngestCredential(
+                name="north",
+                org="acme",
+                listeners=["http"],
+                relay=RelayScope(writes=writes),
+            )
+            monkeypatch.setattr(
+                "dfe_engine.source.registry._tenancy_reader",
+                lambda: Tenancy(credentials=(site,)),
+            )
         else:
 
             def refused(*_args):
@@ -239,9 +257,13 @@ class TestSeeding:
 
         seed_core_sources(registry=registry, settings=settings, tables_bootstrapped=True)
 
-        assert registry.source_exists("default") is (fault == "taken")
+        assert registry.source_exists("default") is (fault in ("taken", "written"))
         store = SourceDeploymentStore.from_settings(settings)
-        assert store.load_deploy("main", LANDING_DEFINITION["current"]) is not None
+        current = LANDING_DEFINITION["current"]
+        assert store.load_deploy("main", current) is not None
+        if fault == "written":
+            assert store.load_build("default", current) is not None
+            assert store.load_deploy("default", current) is not None
 
     def test_a_changed_definition_replaces_the_stored_one(self, registry, tmp_path):
         # An engine upgrade re-seeds the schemas tree. A stored core source that never

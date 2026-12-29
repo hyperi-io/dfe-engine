@@ -8,6 +8,7 @@
 """What a pack asks of the DFE it is installed in, and what it may not bring along."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +17,13 @@ from fastapi import Request
 
 from dfe_engine.api.pack_apps import PackApps
 from dfe_engine.gitcrud.staged import StagedCrud
+from dfe_engine.orgs.ingest_credentials import IngestCredential
 from dfe_engine.packs.change import PackChangeError
 from dfe_engine.packs.manifest import AppNeed
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
-from tests.support.deploy_remote import remote_blobs
-from tests.support.held_callers import caller_in_group
+from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load
+from tests.support.deploy_remote import remote_blobs, write_meanwhile
+from tests.support.held_callers import caller_in_group, define_role
+from tests.support.receiver_contract import mount_loader_with_no_queue
 from tests.unit.test_api.test_pack_routes.conftest import (
     BAKERY,
     PACK_FILES,
@@ -30,6 +33,7 @@ from tests.unit.test_api.test_pack_routes.conftest import (
     Bench,
     actions,
     content,
+    damage,
     edit,
     manifest,
 )
@@ -86,6 +90,83 @@ def test_a_stack_wide_app_comes_with_the_pack_and_goes_with_it(bench: Bench, pro
     removed = bench.ok(bench.act(BAKERY, "remove"))
     assert actions(removed)[ARCHIVER] == "delete"
     assert bench.files("values/") == before
+
+
+def _a_site_is_stored(bench: Bench) -> None:
+    relay = {"writes": [{"org": "org_a", "sources": ["dns"]}]}
+    site = {"name": "north", "org": "org_a", "listeners": ["http"], "relay": relay}
+    bench.app.state.org_registry.ingest_credentials.put(IngestCredential.model_validate(site))
+
+
+@pytest.mark.parametrize(
+    ("change", "after_the_plan"),
+    [("plan", False), ("install", False), ("install", True)],
+    ids=["plan", "install", "a-site-stored-after-the-plan"],
+)
+def test_an_app_that_could_lose_a_remote_sites_records_is_refused(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str, after_the_plan: bool
+) -> None:
+    _kubernetes(bench, pinned="dfe-loader")
+    mount_loader_with_no_queue(monkeypatch, tmp_path / "contract")
+    # Closed first, so storing the site commits nothing to the deploy repo.
+    bench.app.state.org_registry.token_listeners.hold(["http"])
+    if after_the_plan:
+        # The plan judges the staged tree, and only the commit runs this.
+        write_meanwhile(
+            monkeypatch, bench.crud.repo, "_run_admit", lambda: _a_site_is_stored(bench)
+        )
+    else:
+        _a_site_is_stored(bench)
+    manifest(needs=_need("dfe-loader"))(bench)
+    before = bench.crud.head_revision()
+
+    refused = bench.act(BAKERY, change, {"orgs": ["org_a"], "parameters": SETTINGS[BAKERY]})
+
+    assert (refused.status_code, refused.json()["code"]) == (409, "relay_delivery_unsafe")
+    assert "routing.dlq.enabled" in refused.json()["detail"]
+    assert bench.crud.head_revision() == before
+
+
+@pytest.mark.parametrize("change", ["plan", "install"])
+def test_the_reason_goes_only_to_a_caller_who_may_list_a_site(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, change: str
+) -> None:
+    _kubernetes(bench, pinned="dfe-loader")
+    mount_loader_with_no_queue(monkeypatch, tmp_path / "contract")
+    bench.app.state.org_registry.token_listeners.hold(["http"])
+    _a_site_is_stored(bench)
+    manifest(needs=_need("dfe-loader"))(bench)
+    permissions = ["packs:*", "helmvars:*", "source:*", "governance:*", "rule:*", "hunt:*"]
+    define_role(bench.app, "installer", permissions, scoped=False)
+    ada = caller_in_group(
+        bench.app, bench.app.state.settings, "ada", roles=["installer"], org_ids=[]
+    )
+
+    refused = replace(bench, client=ada, headers={}).act(
+        BAKERY, change, {"orgs": ["org_a"], "parameters": SETTINGS[BAKERY]}
+    )
+
+    assert (refused.status_code, refused.json()["code"]) == (409, "setting_refused")
+    assert "routing.dlq.enabled" in refused.json()["detail"]
+    for word in ("relay", "remote site", "credential"):
+        assert word not in refused.text
+
+
+def test_a_fault_merged_by_hand_is_told_until_it_is_mended(bench: Bench) -> None:
+    _kubernetes(bench, pinned="dfe-loader")
+    _a_site_is_stored(bench)
+    overlay = "values/dfe-loader-main-values.yaml"
+    deploy = {"service": "dfe-loader", "instance": "main"}
+    told = []
+
+    for on in (False, True):
+        doc = {"deploy": deploy, "config": {"routing": {"dlq": {"enabled": on}}}}
+        damage(bench, overlay, yaml_dump_string(doc))
+        waiting = bench.settle().waiting
+        told.append("routing.dlq.enabled" in bench.app.state.relay_fault)
+        assert "remote site" not in str(waiting)
+
+    assert told == [True, False]
 
 
 def test_an_app_already_there_is_not_the_packs(bench: Bench) -> None:

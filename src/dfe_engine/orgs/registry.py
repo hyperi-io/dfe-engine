@@ -24,9 +24,11 @@ Usage::
 """
 
 import builtins
+import fcntl
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -60,7 +62,7 @@ if TYPE_CHECKING:
 
 
 class OrgBoundError(ValueError):
-    """Another org's ingest credential still binds the org a delete names."""
+    """Another org's ingest credential still names the org a delete does."""
 
 
 class OrgExistsError(ValueError):
@@ -198,7 +200,13 @@ class OrgRegistry:
         Raises:
             SecretsError: The secrets backend or mirror Secret refused, so change nothing.
         """
-        if self._revoker is not None and self.ingest_credentials.owned_by(name):
+        if self._revoker is None:
+            return
+        # A site that writes to this org alone is left out of the bindings with it.
+        if any(
+            c.org == name or (c.relay is not None and name in c.named_orgs())
+            for c in self.ingest_credentials.list()
+        ):
             self._revoker(lambda tenancy: tenancy.without_org(name))
 
     def revoke_dropped(self) -> None:
@@ -224,19 +232,52 @@ class OrgRegistry:
         return self.token_listeners.require(added)
 
     def _credential_unlisting(
-        self, credential: IngestCredential, listeners: frozenset[IngestListener]
-    ) -> None:
-        """Close *listeners* before *credential* stops listing them, where the receiver accepts it."""
+        self,
+        credential: IngestCredential,
+        listeners: frozenset[IngestListener],
+        after: IngestCredential | None = None,
+    ) -> frozenset[IngestListener]:
+        """Close what *credential* stops being accepted on, before the write that does it.
+
+        Args:
+            credential: The credential as stored.
+            listeners: Those it drops.
+            after: What an edit leaves in its place, None for a delete.
+
+        Returns:
+            *listeners*, and those of each site the edit leaves the receiver refusing.
+        """
+        lost: frozenset[IngestListener] = frozenset()
+        if after is not None and credential.relay is not None:
+            lost = self._lost_listeners(lambda tenancy: tenancy.narrowed(after))
         if credential.name == SYNTHETIC_DATA_CREDENTIAL:
-            return
+            return listeners | lost
         org = self.get(credential.org)
-        if org is not None and org.enabled:
-            self.token_listeners.hold(listeners)
+        own = listeners if org is not None and org.enabled else frozenset()
+        self.token_listeners.hold(own | lost)
+        return listeners | lost
+
+    def _lost_listeners(self, change: Callable[[Any], Any]) -> frozenset[IngestListener]:
+        """The listeners of each credential accepted now and refused once *change* is made."""
+        # Imported here: both modules import this one.
+        from dfe_engine.orgs.ingest_tokens import accepted_credentials
+        from dfe_engine.orgs.tenancy import Tenancy
+
+        tenancy = Tenancy.read(self)
+        kept = {c.name for c in accepted_credentials(change(tenancy))}
+        return frozenset(
+            listener
+            for c in accepted_credentials(tenancy)
+            if c.name != SYNTHETIC_DATA_CREDENTIAL and c.name not in kept
+            for listener in c.listeners
+        )
 
     def hold_listeners(
         self, name: str, *, held: frozenset[IngestListener] = frozenset()
     ) -> frozenset[IngestListener]:
-        """Close every listener org *name*'s credentials list, before it is disabled or deleted.
+        """Close the listeners of every credential that goes with org *name*, ahead of that.
+
+        Those are its own, and each site that is refused once it is disabled or deleted.
 
         Args:
             name: The org.
@@ -256,9 +297,37 @@ class OrgRegistry:
             for credential in self.ingest_credentials.owned_by(name)
             if credential.name != SYNTHETIC_DATA_CREDENTIAL
             for listener in credential.listeners
-        )
+        ) | self._lost_listeners(lambda tenancy: tenancy.without_org(name))
         self.token_listeners.hold(listed - held)
         return held | listed
+
+    @contextmanager
+    def deleting(self, name: str) -> Generator[None]:
+        """Keep every engine on this directory from naming org *name* in a new credential."""
+        if re.fullmatch(ORG_NAME_PATTERN, name) is None:
+            yield
+            return
+        # NFS takes a shared lock only on a readable file and an exclusive one on a writable file.
+        with self._delete_lock(name).open("a+") as held:
+            # Shared, so two deletes of one org do not wait on each other.
+            fcntl.flock(held, fcntl.LOCK_SH)
+            yield
+
+    def being_deleted(self, name: str) -> bool:
+        """Whether a delete of org *name* is under way on any engine."""
+        try:
+            lock = self._delete_lock(name).open("r+")
+        except FileNotFoundError:
+            return False
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    def _delete_lock(self, name: str) -> Path:
+        return self._dir / f".{name}.delete.lock"
 
     def leave(self, key: str, work: Callable[[], object]) -> None:
         """Keep *work*, which the lock stopped, to be run again. One *key* is kept once."""
@@ -541,7 +610,8 @@ class OrgRegistry:
         Raises:
             KeyError: If no org with *name* exists.
             HomeOrgError: If *name* is your org.
-            OrgBoundError: If another org's ingest credential binds *name*.
+            OrgBoundError: If another org's ingest credential binds *name*, writes to it, or
+                forwards to a site it owns.
             ListenersNotStoredError: If its listeners could not be closed first.
             SecretsError: If its tokens could not be taken off the receiver.
             RecordNotChangedError: If the disk kept the org or one of its credentials.
@@ -689,18 +759,31 @@ class OrgRegistry:
 
 
 def refuse_bound_delete(name: str, credentials: IngestCredentialRegistry) -> None:
-    """Refuse to delete an org another org's ingest credential still binds.
+    """Refuse to delete an org another org's ingest credential still binds or writes to.
 
     Its records would otherwise be held to an org that no longer exists.
 
     Raises:
-        OrgBoundError: Naming each credential that binds *name*.
+        OrgBoundError: Naming each credential that binds *name* or writes to it, or each
+            site another org's site forwards to.
     """
     binding = credentials.binding(name)
     if binding:
         held = ", ".join(f"'{c.name}' of org '{c.org}'" for c in binding)
         raise OrgBoundError(
-            f"Org '{name}' is bound by ingest credential {held}: take it out of their orgs first"
+            f"Org '{name}' is bound by ingest credential {held}: take it out of their orgs or "
+            "writes first"
+        )
+    forwarded = {
+        site
+        for c in credentials.list()
+        if c.relay is not None and c.org != name
+        for site in c.relay.forwards
+    }
+    if sites := [c.name for c in credentials.owned_by(name) if c.name in forwarded]:
+        raise OrgBoundError(
+            f"Org '{name}' owns sites another org's site forwards to: {', '.join(sites)}. "
+            "Take them out of its forwards first"
         )
 
 

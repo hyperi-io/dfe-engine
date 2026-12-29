@@ -33,7 +33,8 @@ reconcile a source write runs.
 """
 
 import functools
-from contextlib import nullcontext
+from collections.abc import Generator
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -59,6 +60,7 @@ from dfe_engine.api.deps import (
     Settings,
     check_action,
     get_source_registry_optional,
+    held_org_names,
     is_action_allowed,
     reads_every_org,
     require_action,
@@ -71,6 +73,7 @@ from dfe_engine.api.v1.oidc_providers import delete_org_providers
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_org_change, audit_resource_change
+from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
@@ -619,11 +622,15 @@ def _update_org(
         held = registry.hold_listeners(name)
         if registry.get(name) != existing:
             raise _org_moved(name)
+    restored = nullcontext
     if body.enabled is False:
         registry.revoke_org(name)
-    outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
+        restored = functools.partial(_tokens_restored, registry, name)
+    with restored():
+        outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
     try:
-        before, org = _write_org(registry, existing, tenant_ids, held, update_fields)
+        with restored():
+            before, org = _write_org(registry, existing, tenant_ids, held, update_fields)
     except OrgChangedError as exc:
         raise _org_moved(name, told=f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
     except (SecretsError, RecordNotChangedError) as exc:
@@ -673,14 +680,17 @@ async def delete_org(
     An API key, account or sign-in provider file, or a file of the org's admin or viewer
     group, that does not load answers 503, changing nothing.
 
-    Your org cannot be deleted, nor can an org another org's ingest credential binds
-    or a fetched source names: each answers 409. The listeners its ingest credentials
+    Your org cannot be deleted, nor can an org another org's ingest credential binds or
+    writes to, one owning a site another org's site forwards to, or one a fetched source
+    names: each answers 409. The listeners its ingest credentials
     list are closed first, and the delete answers 503, changing nothing, when the closed
     list cannot record them. A listener another write adds after that check is confirmed
     last, so a 503 there says what was already changed.
 
     The org's tokens come off the receiver before anything is deleted, and a delete that
     cannot do that answers 503 with the org kept. Send it again to finish.
+
+    While it runs, an ingest credential write that depends on the org answers 409.
 
     Its accounts, sign-in providers and API keys go with it, and its admin and viewer
     groups, by name and by provider id, come off every other key. A key that named no
@@ -692,51 +702,57 @@ async def delete_org(
     registry: OrgRegistry = request.app.state.org_registry
     groups = request.app.state.group_store
     keys = request.app.state.api_key_store
-    outcome, held = await run_blocking(
-        functools.partial(
-            _delete_hunts_first, registry, _org_stores(request), hunts, name, user.user_id
+    with registry.deleting(name):
+        try:
+            outcome, held = await run_blocking(
+                functools.partial(
+                    _delete_hunts_first, registry, _org_stores(request), hunts, name, user.user_id
+                )
+            )
+        except OrgBoundError as exc:
+            raise _org_bound(exc, name, request, user) from exc
+        # Everything bound to the org goes with it, and only after every refusal above.
+        await delete_org_providers(actor=user.user_id, org=name, request=request)
+        await run_blocking(
+            functools.partial(delete_org_accounts, actor=user.user_id, org=name, request=request)
         )
-    )
-    # Everything bound to the org goes with it, and only after every refusal above.
-    await delete_org_providers(actor=user.user_id, org=name, request=request)
-    await run_blocking(
-        functools.partial(delete_org_accounts, actor=user.user_id, org=name, request=request)
-    )
-    await run_blocking(
-        functools.partial(
-            revoke_org_keys,
-            actor=user.user_id,
-            identifiers=key_identifiers(group_store=groups, org=name),
-            key_store=keys,
-            org=name,
+        await run_blocking(
+            functools.partial(
+                revoke_org_keys,
+                actor=user.user_id,
+                identifiers=key_identifiers(group_store=groups, org=name),
+                key_store=keys,
+                org=name,
+            )
         )
-    )
 
-    lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
-    left: OrgRecordsLeftError | None = None
-    try:
-        await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
-    except OrgRecordsLeftError as exc:
-        left = exc  # The org is gone, so the apps still have to follow.
-    except (SecretsError, RecordNotChangedError) as exc:
-        raise _stopped(exc, f"{_NOT_DELETED} {_DELETE_AGAIN}") from exc
-    except ListenersNotStoredError as exc:
-        raise listeners_problem(
-            exc, route="/api/v1/orgs/{name}", told=_NOT_DELETED, again=_DELETE_AGAIN
-        ) from exc
-    await run_blocking(functools.partial(reconcile_tenancy, request, user))
-    if left is not None:
-        raise backend_failure(
-            500,
-            ErrorCode.INTERNAL_ERROR,
-            f"The org is deleted, but removing what was bound to it failed, so its groups "
-            f"'{name}-admins' and '{name}-viewers' may keep their members. An org created under "
-            "this name removes them first.",
-            left.__cause__ or left,
-            event="org records not removed",
-            route="/api/v1/orgs/{name}",
-        ) from left
-    apply_review_headers(response, outcome)
+        lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
+        left: OrgRecordsLeftError | None = None
+        try:
+            await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
+        except OrgRecordsLeftError as exc:
+            left = exc  # The org is gone, so the apps still have to follow.
+        except OrgBoundError as exc:
+            raise _org_bound(exc, name, request, user, told=f"{_NOT_DELETED} ") from exc
+        except (SecretsError, RecordNotChangedError) as exc:
+            raise _stopped(exc, f"{_NOT_DELETED} {_DELETE_AGAIN}") from exc
+        except ListenersNotStoredError as exc:
+            raise listeners_problem(
+                exc, route="/api/v1/orgs/{name}", told=_NOT_DELETED, again=_DELETE_AGAIN
+            ) from exc
+        await run_blocking(functools.partial(reconcile_tenancy, request, user))
+        if left is not None:
+            raise backend_failure(
+                500,
+                ErrorCode.INTERNAL_ERROR,
+                f"The org is deleted, but removing what was bound to it failed, so its groups "
+                f"'{name}-admins' and '{name}-viewers' may keep their members. An org created under "
+                "this name removes them first.",
+                left.__cause__ or left,
+                event="org records not removed",
+                route="/api/v1/orgs/{name}",
+            ) from left
+        apply_review_headers(response, outcome)
 
 
 def _delete_hunts_first(
@@ -746,9 +762,10 @@ def _delete_hunts_first(
 
     Raises:
         ProblemError: 404 ``not_found``, 409 ``home_org`` for your org,
-            409 ``org_bound`` for one another org's ingest credential binds, 409
-            ``org_in_use`` for one a fetched source names, or 503 ``service_unavailable``
-            where a record file or a file of its admin or viewer group does not load.
+            409 ``org_in_use`` for one a fetched source names, or 503
+            ``service_unavailable`` where a record file or a file of its admin or viewer
+            group does not load.
+        OrgBoundError: Answered 409, another org's ingest credential still names it.
         ListenersNotStoredError: Answered 503, its listeners could not be closed first.
 
     Returns:
@@ -758,11 +775,11 @@ def _delete_hunts_first(
         raise ProblemError(404, f"Org '{name}' not found", code="not_found")
     try:
         registry.refuse_home_delete(name=name)
-        refuse_bound_delete(name, registry.ingest_credentials)
+        # Under the lock, so a credential write admitted before the delete has landed.
+        with registry.bearer_lock:
+            refuse_bound_delete(name, registry.ingest_credentials)
     except HomeOrgError as exc:
         raise ProblemError(409, str(exc), code="home_org") from exc
-    except OrgBoundError as exc:
-        raise ProblemError(409, str(exc), code="org_bound") from exc
     refuse_org_named_by_sources(name)
     try:
         check_org_role_groups(group_store=stores.groups, org=name)
@@ -789,8 +806,41 @@ def _delete_hunts_first(
             route="/api/v1/orgs",
         )
     held = registry.hold_listeners(name)
+    # Holding a listener writes the deploy repo, long enough for another org's site to be made.
+    refuse_bound_delete(name, registry.ingest_credentials)
     registry.revoke_org(name)
-    return store_hunt_tenant_ids(hunts, name, None, actor), held
+    with _tokens_restored(registry, name):
+        return store_hunt_tenant_ids(hunts, name, None, actor), held
+
+
+@contextmanager
+def _tokens_restored(registry: OrgRegistry, name: str) -> Generator[None]:
+    """Put org *name*'s tokens back where the write they were taken off for does not happen."""
+    try:
+        yield
+    except RecordNotChangedError:
+        # The org was to lose them, and the caller is told when they come back.
+        raise
+    except Exception:
+        try:
+            registry.revoke_dropped()
+        except SecretsError as exc:  # the write's own failure must reach the caller
+            logger.warning("org tokens not put back", org=name, error=str(exc))
+        raise
+
+
+def _org_bound(
+    exc: OrgBoundError, name: str, request: Request, user: AuthContext, *, told: str = ""
+) -> ProblemError:
+    """409 ``org_bound``, naming the credentials only to a caller who reads every org's."""
+    if held_org_names(request, user, scopes_dict["org_read"]) is None:
+        why = str(exc)
+    else:
+        why = (
+            f"Org '{name}' is still named by another org's ingest credential, which an "
+            "administrator of every org has to change first"
+        )
+    return ProblemError(409, f"{told}{why}", code="org_bound")
 
 
 def _stopped(exc: Exception, told: str) -> ProblemError:

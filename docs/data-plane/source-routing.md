@@ -118,6 +118,67 @@ Each bearer listener runs `mode: none` until it is closed, and every record it t
 
 On the direct transport there is no topic between stages, so `destinations.sources` keys each source's landing label to a named endpoint -- the loader, because a source with a transform is refused on direct -- and every name it uses is listed beside it as `<name>: {grpc: {endpoint: <uri>}}`. The key is the `_source` the row set, so the one rule evaluation that labels a record also picks where it goes.
 
+### A remote site's credential
+
+A credential with `relay` lists the orgs a site may write to, the sources it may write in each, and the other sites whose records it passes on:
+
+```json
+{"relay": {"writes": [{"org": "acme", "sources": ["dns"]}], "forwards": ["site-south"]}}
+```
+
+It compiles to one `writes` entry for each tenant id of the org:
+
+```yaml
+ingest_bindings:
+  credentials:
+    site-north:
+      relay:
+        writes:
+          - {org: acme-prod, sources: [dns]}
+          - {org: acme-dev, sources: [dns]}
+        forwards: [site-south]
+```
+
+- While the deployed dfe-receiver's config schema has no `relay` key, a create or change answers `409 relay_unsupported`. Any stored one leaves the bindings with its token, and the engine logs a warning. One that is mounted and can't be read does the same to the stored ones, and a create or change answers `500 contract_unreadable`. With no config contract mounted the engine can't tell, so it checks nothing. A contract that changes on disk is read again at the next use, with no restart.
+- `rotate?keep_previous=true` leaves the old token working beside the new one, so a site can change over with no gap. `DELETE .../previous-token?previous_token_id=<id>` ends the old one it names, as does a rotate without it.
+- Only a caller whose grant covers every org sees or writes one. It takes the `http` listener alone, and naming any other answers `422 invalid_binding`. Every other read of the receiver's config leaves its binding out for anyone else.
+- A source has to exist, belong to every org or to the one it is listed under, and land its records under its own name.
+- A forward names another site's credential, and no chain of forwards may lead back to where it started.
+- An org can't be deleted while another org's site writes to it (`409 org_bound`). A disabled org leaves the bindings' `writes`. A site with nothing left to write or forward, or that names an org whose file doesn't load, leaves the bindings and loses its token.
+- A source a site writes can't be deleted, renamed, moved to another org or given another landing label (`409 source_bound`, or `422 invalid_document` from an action), so take it out of the credential's `writes` first. A change merged by hand in the deploy repo isn't checked.
+
+#### Settings that keep a site's records safe
+
+A site deletes its copy of a record once the receiver confirms it. Beside the first site's binding, a sync sets the receiver's `server.acknowledgements.enabled` and `routing.dlq.file_durable` to `true`. It leaves one the base config or the overlay already sets. Both stay set after the last `relay` credential goes.
+
+These settings are checked while a `relay` credential exists.
+
+| App | Setting | Has to be |
+|---|---|---|
+| dfe-receiver | `server.acknowledgements.enabled` | `true` |
+| dfe-receiver | `kafka.librdkafka_overrides`, `acks` or `request.required.acks` | `all` or `-1`, where there is a Kafka broker |
+| dfe-receiver | `routing.dlq.enabled`, `file_enabled` and `file_durable` | `true` |
+| dfe-receiver | `routing.dlq.mode` | anything but `kafka_only` |
+| dfe-receiver | `routing.dlq.file_max_bytes` | at least 1232896, or 0 where no dead letter goes to Kafka |
+| dfe-loader | `routing.dlq.enabled` | `true` |
+| dfe-loader | `routing.dlq.mode` | anything but `disabled` |
+| dfe-loader | the rest of `routing.dlq` | a file or a Kafka topic left to take dead letters |
+| dfe-loader | `kafka.acknowledgements.enabled`, or `grpc.acknowledgements.enabled` where `transport` is `grpc` | `true` |
+| each transform | `source.acknowledgements.enabled` | `true` |
+
+- On Kubernetes, creating a `relay` credential answers `409 relay_delivery_unsafe` until the Argo CD cluster Secret has the annotation `dfe.hyperi.io/relay: "true"`. The charts then give dfe-receiver and dfe-loader the volume and dead letter settings a site needs, and set `DFE_ENGINE_INGEST_RELAY_READY`.
+- Creating a `relay` credential answers `409 relay_delivery_unsafe` while a deployed app breaks one, and the `detail` names each setting to change. Changing a credential isn't checked.
+- An overlay write is refused the same way only where it adds a fault. One that leaves an old fault standing or mends it still lands. Taking a site's binding out while a sync would write it back is a new fault, but undeploying dfe-receiver isn't.
+- An overlay write treats an org or credential file that can't be read as a `relay` credential. A new credential is rejected when the deploy remote doesn't answer, or when an overlay or contract can't be read.
+- A write that adds or changes an override of the receiver's bindings, under `configOverrides` or any `extraEnv` name the receiver reads, is refused with or without a `relay` credential. A sync removes a stored one.
+- `dfe local revert` isn't checked, because it's the break-glass command. A fault merged by hand still lands, and the engine logs an error naming each setting at its next pass over the deploy repo.
+- An overlay write whose check passed just before another engine replica stored the first `relay` credential can still land, and the same pass logs it.
+- A sync that adds the first site's binding is refused while dfe-receiver, dfe-loader or a transform has a fault, or while an overlay, contract or base config of the last two can't be read. Mend it, then sync again. The sync goes on with every other app, and a caller below system scope isn't told why.
+- On Compose each transform overlay is checked, as each has its own container. Any other app is checked on the one it renders from, the first by name, and a delete on what it leaves running. A receiver base config the engine can't read stops a create but not a sync.
+- `extraEnv` counts where it reaches the app, and `configOverrides` counts on Kubernetes alone. An `extraEnv` value that holds a whole section, such as `DFE_RECEIVER_ROUTING__DLQ`, is refused by name, so set each key by a name of its own. On Compose a checked value that holds `$` or `#` is rejected too.
+- The engine can't see an environment variable set outside it, such as the `DFE_RECEIVER_DLQ_MODE` and `DFE_LOADER_DLQ_MODE` a Helm chart sets. Either beats the same key under `config`. Only the receiver checks whether a destination confirms delivery.
+- `dfe local` checks its writes only where the engine's `orgs` directory is on the same host. `dfe local revert` skips the check.
+
 ## The loader
 
 The loader takes the target table from the first `table_fields` hit, and its

@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, Header, Request
 from pydantic import BaseModel
 from scalo.api import ListParams, Page, ProblemError, paginate
 
-from dfe_engine.api.deps import CurrentUser, is_action_allowed, require_action
+from dfe_engine.api.deps import CurrentUser, is_action_allowed, require_action, shown_bindings
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract, scaling
 from dfe_engine.auth.audit import audit_resource_change
@@ -86,7 +86,7 @@ def forge_of(request: Request):
     return getattr(request.app.state, "forge", None)
 
 
-def conflict_error(exc: ConcurrencyConflictError) -> ProblemError:
+def conflict_error(exc: ConcurrencyConflictError, request: Request, user: Any) -> ProblemError:
     """The 409 for a write whose base revision is stale, the stored document masked.
 
     ``head`` is the revision to re-read against. ``current`` is the document as it
@@ -97,7 +97,7 @@ def conflict_error(exc: ConcurrencyConflictError) -> ProblemError:
         409,
         str(exc),
         code="conflict",
-        current=contract.shown_resource(exc.current),
+        current=contract.shown_resource(shown_bindings(request, user, exc.current)),
         head=exc.head,
     )
 
@@ -110,7 +110,7 @@ def check_name(name: str) -> None:
         raise ProblemError(400, str(exc), code="invalid_name") from exc
 
 
-def shown_vars(gc: GitCrud, cls: str, name: str) -> dict[str, Any]:
+def shown_vars(request: Request, user: Any, gc: GitCrud, cls: str, name: str) -> dict[str, Any]:
     """One resource's flattened vars, credentials masked, for any route that lists them.
 
     An action definition's credentials sit in change values the name rule cannot
@@ -123,7 +123,7 @@ def shown_vars(gc: GitCrud, cls: str, name: str) -> dict[str, Any]:
     if cls == ACTION_CLASS:
         doc = ActionStore(gc).shown_doc(name, doc)
     try:
-        shown = contract.redact_resource(doc)
+        shown = contract.redact_resource(shown_bindings(request, user, doc))
     except contract.ContractError as exc:
         raise ProblemError(500, str(exc), code="contract_unreadable") from exc
     return flatten(shown)
@@ -216,7 +216,7 @@ def set_var_governed(
             write=_write,
         )
     except ConcurrencyConflictError as exc:
-        raise conflict_error(exc) from exc
+        raise conflict_error(exc, request, user) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
     audit_resource_change(
@@ -303,7 +303,7 @@ def list_vars(
     gc = gitcrud_of(request)
     policy = policy_of(request)
     out: list[dict[str, Any]] = []
-    for path, value in shown_vars(gc, _CLASS, name).items():
+    for path, value in shown_vars(request, user, gc, _CLASS, name).items():
         protected = bool(policy and policy.is_protected(_CLASS, name, path))
         out.append({"path": path, "value": value, "protected": protected})
     return paginate(out, query)

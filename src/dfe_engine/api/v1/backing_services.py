@@ -798,7 +798,7 @@ def list_overlay_vars(
                 "value": value,
                 "protected": bool(policy and policy.is_protected(_CLASS, name, path)),
             }
-            for path, value in shown_vars(gc, _CLASS, name).items()
+            for path, value in shown_vars(request, user, gc, _CLASS, name).items()
         ],
         query,
     )

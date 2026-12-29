@@ -290,7 +290,7 @@ def _deployed_source(
 
 
 def _registry(sources: list[Source]):
-    """The source registry's two reads the converge and a deploy make."""
+    """What the converge and a deploy ask of the source registry, with no site writing."""
     by_name = {source.source: source for source in sources}
 
     def get_source(name: str) -> Source:
@@ -298,7 +298,11 @@ def _registry(sources: list[Source]):
             raise SourceNotFoundError(name)
         return by_name[name]
 
-    return SimpleNamespace(get_source=get_source, is_core=lambda _name: False)
+    return SimpleNamespace(
+        get_source=get_source,
+        is_core=lambda _name: False,
+        refuse_bound_deploy=lambda _source, _version: None,
+    )
 
 
 def _converge(manager_client, settings: DFESettings, sources: list[Source], maps, **kwargs):

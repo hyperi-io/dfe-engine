@@ -7,12 +7,19 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Ingest credentials: stored beside the orgs, tokens in the secrets backend, bound as tenant ids."""
 
+import errno
+import fcntl
+import os
+
 import pytest
+from scalo.logger import logger
 
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     CredentialIdTakenError,
     IngestCredential,
+    RelayForwardError,
+    SiteForwardedError,
 )
 from dfe_engine.orgs.ingest_tokens import (
     accepted_credentials,
@@ -26,10 +33,13 @@ from dfe_engine.orgs.ingest_tokens import (
     store_token,
     sync_bearer_tokens,
 )
+from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgBoundError, OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy, compile_ingest_bindings
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import SecretsSettings
+from tests.support.present import present
+from tests.support.receiver_contract import mount_receiver
 
 
 def _credential(name: str = "acme-agents", org: str = "acme", **fields) -> IngestCredential:
@@ -40,6 +50,22 @@ def _credential(name: str = "acme-agents", org: str = "acme", **fields) -> Inges
             "orgs": fields.pop("orgs", [org]),
             "default_org": fields.pop("default_org", org),
             "listeners": fields.pop("listeners", ["http"]),
+            **fields,
+        }
+    )
+
+
+def _site(name: str, *writes: tuple[str, list[str]], forwards=(), org="default", **fields):
+    """A relay credential that writes each (org, sources) and forwards those sites."""
+    return IngestCredential.model_validate(
+        {
+            "name": name,
+            "org": org,
+            "listeners": ["http"],
+            "relay": {
+                "writes": [{"org": to, "sources": sources} for to, sources in writes],
+                "forwards": list(forwards),
+            },
             **fields,
         }
     )
@@ -85,8 +111,17 @@ class TestStore:
         registry.ingest_credentials.put(_credential(orgs=["acme", "beta"]))
         registry.ingest_credentials.put(_credential("beta-hec", org="beta"))
 
-        assert [c.name for c in registry.ingest_credentials.owned_by("beta")] == ["beta-hec"]
-        assert [c.name for c in registry.ingest_credentials.binding("beta")] == ["acme-agents"]
+        registry.ingest_credentials.put(_site("north", ("beta", ["dns"])))
+        registry.ingest_credentials.put(_site("south", ("beta", ["dns"]), org="beta"))
+
+        assert [c.name for c in registry.ingest_credentials.owned_by("beta")] == [
+            "beta-hec",
+            "south",
+        ]
+        assert [c.name for c in registry.ingest_credentials.binding("beta")] == [
+            "acme-agents",
+            "north",
+        ]
 
     @pytest.mark.parametrize("bad", ["", "acme:prod", "-acme", "a" * 129])
     def test_an_id_the_receiver_could_not_key_is_refused(self, bad):
@@ -109,6 +144,316 @@ class TestStore:
 
         assert heard == ["changed", "changed"]
 
+    def test_a_refused_write_closes_no_listener(self, registry):
+        def refuse() -> None:
+            raise RelayForwardError("'gone' is not a relay credential")
+
+        with pytest.raises(RelayForwardError):
+            registry.ingest_credentials.put(_credential(), admit=refuse)
+
+        assert not registry.token_listeners.get()
+        assert registry.ingest_credentials.put(_credential()) == {"http"}
+
+
+class TestRelay:
+    """A remote site's credential: what it may name, what it renders to, and its token."""
+
+    @pytest.fixture(autouse=True)
+    def _a_receiver_that_reads_one(self, monkeypatch, tmp_path) -> None:
+        mount_receiver(monkeypatch, tmp_path / "contract", "read")
+
+    def test_a_site_round_trips_and_names_every_org_it_writes_to(self, registry):
+        site = _site("north", ("acme", ["dns"]), ("beta", ["proxy"]))
+        registry.ingest_credentials.put(site)
+
+        assert registry.ingest_credentials.get("north") == site
+        assert site.named_orgs() == {"default", "acme", "beta"}
+
+    def test_the_block_adds_nothing_to_a_plain_credential_s_content(self):
+        assert _credential().content() == {
+            "name": "acme-agents",
+            "org": "acme",
+            "orgs": ["acme"],
+            "default_org": "acme",
+            "listeners": ["http"],
+        }
+
+    @pytest.mark.parametrize(
+        ("fields", "told"),
+        [
+            ({"orgs": ["acme"]}, "no orgs, default_org or wec"),
+            ({"default_org": "acme"}, "no orgs, default_org or wec"),
+            ({"relay": None}, "or a relay block"),
+            ({"relay": {}}, "needs an org to write to"),
+            ({"relay": {"writes": [{"org": "acme", "sources": []}]}}, "at least 1 item"),
+            ({"relay": {"writes": [{"org": "", "sources": ["dns"]}]}}, "at least 1 character"),
+            (
+                {"relay": {"writes": [{"org": "acme", "sources": ["dns", "dns"]}]}},
+                "listed twice: acme/dns",
+            ),
+            (
+                {"relay": {"writes": [{"org": "acme", "sources": ["dns"]}] * 2}},
+                "listed twice: acme/dns",
+            ),
+            ({"relay": {"forwards": ["south", "south"]}}, "listed twice: south"),
+            ({"listeners": ["otlp"]}, "takes no otlp listener"),
+            ({"listeners": ["http", "otlp"]}, "takes no otlp listener"),
+        ],
+    )
+    def test_a_block_the_receiver_could_not_use_is_refused(self, fields, told):
+        with pytest.raises(ValueError, match=told):
+            _site("north", ("acme", ["dns"]), **fields)
+
+    @pytest.mark.parametrize(
+        ("forwards", "told"),
+        [
+            (["north"], "own site"),
+            (["gone"], "'gone' is not a relay credential"),
+            (["acme-agents"], "'acme-agents' is not a relay credential"),
+            (["far"], "'far' forwards back to 'north'"),
+        ],
+    )
+    def test_a_forward_to_no_other_site_or_round_a_loop_is_refused(self, registry, forwards, told):
+        store = registry.ingest_credentials
+        store.put(_credential())
+        store.put(_site("north", ("acme", ["dns"])))
+        store.put(_site("south", forwards=["north"]))
+        store.put(_site("far", forwards=["south"]))
+        store.put(_site("east", ("beta", ["dns"])))
+
+        store.check_forwards(_site("north", forwards=["east"]))
+        with pytest.raises(RelayForwardError, match=told):
+            store.check_forwards(_site("north", forwards=["east", *forwards]))
+
+    def test_a_tenant_id_listed_twice_is_written_once(self):
+        acme = Org(name="acme", org_ids=["acme-prod", "acme-prod"])
+        tenancy = Tenancy(
+            orgs=(acme,), credentials=(_site("north", ("acme", ["dns"]), org="acme"),)
+        )
+
+        [written] = tenancy.relay_blocks()["north"]["writes"]
+
+        assert written["org"] == "acme-prod"
+
+    def test_two_edits_during_one_read_never_show_a_loop(self, registry, monkeypatch):
+        store = registry.ingest_credentials
+        store.put(_site("north", ("acme", ["dns"])))
+        store.put(_site("south", ("acme", ["dns"])))
+        store.put(_site("north", forwards=["south"]))
+        real = store._read
+        read: list[str] = []
+
+        def then_turned_round(path):
+            credential = real(path)
+            read.append(credential.name)
+            if len(read) == 1:
+                store.put(_site("north", ("acme", ["dns"])))
+                store.put(_site("south", forwards=["north"]))
+            return credential
+
+        monkeypatch.setattr(store, "_read", then_turned_round)
+
+        tenancy = Tenancy.read(registry)
+
+        forwards = {c.name: present(c.relay).forwards for c in tenancy.credentials}
+        assert forwards == {"north": [], "south": ["north"]}
+
+    def test_a_credential_deleted_as_they_are_listed_is_left_out(self, registry, monkeypatch):
+        store = registry.ingest_credentials
+        for name in ("north", "south"):
+            store.put(_site(name, ("acme", ["dns"])))
+        real = store._read
+
+        def then_deleted(path):
+            monkeypatch.setattr(store, "_read", real)
+            credential = real(path)
+            store.delete("south")
+            return credential
+
+        monkeypatch.setattr(store, "_read", then_deleted)
+
+        assert [c.name for c in Tenancy.read(registry).credentials] == ["north"]
+
+    def test_the_delete_lock_works_on_a_shared_directory(self, registry, monkeypatch):
+        real = fcntl.flock
+
+        def as_nfs(file, operation):
+            mode = fcntl.fcntl(file, fcntl.F_GETFL) & os.O_ACCMODE
+            unfit = os.O_WRONLY if operation & fcntl.LOCK_SH else os.O_RDONLY
+            if mode == unfit:
+                raise OSError(errno.EBADF, "the lock needs another open mode")
+            real(file, operation)
+
+        monkeypatch.setattr(fcntl, "flock", as_nfs)
+
+        with registry.deleting("acme"), registry.deleting("acme"):
+            assert registry.being_deleted("acme")
+        assert not registry.being_deleted("acme")
+
+    def test_a_site_another_forwards_to_is_kept(self, registry):
+        store = registry.ingest_credentials
+        store.put(_site("north", ("acme", ["dns"]), org="acme"))
+        store.put(_site("south", forwards=["north"], org="beta"))
+
+        with pytest.raises(SiteForwardedError, match="by 'south'"):
+            store.delete("north", admit=lambda: store.refuse_forwarded("north"))
+        with pytest.raises(OrgBoundError, match="owns sites another org's site forwards to: north"):
+            registry.delete("acme")
+        assert store.get("north") is not None
+
+        store.delete("south", admit=lambda: store.refuse_forwarded("south"))
+        registry.delete("acme")
+        assert store.get("north") is None
+
+    def test_the_whole_block_and_token_file(self, registry, secrets):
+        sites = [
+            _site("north", ("acme", ["dns", "proxy"]), ("beta", ["dns"])),
+            _site("south", ("beta", ["proxy"]), forwards=["north"]),
+        ]
+        for site in [*sites, _credential()]:
+            registry.ingest_credentials.put(site)
+            store_token(secrets, site, f"token-{site.name}")
+        tenancy = Tenancy.read(registry)
+
+        assert compile_ingest_bindings(tenancy) == {
+            "credentials": {
+                "acme-agents": {"orgs": ["acme-prod", "acme-dev"], "default_org": "acme-prod"},
+                "north": {
+                    "relay": {
+                        "writes": [
+                            {"org": "acme-prod", "sources": ["dns", "proxy"]},
+                            {"org": "acme-dev", "sources": ["dns", "proxy"]},
+                            {"org": "beta", "sources": ["dns"]},
+                        ],
+                        "forwards": [],
+                    }
+                },
+                "south": {
+                    "relay": {
+                        "writes": [{"org": "beta", "sources": ["proxy"]}],
+                        "forwards": ["north"],
+                    }
+                },
+            }
+        }
+        assert bearer_entries(accepted_credentials(tenancy), secrets)["http"] == (
+            "acme-agents:token-acme-agents\nnorth:token-north\nsouth:token-south\n"
+        )
+
+    def test_each_live_token_has_a_line_until_the_site_goes(self, registry, secrets):
+        first = _site("north", ("acme", ["dns"]), org="acme", token_id="aa")
+        both = first.model_copy(update={"token_id": "bb", "previous_token_id": "aa"})
+        store_token(secrets, first, "token-old")
+        store_token(secrets, both, "token-new")
+        registry.ingest_credentials.put(both)
+
+        def lines() -> str:
+            return bearer_entries(accepted_credentials(Tenancy.read(registry)), secrets)["http"]
+
+        assert registry.ingest_credentials.get("north") == both
+        assert lines() == "north:token-new\nnorth:token-old\n"
+        registry.ingest_credentials.put(both.without_previous())
+        assert lines() == "north:token-new\n"
+
+        drop_token(secrets, both)
+        assert secrets.get_or_none(credential_secret_path(first)) is None
+        assert secrets.get_or_none(credential_secret_path(both)) is None
+
+    @pytest.mark.parametrize("gone", ["disabled", "deleted"])
+    def test_an_org_that_is_disabled_or_gone_leaves_every_site(self, registry, secrets, gone):
+        if gone == "deleted":
+            registry.delete("beta")
+        # west has beta alone, so it goes, then far, which forwards to west alone.
+        for site in (
+            _site("north", ("acme", ["dns"]), ("beta", ["dns"]), forwards=["west"]),
+            _site("west", ("beta", ["dns"])),
+            _site("far", forwards=["west"]),
+        ):
+            registry.ingest_credentials.put(site)
+            store_token(secrets, site, f"token-{site.name}")
+        if gone == "disabled":
+            registry.update("beta", enabled=False)
+        tenancy = Tenancy.read(registry)
+
+        assert compile_ingest_bindings(tenancy) == {
+            "credentials": {
+                "north": {
+                    "relay": {
+                        "writes": [
+                            {"org": "acme-prod", "sources": ["dns"]},
+                            {"org": "acme-dev", "sources": ["dns"]},
+                        ],
+                        "forwards": [],
+                    }
+                }
+            }
+        }
+        assert bearer_entries(accepted_credentials(tenancy), secrets)["http"] == (
+            "north:token-north\n"
+        )
+
+    @pytest.mark.parametrize("left_out", ["owner disabled", "org unreadable", "target gone"])
+    def test_a_site_left_out_of_the_bindings_loses_its_token(self, registry, secrets, left_out):
+        site = _site("north", ("beta", ["dns"]), org="acme")
+        if left_out == "target gone":
+            site = _site("north", forwards=["gone"], org="acme")
+        elif left_out == "org unreadable":
+            site = _site("north", ("beta", ["dns"]), ("acme", ["dns"]), org="acme")
+        registry.ingest_credentials.put(site)
+        store_token(secrets, site, "token-north")
+        if left_out == "owner disabled":
+            registry.update("acme", enabled=False)
+        elif left_out == "org unreadable":
+            (registry._dir / "beta.yaml").write_text("org_ids: [", encoding="utf-8")
+        tenancy = Tenancy.read(registry)
+
+        assert compile_ingest_bindings(tenancy) == {"credentials": {}}
+        assert bearer_entries(accepted_credentials(tenancy), secrets)["http"] == "\n"
+
+    @pytest.mark.parametrize(
+        ("relay", "told"),
+        [("read", 0), ("unmounted", 0), ("missing", 1), ("broken", 1)],
+    )
+    def test_a_receiver_that_reads_no_relay_gets_no_site_and_no_token_of_one(
+        self, registry, secrets, tmp_path, monkeypatch, relay, told
+    ):
+        sites = [_site("north", ("beta", ["dns"])), _site("south", forwards=["north"])]
+        for credential in (*sites, _credential()):
+            registry.ingest_credentials.put(credential)
+            store_token(secrets, credential, f"token-{credential.name}")
+        mount_receiver(monkeypatch, tmp_path / "contract", relay)
+        lines: list[str] = []
+        sink = logger.add(lines.append, level="WARNING", format="{message} {extra}")
+        try:
+            tenancy = Tenancy.read(registry)
+            bound = compile_ingest_bindings(tenancy)["credentials"]
+            held = bearer_entries(accepted_credentials(tenancy), secrets)["http"]
+        finally:
+            logger.remove(sink)
+            monkeypatch.undo()
+
+        kept = ["acme-agents", *([] if told else ["north", "south"])]
+        assert list(bound) == kept
+        assert held == "".join(f"{name}:token-{name}\n" for name in kept)
+        left_out = [line for line in lines if "relay credentials left out" in line]
+        assert len(left_out) == told
+        assert all("north" in line and "south" in line for line in left_out)
+
+    def test_a_site_s_token_goes_before_the_only_org_it_writes_to(self, registry, secrets):
+        site = _site("north", ("beta", ["dns"]))
+        registry.ingest_credentials.put(site)
+        store_token(secrets, site, "token-north")
+        left: list[str] = []
+        registry.on_revoke(
+            lambda after: left.append(
+                bearer_entries(accepted_credentials(after(Tenancy.read(registry))), secrets)["http"]
+            )
+        )
+
+        registry.update("beta", enabled=False)
+
+        assert left == ["\n"]
+
 
 class TestOrgDelete:
     def test_an_org_takes_its_credentials_with_it(self, registry):
@@ -118,12 +463,27 @@ class TestOrgDelete:
 
         assert registry.ingest_credentials.get("acme-agents") is None
 
-    def test_an_org_another_org_s_credential_binds_is_kept(self, registry):
-        registry.ingest_credentials.put(_credential(orgs=["acme", "beta"]))
+    @pytest.mark.parametrize(
+        ("credential", "told"),
+        [
+            (_credential(orgs=["acme", "beta"]), "'acme-agents' of org 'acme'"),
+            (_site("north", ("acme", ["dns"]), ("beta", ["dns"])), "'north' of org 'default'"),
+            (_site("south", ("beta", ["dns"]), org="beta"), None),
+        ],
+        ids=["bound", "written-to", "its-own-site"],
+    )
+    def test_an_org_another_org_s_credential_names_is_kept(self, registry, credential, told):
+        registry.ingest_credentials.put(credential)
 
-        with pytest.raises(OrgBoundError, match="'acme-agents' of org 'acme'"):
-            registry.delete("beta")
-        assert registry.get("beta") is not None
+        if told is not None:
+            with pytest.raises(OrgBoundError, match=told):
+                registry.delete("beta")
+            assert registry.get("beta") is not None
+            registry.ingest_credentials.delete(credential.name)
+        registry.delete("beta")
+
+        assert registry.get("beta") is None
+        assert registry.ingest_credentials.get(credential.name) is None
 
     def test_every_credential_the_cascade_removes_is_reported(self, registry):
         removed: list[IngestCredential] = []
@@ -330,8 +690,12 @@ class TestTokens:
     def test_a_new_token_id_is_new_every_time(self):
         assert len({new_token_id() for _ in range(50)}) == 50
 
-    def test_the_token_id_is_not_part_of_the_etag_content(self):
-        assert _credential(token_id="aa").content() == _credential(token_id="bb").content()
+    def test_no_token_id_is_part_of_the_etag_content(self):
+        plain = _credential(token_id="aa").content()
+
+        assert _credential(token_id="bb").content() == plain
+        assert _credential(token_id="aa", previous_token_id="bb").content() == plain
+        assert "previous_token_id" not in plain
 
     def test_a_disabled_org_s_credential_is_not_accepted(self, registry, secrets):
         registry.ingest_credentials.put(_credential())

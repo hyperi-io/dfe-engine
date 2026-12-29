@@ -48,7 +48,12 @@ class StagedCrud(GitCrud):
         return copy.deepcopy(stored)
 
     def unstage(self, cls_name: str, name: str) -> None:
-        """Lay a delete over the view."""
+        """Lay a delete over the view.
+
+        Raises:
+            Exception: Whatever the class's own check raises for a delete it refuses.
+        """
+        self.check_delete(cls_name, name)
         self._staged[cls_name, name] = None
 
     def find(self, cls_name: str, name: str) -> dict[str, Any] | None:

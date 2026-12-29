@@ -12,7 +12,7 @@ Each credential's token is its own secret at ``ingest/credentials/<id>@<token_id
 with a new ``token_id`` for every mint, so a write never replaces or drops a token
 another write stored. The receiver reads one secret per listener,
 ``ingest/bearer-tokens/<listener>``, holding
-an ``<id>:<token>`` line for every credential that listener accepts, so the id in
+an ``<id>:<token>`` line for every live token that listener accepts, so the id in
 front of the token names the binding the receiver holds the record to. The
 per-listener secrets are derived: :func:`sync_bearer_tokens` rewrites them from the
 credentials after every change, so a deleted credential's token, or a disabled org's,
@@ -202,23 +202,32 @@ def new_token_id() -> str:
     return random_tokens.token_hex(_TOKEN_ID_BYTES)
 
 
+def live_mints(credential: IngestCredential) -> list[IngestCredential]:
+    """*credential* as it holds each of its live tokens alone, the newest first."""
+    newest = credential.without_previous()
+    if not credential.previous_token_id:
+        return [newest]
+    return [newest, newest.model_copy(update={"token_id": credential.previous_token_id})]
+
+
 def store_token(secrets: DfeSecrets, credential: IngestCredential, token: str) -> None:
     """Store *token* as *credential*'s, under its ``token_id``."""
     secrets.put(credential_secret_path(credential), token)
 
 
 def drop_token(secrets: DfeSecrets, credential: IngestCredential) -> None:
-    """Remove the token stored under *credential*'s ``token_id``, where one is.
+    """Remove each live token stored for *credential*, where one is.
 
     A later mint of the same id stores under another ``token_id``, so it is never dropped here.
     """
     if credential.wec is not None:
         return
-    secrets.delete(credential_secret_path(credential))
+    for minted in live_mints(credential):
+        secrets.delete(credential_secret_path(minted))
 
 
 def stored_token(secrets: DfeSecrets, credential: IngestCredential) -> str | None:
-    """*credential*'s token, None where none is stored or it has been deleted."""
+    """*credential*'s newest token, None where none is stored or it has been deleted."""
     try:
         return secrets.get_or_none(credential_secret_path(credential))
     except SecretNameHeldError:  # deleted, and held for the backend's recovery window
@@ -226,7 +235,7 @@ def stored_token(secrets: DfeSecrets, credential: IngestCredential) -> str | Non
 
 
 def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets) -> dict[str, str]:
-    """Each listener's bearer secret content: one ``<id>:<token>`` line per credential.
+    """Each listener's bearer secret content: one ``<id>:<token>`` line per live token.
 
     A credential whose token is not stored is left out and logged: it has nothing a
     sender could present.
@@ -243,12 +252,13 @@ def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets)
     for credential in sorted(credentials, key=lambda c: c.name):
         if credential.wec is not None:
             continue
-        token = stored_token(secrets, credential)
-        if token is None:
-            logger.warning("ingest credential has no stored token", ingest_id=credential.name)
-            continue
-        for listener in credential.listeners:
-            lines[listener].append(f"{credential.name}:{token}")
+        for minted in live_mints(credential):
+            token = stored_token(secrets, minted)
+            if token is None:
+                logger.warning("ingest credential has no stored token", ingest_id=credential.name)
+                continue
+            for listener in credential.listeners:
+                lines[listener].append(f"{credential.name}:{token}")
     return {
         listener: "".join(f"{line}\n" for line in found) or "\n"
         for listener, found in lines.items()
@@ -258,11 +268,18 @@ def bearer_entries(credentials: Iterable[IngestCredential], secrets: DfeSecrets)
 def accepted_credentials(tenancy: Tenancy) -> list[IngestCredential]:
     """The credentials the receiver accepts: those whose owning org is registered and enabled.
 
-    One naming an org whose file does not load is refused.
+    One naming an org whose file does not load is refused. So is a relay credential the
+    bindings leave out, because the receiver lands an unbound token's records in the
+    default org.
     """
     enabled = {org.name for org in tenancy.orgs if org.enabled}
+    relays = tenancy.relay_blocks()
     return [
-        c for c in tenancy.credentials if c.org in enabled and not tenancy.touches_unreadable(c)
+        c
+        for c in tenancy.credentials
+        if c.org in enabled
+        and not tenancy.touches_unreadable(c)
+        and (c.relay is None or c.name in relays)
     ]
 
 

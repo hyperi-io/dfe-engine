@@ -32,23 +32,18 @@ ARCHIVER_CONFIG = f"/api/v1/apps/{ARCHIVER}/default/config"
 def _mounted(monkeypatch):
     """Point the reader at the emitted contracts, as a deployment's mount does."""
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(FIXTURES))
-    contract.reload_contracts()
-    yield
-    contract.reload_contracts()
 
 
 @pytest.fixture
 def _unmounted(monkeypatch):
     """A deployment whose emit step has not run."""
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, "/nonexistent/contract")
-    contract.reload_contracts()
 
 
 def _mount_widget(monkeypatch, tmp_path, capabilities):
     """Mount a loader contract whose one option is ``widget.mode``, described by ``capabilities``."""
     write_mount(tmp_path / "contract", LOADER, capabilities)
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path / "contract"))
-    contract.reload_contracts()
 
 
 def _wire(app, tmp_path):
@@ -1196,7 +1191,6 @@ PLAINTEXT = ("tok-1", "tok-2", "hv-1", "legacy-1")
 def _held(monkeypatch):
     """Mount the schemas that carry the acknowledgements key and the secret marker."""
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(HELD))
-    contract.reload_contracts()
 
 
 def _deploy_receiver(client, headers):

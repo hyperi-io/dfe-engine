@@ -79,6 +79,7 @@ from dfe_engine.api.deps import (
     get_source_registry,
     request_tenancy,
     require_action,
+    shown_bindings,
 )
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.middleware.console_reads import read_under_budget
@@ -102,6 +103,7 @@ from dfe_engine.appmgmt import (
     argo_refresh,
     catalogue,
     contract,
+    derived,
     dryrun,
     files,
     instances,
@@ -1024,7 +1026,7 @@ def commit_overlay(
             follows_review=follows_review is not None,
         )
     except ConcurrencyConflictError as exc:
-        raise conflict_error(exc) from exc
+        raise conflict_error(exc, request, user) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
 
@@ -1217,8 +1219,12 @@ def remove_overlay(
     if_match: str | None = None,
     render: bool = True,
     follows_review: MergedReview | None = None,
+    derived_change: derived.DerivedChange | None = None,
 ) -> WriteResult:
-    """Delete the whole overlay through the governed routing path (``render`` and ``follows_review`` as in commit_overlay)."""
+    """Delete the whole overlay through the governed routing path (``render`` and ``follows_review`` as in commit_overlay).
+
+    A ``derived_change`` writes or drops its parked copy in the same commit.
+    """
     gc = _gitcrud(request)
     settings = request.app.state.settings
     service, instance = app.service, app.instance
@@ -1236,6 +1242,8 @@ def remove_overlay(
     )
 
     def _write(branch: str):
+        if derived_change is not None:
+            return derived.remove(gc, derived_change, user.user_id, message, if_match, branch)
         return gc.delete(
             _CLASS, name, user.user_id, message=message, base_revision=if_match, branch=branch
         )
@@ -1255,7 +1263,7 @@ def remove_overlay(
             follows_review=follows_review is not None,
         )
     except ConcurrencyConflictError as exc:
-        raise conflict_error(exc) from exc
+        raise conflict_error(exc, request, user) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
     audit_resource_change(user.user_id, "helmvars", name, "deleted", _followed(follows_review))
@@ -1318,7 +1326,8 @@ def get_values(service: str, instance: str, user: CurrentUser, request: Request)
     gc = _gitcrud(request)
     doc = _overlay(gc, app)
     return ValuesResponse(
-        values=contract.redact_overlay(read_contract(service), doc), etag=_etag(gc)
+        values=contract.redact_overlay(read_contract(service), shown_bindings(request, user, doc)),
+        etag=_etag(gc),
     )
 
 
@@ -1344,7 +1353,10 @@ def get_app_config(
         return policy.is_protected(_CLASS, name, path) if policy is not None else False
 
     view = contract.resolve_config(
-        found, doc, is_protected=_protected, chart_deployed=_chart_deployed(request)
+        found,
+        shown_bindings(request, user, doc),
+        is_protected=_protected,
+        chart_deployed=_chart_deployed(request),
     )
     return AppConfigResponse(
         etag=_etag(gc),
@@ -2305,8 +2317,8 @@ def get_app_routing(
         values_paths=found.values_paths,
         drift=found.drift,
         absent=found.absent,
-        compiled=found.compiled,
-        deployed=found.deployed,
+        compiled=shown_bindings(request, user, found.compiled),
+        deployed=shown_bindings(request, user, found.deployed),
         etag=_etag(gc),
     )
 

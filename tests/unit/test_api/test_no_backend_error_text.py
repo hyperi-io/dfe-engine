@@ -394,7 +394,15 @@ class TestSources:
 
         settings = SimpleNamespace()
         routing = ReviewRouting()
-        _, failed, *_ = sources_module._apply_bulk(body, {}, user, _Registry(), settings, routing)  # ty: ignore[invalid-argument-type]  # a stand-in carrying only the fields this path reads
+        _, failed, *_ = sources_module._apply_bulk(
+            body,  # ty: ignore[invalid-argument-type]  # a stand-in carrying only the fields this path reads
+            {},
+            user,
+            _Registry(),
+            settings,
+            routing,
+            lambda name, _exc: {"source": name},
+        )
 
         by_source = {entry["source"]: entry for entry in failed}
         assert by_source["gone"]["error"] == "Source 'gone' not found"

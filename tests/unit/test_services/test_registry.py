@@ -291,11 +291,7 @@ class TestValidate:
         from dfe_engine.appmgmt import contract
 
         monkeypatch.setenv(contract.CONTRACT_DIR_ENV, "/nonexistent/contract")
-        contract.reload_contracts()
-        try:
-            result = registry.validate("receiver", {"this_field": "does_not_match_schema"})
-        finally:
-            contract.reload_contracts()
+        result = registry.validate("receiver", {"this_field": "does_not_match_schema"})
         assert result.valid
         assert "no config contract is mounted for dfe-receiver" in result.warnings[0]
 

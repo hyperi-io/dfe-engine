@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 344 operations, by what happens to each:
+The 345 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 72 | Same method and path |
+| unchanged | 73 | Same method and path |
 | frozen | 31 | Kept as it is |
 | decide | 143 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 344 | - |
+| total | 345 | - |
 
 ## Questions
 
@@ -352,7 +352,7 @@ The operation id and CLI command of each new path under operations:
 
 ## orgs
 
-11 operations under orgs, where each goes and how many consumer files name its old path:
+12 operations under orgs, where each goes and how many consumer files name its old path:
 
 | Old | New | Status | Consumers |
 | --- | --- | --- | --- |
@@ -366,6 +366,7 @@ The operation id and CLI command of each new path under operations:
 | `GET /orgs/{org}/ingest-credentials/{credential}` | `GET /orgs/{org}/ingest-credentials/{credential}` | unchanged | ui 1 |
 | `PUT /orgs/{org}/ingest-credentials/{credential}` | `PUT /orgs/{org}/ingest-credentials/{credential}` | unchanged | ui 1 |
 | `DELETE /orgs/{org}/ingest-credentials/{credential}` | `DELETE /orgs/{org}/ingest-credentials/{credential}` | unchanged | ui 1 |
+| `DELETE /orgs/{org}/ingest-credentials/{credential}/previous-token` | `DELETE /orgs/{org}/ingest-credentials/{credential}/previous-token` | unchanged | 0 |
 | `POST /orgs/{org}/ingest-credentials/{credential}/rotate` | `POST /orgs/{org}/ingest-credentials/{credential}/rotate` | unchanged | 0 |
 
 Notes:
@@ -386,6 +387,7 @@ The operation id and CLI command of each new path under orgs:
 | `GET /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.get` | `dfe orgs ingest-credentials get` |
 | `PUT /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.apply` | `dfe orgs ingest-credentials apply` |
 | `DELETE /orgs/{org}/ingest-credentials/{credential}` | `orgs.ingest-credentials.delete` | `dfe orgs ingest-credentials delete` |
+| `DELETE /orgs/{org}/ingest-credentials/{credential}/previous-token` | `orgs.ingest-credentials.previous-token.delete` | `dfe orgs ingest-credentials previous-token delete` |
 | `POST /orgs/{org}/ingest-credentials/{credential}/rotate` | `orgs.ingest-credentials.rotate` | `dfe orgs ingest-credentials rotate` |
 
 ## packs
