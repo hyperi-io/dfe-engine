@@ -331,20 +331,24 @@ class TestProdTeamPrRouting:
         )
         assert "keda.maxReplicas=10" in forge.calls[0]["body"]
 
+    @pytest.mark.parametrize("whole", [False, True], ids=["site", "config"])
     @pytest.mark.parametrize("verb", ["PUT", "DELETE"])
     def test_a_signed_files_site_is_not_named_in_the_pr(
-        self, client, app, admin_headers, tmp_path, verb
+        self, client, app, admin_headers, tmp_path, verb, whole
     ):
         forge = _RecordingForge()
         gc, _ = _wire_gitcrud_remote(app, tmp_path, forge)
         site = "config.signed_files.sites.north"
         if verb == "DELETE":
             gc.set_key("helmvars", "receiver-default", site, {"token": "south"}, "test")
+        value: dict = {"public_keys_file": "/south"}
+        if whole:
+            value = {"signed_files": {"sites": {"north": value}}}
 
         resp = client.request(
             verb,
-            f"/api/v1/helm/files/receiver-default/vars/{site}",
-            json={"value": {"public_keys_file": "/south"}} if verb == "PUT" else None,
+            f"/api/v1/helm/files/receiver-default/vars/{'config' if whole else site}",
+            json={"value": value} if verb == "PUT" else None,
             headers=admin_headers,
         )
 

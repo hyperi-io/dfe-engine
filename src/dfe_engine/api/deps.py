@@ -28,7 +28,7 @@ from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.metrics import ApiMetrics
 from dfe_engine.api.password_change import refuse_until_password_changed
 from dfe_engine.api.recovery_session import refuse_outside_recovery
-from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError, shown_refusal
+from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError, withheld_refusal
 from dfe_engine.appmgmt.catalogue import DEPLOY_SERVICE_PATH
 from dfe_engine.appmgmt.instances import HELMVARS_CLASS
 from dfe_engine.appmgmt.relay_delivery import RelayDeliveryError
@@ -1298,8 +1298,7 @@ def without_relay_reason(request: Request, user: AuthContext, exc: Exception) ->
     if isinstance(exc, SourceBoundError):
         return "This change can't be made to the source here"
     if isinstance(exc, SharedInstanceConflictError):
-        told = shown_refusal(str(exc))
-        return None if told == str(exc) else told
+        return withheld_refusal(str(exc))
     if not exc.settings:
         return "This change can't be made here"
     return f"{', '.join(exc.settings)} can't be changed like this here"

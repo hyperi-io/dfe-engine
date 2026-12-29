@@ -159,6 +159,11 @@ def shown_refusal(refusal: str) -> str:
     """Why a shared container cannot take an instance, without a reason naming ``signed_files``."""
     if "signed_files" not in refusal.lower():
         return refusal
+    return withheld_refusal(refusal)
+
+
+def withheld_refusal(refusal: str) -> str:
+    """*refusal* with its reason left to the engine log."""
     return f"{refusal.partition(':')[0]}; the engine log has the reason"
 
 

@@ -47,7 +47,7 @@ from dfe_engine.gitcrud.commit_policy import (
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, flatten
 from dfe_engine.gitcrud.routing import ReviewRequiredError, route_write
 from dfe_engine.governance import ACTION_CLASS, ActionStore, PolicyStore, ProtectedVarError
-from dfe_engine.orgs.tenancy import logged_path
+from dfe_engine.orgs.tenancy import logged_path, writes_signed_sites
 
 router = APIRouter(prefix="/helm", tags=["Governed Ops: Helm Vars"], dependencies=[WRITE_TURN])
 
@@ -210,7 +210,8 @@ def set_var_governed(
         )
 
     # The review PR's text leaves the deploy repo, so a credential is named, not shown.
-    shown = f"={contract.shown_var(stored, path, value)!r}" if named == path else ""
+    hides = writes_signed_sites(path, value, roots=False)
+    shown = "" if hides else f"={contract.shown_var(stored, path, value)!r}"
     try:
         outcome = route_write(
             gc=gc,
