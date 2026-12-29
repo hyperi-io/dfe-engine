@@ -152,7 +152,7 @@ class TestStatus:
         assert st.state == "stopped"
         assert not st.is_running
         # Prove the real HttpClient sent HTTP basic auth (the control-plane key),
-        # i.e. `auth=(id, secret)` reached httpx - not a mocked transport.
+        # i.e. `auth=(id, secret)` reached httpx2 - not a mocked transport.
         expected = "Basic " + base64.b64encode(b"k:s").decode()
         assert any(r["auth"] == expected for r in stub.requests)
 

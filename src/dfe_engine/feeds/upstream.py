@@ -533,7 +533,7 @@ async def _valhalla_reply(client: AsyncHttpClient, form: dict[str, str], most: i
     url = _VALHALLA_PATH
     total = 0
     for _ in range(_MOST_REDIRECTS + 1):
-        # scalo's client has no streaming request, so this takes the httpx one it holds.
+        # scalo's client has no streaming request, so this takes the httpx2 one it holds.
         async with client._client.stream(
             "POST", url, data=form, headers={"Accept-Encoding": "identity"}
         ) as response:

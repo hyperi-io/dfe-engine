@@ -11,7 +11,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 
-import httpx
+import httpx2
 import pytest
 
 from dfe_engine.appmgmt import argo_refresh, catalogue
@@ -311,7 +311,7 @@ class TestArgoSync:
             pytest.param("kubernetes", (403, {"message": "forbidden"}), 1, None, id="forbidden"),
             pytest.param("kubernetes", (404, {"message": "gone"}), 1, None, id="not-found"),
             pytest.param(
-                "kubernetes", httpx.ReadTimeout("argo did not answer"), 1, None, id="timeout"
+                "kubernetes", httpx2.ReadTimeout("argo did not answer"), 1, None, id="timeout"
             ),
             pytest.param("docker", (200, ARGO_SYNCED), 0, None, id="off-kubernetes"),
         ],
@@ -333,18 +333,18 @@ class TestArgoSync:
         account.mkdir()
         (account / "token").write_text("tkn\n", encoding="utf-8")
         monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
-        seen: list[httpx.Request] = []
+        seen: list[httpx2.Request] = []
 
-        def respond(request: httpx.Request) -> httpx.Response:
+        def respond(request: httpx2.Request) -> httpx2.Response:
             seen.append(request)
             if isinstance(answer, Exception):
                 raise answer
             code, body = answer
-            return httpx.Response(code, json={"items": [body]} if code == 200 else body)
+            return httpx2.Response(code, json={"items": [body]} if code == 200 else body)
 
         monkeypatch.setattr(argo_refresh, "_names", {})
 
-        app.state.argo_transport = httpx.MockTransport(respond)
+        app.state.argo_transport = httpx2.MockTransport(respond)
         app.state.argo_service_account = account
 
         resp = client.get("/api/v1/apps/dfe-hyperdx/default/status", headers=admin_headers)
@@ -367,9 +367,9 @@ class TestArgoSync:
         (account / "token").write_text("tkn\n", encoding="utf-8")
         (account / "ca.crt").write_text("not a certificate\n", encoding="utf-8")
         monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
-        seen: list[httpx.Request] = []
-        app.state.argo_transport = httpx.MockTransport(
-            lambda request: seen.append(request) or httpx.Response(200, json=ARGO_SYNCED)
+        seen: list[httpx2.Request] = []
+        app.state.argo_transport = httpx2.MockTransport(
+            lambda request: seen.append(request) or httpx2.Response(200, json=ARGO_SYNCED)
         )
         app.state.argo_service_account = account
 
@@ -399,8 +399,8 @@ class TestArgoSync:
                 ]
             },
         }
-        app.state.argo_transport = httpx.MockTransport(
-            lambda request: httpx.Response(200, json={"items": [loader]})
+        app.state.argo_transport = httpx2.MockTransport(
+            lambda request: httpx2.Response(200, json={"items": [loader]})
         )
         app.state.argo_service_account = account
 
@@ -426,8 +426,8 @@ class TestArgoSync:
         (account / "token").write_text("tkn\n", encoding="utf-8")
         monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
         monkeypatch.setattr(argo_refresh, "_warned", {})
-        app.state.argo_transport = httpx.MockTransport(
-            lambda request: httpx.Response(403, json={"message": "forbidden"})
+        app.state.argo_transport = httpx2.MockTransport(
+            lambda request: httpx2.Response(403, json={"message": "forbidden"})
         )
         app.state.argo_service_account = account
 

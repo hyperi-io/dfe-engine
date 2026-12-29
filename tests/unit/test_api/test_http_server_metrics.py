@@ -11,7 +11,7 @@ The status page reads request rate, error rate and p95 for the engine from this
 histogram, so it must be outermost and see FastAPI's route template.
 """
 
-import httpx
+import httpx2
 from scalo.metrics import create_metrics
 from scalo.metrics.http_server import HttpServerMetricsMiddleware
 
@@ -38,9 +38,9 @@ def test_no_metrics_manager_adds_no_histogram_middleware(api_settings):
 async def test_a_request_is_recorded_under_its_route_template(api_settings):
     metrics = create_metrics("engine-http-template", backend="prometheus")
     app = create_app(metrics_manager=metrics, settings=api_settings)
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    transport = httpx2.ASGITransport(app=app, raise_app_exceptions=False)
 
-    async with httpx.AsyncClient(base_url="http://test", transport=transport) as client:
+    async with httpx2.AsyncClient(base_url="http://test", transport=transport) as client:
         await client.get("/api/v1/apps/dfe-loader/default/status")
 
     exposition = metrics.get_metrics().decode()

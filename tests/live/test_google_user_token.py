@@ -68,8 +68,8 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def _quiet_http_logs() -> Iterator[None]:
-    # httpx logs each request URL at INFO, and the group lookup's URL carries the user's email.
-    names = ("httpx", "httpcore")
+    # httpx2 logs each request URL at INFO, and the group lookup's URL carries the user's email.
+    names = ("httpx2", "httpcore2")
     saved = {name: logging.getLogger(name).level for name in names}
     for name in names:
         logging.getLogger(name).setLevel(logging.WARNING)

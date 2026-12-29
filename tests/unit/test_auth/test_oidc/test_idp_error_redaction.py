@@ -20,7 +20,7 @@ import socket
 import ssl
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 from authlib.integrations.base_client import MismatchingStateError, OAuthError
 from cryptography.hazmat.primitives import serialization
@@ -136,13 +136,13 @@ class TestProviderErrorCode:
     @pytest.mark.parametrize(
         ("exc", "expected"),
         [
-            (_caused_by(httpx.ConnectError("x"), socket.gaierror(-2, "unknown name")), "dns"),
-            (_caused_by(httpx.ConnectError("x"), ssl.SSLCertVerificationError("bad")), "tls"),
-            (_caused_by(httpx.ConnectError("x"), ConnectionRefusedError()), "connection_refused"),
-            (_caused_by(httpx.ConnectError("x"), ConnectionResetError()), "connection_reset"),
-            (_caused_by(httpx.ConnectError("x"), TimeoutError()), "timeout"),
-            (httpx.ConnectTimeout("x"), "timeout"),
-            (httpx.PoolTimeout("x"), "timeout"),
+            (_caused_by(httpx2.ConnectError("x"), socket.gaierror(-2, "unknown name")), "dns"),
+            (_caused_by(httpx2.ConnectError("x"), ssl.SSLCertVerificationError("bad")), "tls"),
+            (_caused_by(httpx2.ConnectError("x"), ConnectionRefusedError()), "connection_refused"),
+            (_caused_by(httpx2.ConnectError("x"), ConnectionResetError()), "connection_reset"),
+            (_caused_by(httpx2.ConnectError("x"), TimeoutError()), "timeout"),
+            (httpx2.ConnectTimeout("x"), "timeout"),
+            (httpx2.PoolTimeout("x"), "timeout"),
         ],
         ids=[
             "dns",
@@ -214,16 +214,18 @@ class TestProviderErrorCode:
         )
 
     def test_a_429_is_throttling_not_a_rejection(self) -> None:
-        request = httpx.Request("GET", "https://graph.example/v1.0/groups")
-        response = httpx.Response(429, json={"error": {"code": "TooManyRequests"}}, request=request)
-        exc = httpx.HTTPStatusError("429", request=request, response=response)
+        request = httpx2.Request("GET", "https://graph.example/v1.0/groups")
+        response = httpx2.Response(
+            429, json={"error": {"code": "TooManyRequests"}}, request=request
+        )
+        exc = httpx2.HTTPStatusError("429", request=request, response=response)
 
         message = http_failure_message(exc, service="Graph API")
 
         assert message == "Graph API is throttling requests (HTTP 429); retry shortly"
 
     def test_a_failure_with_a_socket_error_under_it_is_unreachable(self) -> None:
-        exc = _caused_by(httpx.ConnectError("x"), ConnectionRefusedError())
+        exc = _caused_by(httpx2.ConnectError("x"), ConnectionRefusedError())
 
         message = http_failure_message(exc, service="The directory API")
 

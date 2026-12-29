@@ -60,9 +60,10 @@ LABEL io.hyperi.profile="production"
 # Unpinned on purpose: point releases drop superseded versions, so a pin breaks the next rebuild.
 # The base has a user called ubuntu at UID 1000, which appuser takes.
 # uv's Python looks for /etc/ssl/cert.pem, which callers of ssl.get_default_verify_paths() read.
+# The deployment's bootstrap, upgrade and diagnostics scripts run curl inside the container.
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl netcat-openbsd iputils-ping netbase tzdata \
+    ca-certificates curl netbase tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s certs/ca-certificates.crt /etc/ssl/cert.pem \
     && userdel --remove ubuntu \
@@ -101,7 +102,7 @@ EXPOSE 9090 8000
 
 # 9090 serves health and /metrics, 8000 the API.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD ["curl", "-sf", "-o", "/dev/null", "http://localhost:9090/livez"]
+    CMD ["bash", "-c", "exec 3<>/dev/tcp/localhost/9090 && printf 'GET %s HTTP/1.1\\r\\nHost: localhost:9090\\r\\nConnection: close\\r\\n\\r\\n' \"$1\" >&3 && read -r _ code _ <&3 && [[ $code = [23]?? ]]", "health", "/livez"]
 
 ENTRYPOINT ["dfe-engine"]
 CMD ["run"]

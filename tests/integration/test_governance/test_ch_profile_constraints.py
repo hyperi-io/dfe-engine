@@ -13,7 +13,7 @@ settings go as HTTP query parameters, as HyperDX sends them.
 
 import uuid
 
-import httpx
+import httpx2
 import pytest
 
 from dfe_engine.governance.ch.bootstrap import service_roles_for
@@ -105,10 +105,10 @@ def tier_user(ch_client, ch_params, clickhouse_test_database):
         ch_client.command(f"DROP SETTINGS PROFILE IF EXISTS `{tier.profile()}`")
 
 
-def _query(params: dict, user: str, password: str, settings: dict[str, str]) -> httpx.Response:
+def _query(params: dict, user: str, password: str, settings: dict[str, str]) -> httpx2.Response:
     """``SELECT 1`` as ``user`` over HTTP with HyperDX's settings plus ``settings``."""
     scheme = "https" if params.get("secure") else "http"
-    return httpx.get(
+    return httpx2.get(
         f"{scheme}://{params['host']}:{params['port']}/",
         params={**HYPERDX_DEFAULTS, **settings, "query": "SELECT 1"},
         headers={"X-ClickHouse-User": user, "X-ClickHouse-Key": password},

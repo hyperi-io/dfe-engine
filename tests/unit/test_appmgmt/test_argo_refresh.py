@@ -14,7 +14,7 @@ push did not write, and never a failure of the push when the cluster refuses.
 
 import json
 
-import httpx
+import httpx2
 import pytest
 
 from dfe_engine.appmgmt import argo_refresh
@@ -69,22 +69,22 @@ def cluster(tmp_path, monkeypatch):
     monkeypatch.setenv("KUBERNETES_SERVICE_PORT_HTTPS", "443")
     monkeypatch.setattr(argo_refresh, "_names", {})
     monkeypatch.setattr(argo_refresh, "_warned", {})
-    seen: list[httpx.Request] = []
+    seen: list[httpx2.Request] = []
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    def respond(request: httpx2.Request) -> httpx2.Response:
         seen.append(request)
         if request.url.path == APPLICATIONS:
-            return httpx.Response(200, json={"items": DEPLOYED})
+            return httpx2.Response(200, json={"items": DEPLOYED})
         name = request.url.path.removeprefix(f"{APPLICATIONS}/")
         if name == "dfe-gone-default-dfe-aws":
-            return httpx.Response(404, json={})
+            return httpx2.Response(404, json={})
         one = next(a for a in DEPLOYED if a.get("metadata", {}).get("name") == name)
-        return httpx.Response(200, json=one)
+        return httpx2.Response(200, json=one)
 
-    return account, seen, httpx.MockTransport(respond)
+    return account, seen, httpx2.MockTransport(respond)
 
 
-def _patched(seen: list[httpx.Request]) -> list[str]:
+def _patched(seen: list[httpx2.Request]) -> list[str]:
     return [r.url.path.removeprefix(f"{APPLICATIONS}/") for r in seen if r.method == "PATCH"]
 
 
@@ -148,11 +148,11 @@ def test_a_running_refresh_is_waited_out_and_holds_up_no_other(
     asked: list[str] = []
     reads = 0
 
-    def respond(request: httpx.Request) -> httpx.Response:
+    def respond(request: httpx2.Request) -> httpx2.Response:
         nonlocal reads
         if request.url.path == APPLICATIONS:
             both = [_application("receiver", "receiver"), _application("loader", "loader")]
-            return httpx.Response(200, json={"items": both})
+            return httpx2.Response(200, json={"items": both})
         name = request.url.path.removeprefix(f"{APPLICATIONS}/")
         one = _application(name, name)
         if request.method == "PATCH":
@@ -161,12 +161,12 @@ def test_a_running_refresh_is_waited_out_and_holds_up_no_other(
             reads += 1
             if reads <= busy_reads:
                 one["metadata"]["annotations"] = {"argocd.argoproj.io/refresh": "normal"}
-        return httpx.Response(200, json=one)
+        return httpx2.Response(200, json=one)
 
     assert (
         argo_refresh.refresh_applications(
             ["receiver", "loader"],
-            transport=httpx.MockTransport(respond),
+            transport=httpx2.MockTransport(respond),
             service_account=account,
             wait_seconds=wait_seconds,
         )
@@ -185,7 +185,7 @@ def test_a_running_refresh_is_waited_out_and_holds_up_no_other(
 )
 def test_unreadable_applications_refresh_none_and_raise_nothing(cluster, code, text):
     account, _seen, _transport = cluster
-    transport = httpx.MockTransport(lambda _request: httpx.Response(code, text=text))
+    transport = httpx2.MockTransport(lambda _request: httpx2.Response(code, text=text))
     overlays = ["dfe-receiver-default-values"]
 
     assert (

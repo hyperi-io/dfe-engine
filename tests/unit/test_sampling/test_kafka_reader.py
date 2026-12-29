@@ -7,13 +7,15 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The config the sampler builds its consumer from, merged through scalo."""
 
+import socket
+
 import pytest
 from scalo.kafka.config import merge_config
 
 from dfe_engine.kafka.client_config import kafka_client_config
 from dfe_engine.kafka.contract import KafkaContractError
 from dfe_engine.sampling import Sampler, SamplerError
-from dfe_engine.sampling.kafka_reader import _NewestWithin
+from dfe_engine.sampling.kafka_reader import _NewestWithin, read_recent
 from dfe_engine.settings import (
     ClickHouseSettings,
     KafkaSettings,
@@ -54,6 +56,22 @@ def test_a_mechanism_on_a_plaintext_transport_is_refused_not_upgraded():
     sampler = Sampler(SamplerSettings(), settings, ClickHouseSettings())
     with pytest.raises(SamplerError, match="needs a SASL transport"):
         sampler._kafka_conf()
+
+
+def test_a_broker_that_never_answers_is_a_sampler_error_that_names_no_broker():
+    with socket.create_server(("127.0.0.1", 0)) as closed:
+        port = closed.getsockname()[1]
+
+    with pytest.raises(SamplerError, match="can't read 'events'") as raised:
+        read_recent(
+            {"bootstrap.servers": f"127.0.0.1:{port}"},
+            "events",
+            limit=1,
+            group_suffix="test",
+            metadata_timeout=1.0,
+            max_bytes=1024,
+        )
+    assert str(port) not in str(raised.value)
 
 
 @pytest.mark.parametrize(

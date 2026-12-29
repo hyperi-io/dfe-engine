@@ -100,7 +100,7 @@ durations -- a test job that "passed" in 0s did not run.
 | `from typing import List, Dict, Optional` | `list[str]`, `str \| None` | Built-in generics, and `requires-python = ">=3.15"`. |
 | `datetime.utcnow()` | `datetime.now(UTC)` | Deprecated since 3.12. |
 | stdlib `logging` | `from scalo.logger import logger` | House rule, so every service emits one structured JSON format. |
-| Raw `httpx` with hand-rolled retry | `scalo.http.HttpClient` | House rule. Importing httpx for its exception and response TYPES is correct and expected. |
+| Raw `httpx2` with hand-rolled retry | `scalo.http.HttpClient` | House rule. Importing httpx2 for its exception and response TYPES is correct and expected. |
 | `yaml.safe_load` | `dfe_engine.yaml_utils` | ruamel, YAML 1.2. YAML 1.1 reads `no` as boolean false. |
 | `except Exception:` then a silent fallback | Catch the specific error, log with context, re-raise | A bare fallback to `False`, `None` or `[]` leaves no trace, and an operator cannot tell failure from empty. |
 | Assume a config key does something | Grep for its consumer | Config that parses and is never read is a recurring defect here. |

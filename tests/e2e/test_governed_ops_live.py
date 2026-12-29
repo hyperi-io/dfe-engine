@@ -20,7 +20,7 @@ set (see conftest). No mocks - every call hits the real deployment.
 
 from __future__ import annotations
 
-import httpx
+import httpx2
 import pytest
 
 from tests.e2e.conftest import E2EConfig, must, require
@@ -34,7 +34,7 @@ def test_reconcile_materialises_tier_and_service_roles(e2e: E2EConfig, ch_client
     """POST reconcile -> the default tier + service CH roles exist in real CH."""
     require(e2e, "engine_url", "engine_token", "ch_host")
 
-    resp = httpx.post(
+    resp = httpx2.post(
         f"{must(e2e.engine_url).rstrip('/')}{_RECONCILE}",
         headers={"Authorization": f"Bearer {e2e.engine_token}"},
         verify=e2e.verify,
@@ -59,8 +59,8 @@ def test_reconcile_is_idempotent(e2e: E2EConfig) -> None:
 
     headers = {"Authorization": f"Bearer {e2e.engine_token}"}
     url = f"{must(e2e.engine_url).rstrip('/')}{_RECONCILE}"
-    first = httpx.post(url, headers=headers, verify=e2e.verify, timeout=60.0)
-    second = httpx.post(url, headers=headers, verify=e2e.verify, timeout=60.0)
+    first = httpx2.post(url, headers=headers, verify=e2e.verify, timeout=60.0)
+    second = httpx2.post(url, headers=headers, verify=e2e.verify, timeout=60.0)
     assert first.status_code == 200, first.text
     assert second.status_code == 200, second.text
 
@@ -68,7 +68,7 @@ def test_reconcile_is_idempotent(e2e: E2EConfig) -> None:
 def test_reconcile_requires_auth(e2e: E2EConfig) -> None:
     """The endpoint is gated (governance:write) - no bearer token -> 401."""
     require(e2e, "engine_url")
-    resp = httpx.post(
+    resp = httpx2.post(
         f"{must(e2e.engine_url).rstrip('/')}{_RECONCILE}",
         verify=e2e.verify,
         timeout=15.0,

@@ -34,7 +34,7 @@ from collections.abc import Iterable
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-import httpx
+import httpx2
 from scalo.logger import logger
 
 from dfe_engine.kube_health import kube_health
@@ -51,7 +51,7 @@ _POLL_SECONDS = 1.0
 _WAIT_SECONDS = 300.0
 """How long a running compare is waited for, which is Argo CD's own poll interval in dfe-infra."""
 
-_UNREADABLE = (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError)
+_UNREADABLE = (httpx2.HTTPError, AttributeError, KeyError, TypeError, ValueError)
 """What a refused, unreachable or malformed Applications read raises."""
 
 
@@ -72,7 +72,7 @@ def _overlays(application: dict[str, Any]) -> set[str]:
     }
 
 
-def _read_applications(client: httpx.Client, url: str) -> dict[str, list[dict[str, Any]]]:
+def _read_applications(client: httpx2.Client, url: str) -> dict[str, list[dict[str, Any]]]:
     """Return each overlay with the Applications that read it.
 
     One deploy repository can feed several clusters, so one overlay can have several.
@@ -106,11 +106,11 @@ def _api_port() -> str:
 def _api_client(
     host: str,
     *,
-    transport: httpx.BaseTransport | None,
+    transport: httpx2.BaseTransport | None,
     service_account: Path,
     tls: OutboundTls,
     content_type: str | None = None,
-) -> httpx.Client | None:
+) -> httpx2.Client | None:
     """Return a client that carries the pod's token, or None when there is no cluster to call.
 
     Off a cluster there is no host to dial, and with no service account mounted there
@@ -132,7 +132,7 @@ def _api_client(
         kube_health().failed("argo_applications", exc)
         _warn_once("ca", "argo client unavailable: the service account CA is unreadable", str(exc))
         return None
-    return httpx.Client(
+    return httpx2.Client(
         transport=transport,
         verify=verify,
         timeout=_TIMEOUT_SECONDS,
@@ -140,7 +140,7 @@ def _api_client(
     )
 
 
-def _ask(client: httpx.Client, url: str, application: dict[str, Any]) -> bool:
+def _ask(client: httpx2.Client, url: str, application: dict[str, Any]) -> bool:
     """Ask for a hard refresh, or return False while Argo CD is still doing an earlier one."""
     one = f"{url}/{application['metadata']['name']}"
     current = client.get(one).raise_for_status().json()
@@ -168,7 +168,7 @@ def refresh_applications(
     overlays: Iterable[str],
     *,
     wait_seconds: float = _WAIT_SECONDS,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx2.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
     tls: OutboundTls = OutboundTls(),
 ) -> list[str]:
@@ -181,7 +181,7 @@ def refresh_applications(
     Args:
         overlays: Overlay names, the deploy repository's file names without ``.yaml``.
         wait_seconds: How long to wait for a refresh Argo CD is already doing.
-        transport: An httpx transport in place of the cluster connection, for tests.
+        transport: An httpx2 transport in place of the cluster connection, for tests.
         service_account: The mounted service account directory.
         tls: TLS posture of the connection to the Kubernetes API.
     """
@@ -237,7 +237,7 @@ def refresh_applications(
 def read_application(
     overlay: str,
     *,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx2.BaseTransport | None = None,
     service_account: Path = SERVICE_ACCOUNT,
     tls: OutboundTls = OutboundTls(),
 ) -> dict[str, Any] | None:
@@ -251,7 +251,7 @@ def read_application(
 
     Args:
         overlay: Overlay name, the deploy repository's file name without ``.yaml``.
-        transport: An httpx transport in place of the cluster connection, for tests.
+        transport: An httpx2 transport in place of the cluster connection, for tests.
         service_account: The mounted service account directory.
         tls: TLS posture of the connection to the Kubernetes API.
 
@@ -272,7 +272,7 @@ def read_application(
         try:
             if name := _names.get(overlay):
                 response = client.get(f"{url}/{name}")
-                if response.status_code != httpx.codes.NOT_FOUND:
+                if response.status_code != httpx2.codes.NOT_FOUND:
                     response.raise_for_status()
                     known: dict[str, Any] = response.json()
                     if overlay in _overlays(known):

@@ -9,17 +9,16 @@ All are skipped unless the relevant DFE_E2E_* env vars are set (see conftest).
 No mocks - every step hits the real deployment.
 """
 
-from __future__ import annotations
-
 import json
 import subprocess
 import tempfile
 import uuid
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
+from dfe_engine.gitops.dulwich_auth import redact_credentials
 from tests.e2e.conftest import PAYLOAD_TEXT, E2EConfig, must, poll_until, require
 
 pytestmark = pytest.mark.live
@@ -48,7 +47,7 @@ def test_https_ingest_lands_in_clickhouse(e2e: E2EConfig, ch_client) -> None:
 
     # HTTPS ingest. verify=e2e.verify (default off): the receiver may present the
     # deployment's own CA. This test asserts the data path, not the cert chain.
-    resp = httpx.post(
+    resp = httpx2.post(
         f"{must(e2e.receiver_url).rstrip('/')}/ingest",
         headers=headers,
         content=json.dumps(event),
@@ -82,7 +81,7 @@ def test_ingested_data_visible_in_hyperdx(e2e: E2EConfig, ch_client) -> None:
     headers = {"Content-Type": "application/json"}
     if e2e.receiver_token:
         headers["Authorization"] = f"Bearer {e2e.receiver_token}"
-    resp = httpx.post(
+    resp = httpx2.post(
         f"{must(e2e.receiver_url).rstrip('/')}/ingest",
         headers=headers,
         content=json.dumps(event),
@@ -111,7 +110,7 @@ def test_ingested_data_visible_in_hyperdx(e2e: E2EConfig, ch_client) -> None:
 
     def _hyperdx_sees():
         # HyperDX search API: query for our marker across the default source.
-        r = httpx.post(
+        r = httpx2.post(
             f"{must(e2e.hyperdx_url).rstrip('/')}/api/v1/search",
             headers=hdx_headers,
             content=json.dumps({"q": marker, "limit": 1}),
@@ -143,9 +142,16 @@ def _clone_deploy_repo(e2e: E2EConfig, dest: Path) -> Path:
             creds = f"{e2e.deploy_repo_user}:{e2e.deploy_repo_token}@"
             url = url.replace(scheme, f"{scheme}{creds}", 1)
             break
-    subprocess.run(
-        ["git", "clone", "--depth", "1", url, str(dest)], check=True, capture_output=True
+    cloned = subprocess.run(
+        ["git", "clone", "--depth", "1", url, str(dest)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
     )
+    # check=True would print the command on a failure, and its address carries the token.
+    assert cloned.returncode == 0, redact_credentials(cloned.stderr)
     return dest
 
 
@@ -179,7 +185,7 @@ def test_ui_deploys_schema_change_via_git(e2e: E2EConfig) -> None:
             "additional": [{"name": "e2e_marker", "type": "String"}],
         },
     }
-    create = httpx.post(
+    create = httpx2.post(
         f"{base}/api/v1/sources",
         headers=headers,
         content=json.dumps(body),
@@ -211,6 +217,6 @@ def test_ui_deploys_schema_change_via_git(e2e: E2EConfig) -> None:
     )
 
     # cleanup: remove the test source.
-    httpx.delete(
+    httpx2.delete(
         f"{base}/api/v1/sources/{source_name}", headers=headers, verify=e2e.verify, timeout=15.0
     )

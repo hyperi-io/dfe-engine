@@ -26,7 +26,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 from ruamel.yaml import YAML, YAMLError
 from scalo.http import HttpClient
 from scalo.logger import logger
@@ -168,7 +168,7 @@ def _layer_title(layer: Mapping[str, Any]) -> str:
     return title if isinstance(title, str) else ""
 
 
-def _json_object(response: httpx.Response) -> dict[str, Any]:
+def _json_object(response: httpx2.Response) -> dict[str, Any]:
     """Return the JSON object a registry answered with.
 
     Raises:
@@ -251,7 +251,7 @@ class RegistryReader:
             raise StackResolveError("registry issued no anonymous token")
         self._token = token
 
-    def get(self, url: str, **kwargs: Any) -> httpx.Response:
+    def get(self, url: str, **kwargs: Any) -> httpx2.Response:
         """GET ``url`` anonymously, authenticating once if the registry asks.
 
         Raises:
@@ -267,13 +267,13 @@ class RegistryReader:
                     return self._client.get(
                         url, timeout=self._remaining(), headers=headers, **kwargs
                     )
-                except httpx.HTTPStatusError as exc:
+                except httpx2.HTTPStatusError as exc:
                     challenge = exc.response.headers.get("www-authenticate", "")
                     if exc.response.status_code != 401 or self._token or not challenge:
                         raise
                     self._authenticate(challenge)
             raise StackResolveError("registry kept refusing the anonymous token")
-        except httpx.HTTPError as exc:
+        except httpx2.HTTPError as exc:
             raise StackResolveError(f"{type(exc).__name__} reading {urlsplit(url).path}") from exc
 
     def tags(self) -> list[str]:

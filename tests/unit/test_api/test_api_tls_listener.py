@@ -15,8 +15,10 @@ import socket
 import ssl
 
 import pytest
+from cryptography import x509
 from fastapi import FastAPI
 from pydantic import ValidationError
+from scalo.metrics import create_metrics
 
 from dfe_engine.api.server import server_config
 from dfe_engine.settings import ApiTlsSettings, load_settings
@@ -106,6 +108,21 @@ def test_the_listener_serves_on_the_settings_profile_and_client_auth(
         answer = _get_ping(port, client)
 
     assert answer == (("TLSv1.3", "HTTP/1.1 200 OK") if served else None)
+
+
+def test_the_listener_reports_when_its_certificate_expires(pki):
+    tls = ApiTlsSettings(cert_file=str(pki.server_cert), key_file=str(pki.server_key))
+    metrics = create_metrics("engine-tls-expiry", backend="prometheus")
+
+    server_config(_ping_app(), host="127.0.0.1", port=0, tls=tls, metrics=metrics).load()
+
+    leaf = x509.load_pem_x509_certificate(pki.server_cert.read_bytes())
+    expiry = leaf.not_valid_after_utc.timestamp()
+    rows = metrics.get_metrics_text().splitlines()
+    (row,) = [row for row in rows if row.startswith("tls_certificate_expiry_timestamp_seconds{")]
+    assert 'listener="api"' in row
+    assert 'certificate="server"' in row
+    assert float(row.split()[-1]) == expiry
 
 
 def test_no_certificate_serves_plain_http(monkeypatch):

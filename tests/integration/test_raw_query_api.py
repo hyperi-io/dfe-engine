@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from scalo.logger import logger
@@ -119,8 +119,8 @@ def test_a_slow_query_does_not_hold_the_event_loop(stack):
     finished: list[str] = []
 
     async def race() -> None:
-        transport = httpx.ASGITransport(app=stack.app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://engine") as client:
+        transport = httpx2.ASGITransport(app=stack.app)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://engine") as client:
 
             async def slow() -> None:
                 resp = await client.post(

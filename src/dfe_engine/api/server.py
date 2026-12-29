@@ -28,6 +28,7 @@ def server_config(
     port: int,
     proxy_headers: bool = False,
     tls: ApiTlsSettings | None = None,
+    metrics: Any | None = None,
 ) -> uvicorn.Config:
     """The uvicorn config every server on the engine image serves its app with.
 
@@ -44,6 +45,8 @@ def server_config(
             ``api.forwarded_allow_ips`` itself.
         tls: The listener's TLS settings. HTTPS when they name a certificate and key,
             plain HTTP otherwise.
+        metrics: The scalo ``MetricsManager`` that holds the listener's certificate
+            expiry and reloads.
 
     Returns:
         The config, with uvicorn's loggers left on scalo's handlers.
@@ -57,11 +60,11 @@ def server_config(
         log_config=None,
         access_log=False,
         proxy_headers=proxy_headers,
-        ssl_context_factory=_tls_context_factory(tls) if tls is not None else None,
+        ssl_context_factory=_tls_context_factory(tls, metrics) if tls is not None else None,
     )
 
 
-def _tls_context_factory(tls: ApiTlsSettings) -> SslContextFactory | None:
+def _tls_context_factory(tls: ApiTlsSettings, metrics: Any | None) -> SslContextFactory | None:
     """Return uvicorn's ``ssl_context_factory`` for ``tls``, or None when it names no certificate.
 
     The context is scalo's server context on the settings' profile, so the listener
@@ -78,6 +81,8 @@ def _tls_context_factory(tls: ApiTlsSettings) -> SslContextFactory | None:
             key_file=key_file,
             ca_files=tls.ca_files,
             client_auth=tls.client_auth,
+            connection="api",
+            metrics=metrics,
         )
 
     return build

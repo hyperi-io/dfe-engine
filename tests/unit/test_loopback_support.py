@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from wsgiref.simple_server import WSGIServer, make_server
 
-import httpx
+import httpx2
 import pytest
 from scalo.crypto import CryptoProfile, server_ssl_context
 
@@ -216,8 +216,8 @@ def test_a_client_that_never_starts_tls_holds_up_neither_a_request_nor_the_stop(
     trusted = ssl.create_default_context(cafile=str(pki.ca_file))
 
     with contextlib.closing(socket.socket()) as silent, refusing_api(403, {}, tls=tls) as api:
-        url = httpx.URL(api.base_url)
+        url = httpx2.URL(api.base_url)
         silent.connect((url.host, url.port))
-        answer = httpx.get(url, timeout=_BOUND, trust_env=False, verify=trusted)
+        answer = httpx2.get(url, timeout=_BOUND, trust_env=False, verify=trusted)
 
     assert answer.status_code == 403

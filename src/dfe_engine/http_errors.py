@@ -115,7 +115,7 @@ def _status_and_body(exc: BaseException) -> tuple[int | None, object]:
     ``error_description`` query parameters land in it from whoever called, so its
     description never leaves this module.
     """
-    # Matched by shape: httpx, Authlib's httpx2 and requests each raise their own class.
+    # Matched by shape: httpx2 and requests each raise their own class.
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
     if response is not None and isinstance(status, int):
@@ -150,7 +150,7 @@ def _transport_failure(exc: BaseException) -> str:
         # A reset is not an SSLError: mid-handshake it points at a TLS mismatch or a middlebox, so it gets its own class.
         if isinstance(link, ConnectionResetError):
             return "connection_reset"
-        # httpx and httpcore name their timeouts TimeoutException. The pool timeout has no socket error under it.
+        # httpx2 and httpcore2 name their timeouts TimeoutException. The pool timeout has no socket error under it.
         if isinstance(link, TimeoutError) or any(
             cls.__name__ == "TimeoutException" for cls in type(link).__mro__
         ):
@@ -214,7 +214,7 @@ def describe_http_error(exc: BaseException) -> dict[str, object]:
 def _got_no_answer(exc: BaseException) -> bool:
     """Whether the call failed before any answer arrived: a socket, TLS or timeout failure.
 
-    Read from the classes down the cause chain. httpx and httpcore name theirs
+    Read from the classes down the cause chain. httpx2 and httpcore2 name theirs
     ``TransportError``, and requests' are ``OSError`` subclasses. A ``ValueError`` is a
     body that did not parse, so an answer, even where requests makes it an ``OSError``.
     """

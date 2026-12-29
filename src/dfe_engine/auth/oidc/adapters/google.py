@@ -29,7 +29,7 @@ import functools
 import json
 from typing import TYPE_CHECKING, Any
 
-import httpx
+import httpx2
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
@@ -248,7 +248,7 @@ class GoogleAdapter(OIDCGroupAdapter):
                 return await self._search(
                     client, headers=headers, method="searchTransitiveGroups", query=query
                 )
-            except httpx.HTTPStatusError as exc:
+            except httpx2.HTTPStatusError as exc:
                 if exc.response.status_code != 403:
                     return self._lookup_failed(exc=exc, method="searchTransitiveGroups")
                 logger.info(
@@ -257,7 +257,7 @@ class GoogleAdapter(OIDCGroupAdapter):
                     provider=self._provider.issuer,
                     **describe_http_error(exc),
                 )
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx2.HTTPError, ValueError) as exc:
                 return self._lookup_failed(exc=exc, method="searchTransitiveGroups")
 
             try:
@@ -268,7 +268,7 @@ class GoogleAdapter(OIDCGroupAdapter):
                     query=member,
                     groups_only=True,
                 )
-            except (httpx.HTTPError, ValueError) as exc:
+            except (httpx2.HTTPError, ValueError) as exc:
                 return self._lookup_failed(exc=exc, method="searchDirectGroups")
 
     async def _search(
@@ -317,10 +317,10 @@ class GoogleAdapter(OIDCGroupAdapter):
         )
         return LookupFailure.REFUSED
 
-    def _lookup_failed(self, *, exc: httpx.HTTPError | ValueError, method: str) -> LookupFailure:
+    def _lookup_failed(self, *, exc: httpx2.HTTPError | ValueError, method: str) -> LookupFailure:
         """Log a Cloud Identity call that gave no groups as the outage or refusal it was, and return which."""
         failure = lookup_failure(exc)
-        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        status = exc.response.status_code if isinstance(exc, httpx2.HTTPStatusError) else None
         if status == 403:
             message = (
                 "Google Cloud Identity refused the user-token group lookup (403): the "

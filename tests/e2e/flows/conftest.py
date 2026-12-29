@@ -31,7 +31,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-import httpx
+import httpx2
 import pytest
 
 from tests.e2e.conftest import E2EConfig, poll_until
@@ -67,7 +67,7 @@ class Forge:
     password: str = field(repr=False)
 
 
-def held_review(response: httpx.Response) -> str | None:
+def held_review(response: httpx2.Response) -> str | None:
     """The review a write was sent to, or None when it went to main.
 
     The engine says it in headers where the body is the resource itself, and in the
@@ -123,16 +123,17 @@ def merge_review(
     login = (forge.user, forge.password)
     # The forge's 401 can quote the Authorization header, which carries the login encoded.
     encoded = base64.b64encode(f"{forge.user}:{forge.password}".encode()).decode()
-    with httpx.Client(auth=login, timeout=30.0, follow_redirects=False) as client:
+    with httpx2.Client(auth=login, timeout=30.0, follow_redirects=False) as client:
         while True:
             try:
                 answer = client.post(f"{route}/merge", json={"Do": "merge"})
-                status, reading = answer.status_code, " ".join(answer.text.split())[:160]
-            except httpx.TransportError as exc:
+                status, reading = answer.status_code, " ".join(answer.text.split())
+            except httpx2.TransportError as exc:
                 status, reading = 0, f"{forge.base} did not answer ({type(exc).__name__})"
             for secret in (forge.password, encoded):
                 if secret:
                     reading = reading.replace(secret, "[redacted]")
+            reading = reading[:160]
             if 200 <= status < 300:
                 return f"merged ({status})"
             if status in (401, 403, 404):
@@ -151,12 +152,12 @@ def merge_review(
             time.sleep(interval)
 
 
-def _pull_state(client: httpx.Client, route: str) -> str:
+def _pull_state(client: httpx2.Client, route: str) -> str:
     """``merged``, the pull's own state, or empty when the forge would not say."""
     try:
         answer = client.get(route)
         document = answer.json() if answer.status_code == 200 else None
-    except httpx.TransportError, ValueError:
+    except httpx2.TransportError, ValueError:
         return ""
     if not isinstance(document, dict):
         return ""
@@ -179,9 +180,9 @@ class FlowEngine(EngineAPI):
         path: str,
         body: Any = None,
         *,
-        landed: Callable[[httpx.Response], bool] | None = None,
+        landed: Callable[[httpx2.Response], bool] | None = None,
         deadline: float = CREATE_DEADLINE,
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         """One write. When the engine holds it for review, merge the review and wait for the engine to show it.
 
         Args:
@@ -209,7 +210,7 @@ class FlowEngine(EngineAPI):
             )
         return response
 
-    def source_read(self, name: str) -> Callable[[httpx.Response], bool]:
+    def source_read(self, name: str) -> Callable[[httpx2.Response], bool]:
         """A read that is true once source *name* is there."""
         return lambda _held: self.call("GET", f"/sources/{name}").status_code == 200
 

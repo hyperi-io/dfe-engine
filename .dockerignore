@@ -25,8 +25,12 @@ htmlcov
 # (verified 2026-07-19, #106 P1.4) - kept out of the image today only by the
 # selective COPY lines, one edit away from a leak. Excluded here so a COPY . .
 # cannot pick them up.
-.env
-.env.*
+**/.env
+**/.env.*
+!**/.env.example
+!**/.env.sample
+**/*.pem
+**/*.key
 .secrets
 
 # Build-context weight (#106 P2.6): tests/ alone was 118 MB of a 129 MB context.

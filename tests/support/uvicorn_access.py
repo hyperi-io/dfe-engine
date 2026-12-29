@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 
-import httpx
+import httpx2
 import uvicorn
 
 
@@ -97,4 +97,4 @@ def serve_once(config_for: Callable[[int], uvicorn.Config], path: str) -> int:
         The response status.
     """
     with running_server(config_for) as port:
-        return httpx.get(f"http://127.0.0.1:{port}{path}").status_code
+        return httpx2.get(f"http://127.0.0.1:{port}{path}").status_code
