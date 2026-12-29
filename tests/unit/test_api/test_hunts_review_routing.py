@@ -450,6 +450,11 @@ class TestProductionTeamWritesReportReview:
         names = {item["name"]: item["pending_change"] for item in listed}
         assert names == {"kept": None} | ({"oncall": "remove"} if held else {})
 
+        listing["params"]["search"] = "ONC"
+        found = client.get("/api/v1/alerts/destinations", **listing)
+        assert found.status_code == 200, found.text
+        assert [item["name"] for item in found.json()["items"]] == (["oncall"] if held else [])
+
     @pytest.mark.parametrize(
         ("method", "hunt", "destination", "status"),
         [

@@ -410,6 +410,17 @@ def _shipped(relative: str, **doc: Any) -> Callable[[Bench], None]:
             id="feed-of-a-type-the-engine-reads-none-of",
         ),
         pytest.param(
+            _shipped(
+                "feeds/recipes.yaml",
+                **{**_FEED, "type": "sigma", "location": "https://127.0.0.1/recipes.git"},
+            ),
+            {},
+            422,
+            "pack_content_refused",
+            "is blocked",
+            id="feed-on-a-blocked-host",
+        ),
+        pytest.param(
             manifest(colour="red"), {}, 422, "invalid_pack", "colour", id="broken-manifest"
         ),
         # Each kind meets the check its own save runs.

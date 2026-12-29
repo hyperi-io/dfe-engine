@@ -58,6 +58,7 @@ from dfe_engine.api.review import (
 )
 from dfe_engine.api.v1.backing_services import BackingFacts, backing_facts
 from dfe_engine.api.v1.orgs import reconcile_tenancy
+from dfe_engine.api.v1.sources import _raise_save_validation_http
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import DeployTarget, appconfig, routing
 from dfe_engine.auth.audit import audit_org_change, audit_resource_change
@@ -92,7 +93,12 @@ from dfe_engine.schema.retention import (
 )
 from dfe_engine.source.flow import runs_per_source_apps
 from dfe_engine.source.models import Source
-from dfe_engine.source.registry import SourceCoreResourceError, SourceNotFoundError, holding_tenancy
+from dfe_engine.source.registry import (
+    SourceCoreResourceError,
+    SourceNotFoundError,
+    SourceValidationError,
+    holding_tenancy,
+)
 from dfe_engine.source.type_registry import MAX_COLUMN_TEXT_LENGTH
 from dfe_engine.yaml_health import write_health
 
@@ -750,7 +756,14 @@ async def require_your_org_change_reauth(
 ) -> None:
     """FastAPI dependency: the caller's re-auth grant to change your organisation once one is named, so setup names the first freely."""
     registry = getattr(request.app.state, "org_registry", None)
-    if (registry is None) or (registry.home_name() is None):
+    if registry is None:
+        return
+    try:
+        named = registry.home_name() is not None
+    except ValueError:
+        # A doc that can't be read may name one.
+        named = True
+    if not named:
         return
     target = grant_target(kind="setting", name="organisation")
     refuse_without_grant(reauth=reauth, request=request, target=target, user=user)
@@ -1124,7 +1137,15 @@ class ApplyDefaultsResponse(ReviewFields):
     responses={
         404: {"description": "not_found: a named source does not exist"},
         409: {
-            "description": "conflict: a named source is engine-owned and cannot be edited",
+            "description": (
+                "conflict: a named source is engine-owned and cannot be edited, "
+                "or shares a match or an alias with another source"
+            ),
+        },
+        422: {
+            "description": (
+                "The body is invalid, or a named source no longer passes the checks a save makes"
+            ),
         },
     },
 )
@@ -1139,8 +1160,8 @@ def apply_defaults(
     """Pin the current TTL, common header and merge engine onto the named sources and their tables.
 
     Sources that are not in the list are left alone. A source that already stores
-    these values is unchanged in the deploy repo. A missing or engine-owned name
-    fails the request before any source is written.
+    these values is unchanged in the deploy repo. A missing or engine-owned name,
+    or a source a save would refuse, fails the request before any source is written.
 
     A draft takes the values in place. A deployed version is never rewritten: the
     values land on a new major version, which becomes ``current``. Either way the
@@ -1160,7 +1181,7 @@ def apply_defaults(
     gc = _optional_gitcrud(request)
     ttl = resolve_state(gc, settings)
     table = resolve_defaults(gc, settings)
-    loaded: list[Any] = []
+    loaded: list[tuple[Source, Source | None]] = []
     for name in body.sources:
         try:
             source = registry.get_source(name)
@@ -1173,15 +1194,6 @@ def apply_defaults(
                 code="conflict",
                 source=name,
             ) from None
-        loaded.append(source)
-
-    updated: list[ApplyDefaultsPin] = []
-    unchanged: list[ApplyDefaultsPin] = []
-    held: list[str] = []
-    saved: list[Source] = []
-    review = ReviewRouting()
-    for source in loaded:
-        pin = ApplyDefaultsPin(source=source.source, version=source.current)
         pinned = pin_table_defaults(
             source,
             header_type=table.header_type,
@@ -1189,6 +1201,20 @@ def apply_defaults(
             ttl_days=ttl.effective,
             engine=table.engine,
         )
+        if pinned is not None:
+            try:
+                registry.validate_source(pinned)
+            except SourceValidationError as exc:
+                _raise_save_validation_http(exc)
+        loaded.append((source, pinned))
+
+    updated: list[ApplyDefaultsPin] = []
+    unchanged: list[ApplyDefaultsPin] = []
+    held: list[str] = []
+    saved: list[Source] = []
+    review = ReviewRouting()
+    for source, pinned in loaded:
+        pin = ApplyDefaultsPin(source=source.source, version=source.current)
         if pinned is None:
             unchanged.append(pin)
             saved.append(source)

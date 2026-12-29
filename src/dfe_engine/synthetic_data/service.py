@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from scalo.grippo import mask_url_userinfo
 from scalo.logger import logger
 from scalo.outbound import BlockedUrlError, confine_outbound_url
 
@@ -211,7 +212,8 @@ class SyntheticDataService:
 
         Raises:
             SyntheticDataError: An unbounded stream, a ceiling exceeded, a receiver
-                outside the allowlist or on a blocked address, or an unknown schema.
+                URL that is malformed, outside the allowlist or on a blocked address,
+                or an unknown schema.
         """
         if req.count is None and req.duration_s is None:
             raise SyntheticDataError("stream needs a bound: count and/or duration_s")
@@ -226,7 +228,7 @@ class SyntheticDataService:
             )
         if not req.receiver_url.startswith(("http://", "https://")):
             raise SyntheticDataError("receiver_url must be http(s)")
-        host = urlsplit(req.receiver_url).hostname or ""
+        host = _receiver_host(req.receiver_url)
         allowed = self._allowed_hosts()
         if allowed and host not in allowed:
             raise SyntheticDataError(
@@ -324,12 +326,29 @@ class SyntheticDataService:
         )
         return StreamSummary(
             schema_ref=req.schema_ref,
-            receiver_url=req.receiver_url,
+            receiver_url=mask_url_userinfo(req.receiver_url),
             emitted=emitted,
             sent=sink.sent,
             failed=sink.failed,
             seconds=round(time.monotonic() - started, 1),
         ).model_dump(by_alias=True)
+
+
+def _receiver_host(url: str) -> str:
+    """Return the host of ``url``, empty when it names none.
+
+    Raises:
+        SyntheticDataError: ``url`` is malformed. The message quotes none of it.
+    """
+    try:
+        parsed = urlsplit(url)
+        # Reading the port is what checks it.
+        _ = parsed.port
+    except ValueError:
+        parsed = None
+    if parsed is None or any(char.isspace() for char in url):
+        raise SyntheticDataError("receiver_url is not a URL")
+    return parsed.hostname or ""
 
 
 def caller_authorises(headers: dict[str, str] | None) -> bool:

@@ -3,6 +3,7 @@
 Supports local filesystem, HTTP, and S3 storage backends with auto-sensing.
 """
 
+import contextlib
 import secrets
 import shutil
 import time
@@ -36,6 +37,22 @@ class StorageError(Exception):
         super().__init__(message)
         self.message = message
         self.cause = cause
+
+
+def _split_credentials(url: str) -> tuple[str, tuple[str, str] | None]:
+    """Return ``url`` without its username and password, and the pair it held.
+
+    Raises:
+        StorageError: ``url`` is malformed.
+    """
+    try:
+        parsed = httpx2.URL(url)
+    except httpx2.InvalidURL:
+        # Its text can quote part of the URL.
+        raise StorageError("The storage URL is malformed") from None
+    if not parsed.userinfo:
+        return url, None
+    return str(parsed.copy_with(userinfo=b"")), (parsed.username, parsed.password)
 
 
 class StorageBackend(ABC):
@@ -166,7 +183,11 @@ class HTTPStorageBackend(StorageBackend):
             password: Optional password for authentication.
             timeout: Request timeout in seconds.
             tls: TLS posture of the connection to the storage server.
+
+        Raises:
+            StorageError: ``base_url`` is malformed.
         """
+        base_url, self._base_url_auth = _split_credentials(base_url)
         self.base_url = base_url.rstrip("/")
         self.username = username
         self.password = password
@@ -182,21 +203,24 @@ class HTTPStorageBackend(StorageBackend):
         )
         logger.info(f"Initialized HTTPStorageBackend with base_url: {self.base_url}")
 
-    def _build_url(self, path: str) -> str:
-        """Build full URL from path."""
+    def _target(self, path: str) -> tuple[str, tuple[str, str] | None]:
+        """Return the full URL of ``path`` without credentials, and the pair to send with it."""
         if path.startswith("http://") or path.startswith("https://"):
-            return path
-        return f"{self.base_url}/{path.lstrip('/')}"
+            url, url_auth = _split_credentials(path)
+        else:
+            url, url_auth = f"{self.base_url}/{path.lstrip('/')}", self._base_url_auth
+        return url, self.auth or url_auth
 
     def download(self, remote_path: str, local_path: str) -> None:
         """Download a file from the HTTP server."""
-        url = self._build_url(remote_path)
+        url, auth = self._target(remote_path)
         dest = Path(local_path)
-        part = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.part")
+        part: Path | None = None
 
         try:
+            part = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.part")
             dest.parent.mkdir(parents=True, exist_ok=True)
-            self._stream_to(url, part)
+            self._stream_to(url, part, auth)
             part.replace(dest)
             logger.info(f"Downloaded {url} to {dest}")
 
@@ -210,15 +234,18 @@ class HTTPStorageBackend(StorageBackend):
         except Exception as e:
             raise StorageError(f"Failed to download {url}: {e}", cause=e) from e
         finally:
-            part.unlink(missing_ok=True)
+            if part is not None:
+                # The download's own error is the one to report.
+                with contextlib.suppress(OSError, ValueError):
+                    part.unlink(missing_ok=True)
 
-    def _stream_to(self, url: str, part: Path) -> None:
+    def _stream_to(self, url: str, part: Path, auth: tuple[str, str] | None) -> None:
         """Write the body of ``url`` to ``part`` a chunk at a time, retrying a failed attempt."""
         # HttpClient retries only a body it holds whole in memory, so a stream brings its own.
         waits = Backoff(0.1, 30.0)
         for failures in range(1, _RETRIES + 2):
             try:
-                with self._client._client.stream("GET", url) as response:
+                with self._client._client.stream("GET", url, auth=auth) as response:
                     response.raise_for_status()
                     with open(part, "wb") as f:
                         for chunk in response.iter_bytes():
@@ -242,9 +269,9 @@ class HTTPStorageBackend(StorageBackend):
 
     def exists(self, path: str) -> bool:
         """Check if a file exists by making a HEAD request."""
-        url = self._build_url(path)
         try:
-            response = self._client.head(url)
+            url, auth = self._target(path)
+            response = self._client.head(url, auth=auth)
             return response.status_code == 200
         except Exception:
             return False

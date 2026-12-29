@@ -4085,7 +4085,16 @@ async def bulk_action(
         for source in deleted:
             # One pass per source: the delete is already done, and a broker that
             # cannot be reached must not cost the next source its cleanup.
-            await asyncio.to_thread(_remove_source_topics, source, settings)
+            topics_removed, topics_failed = await asyncio.to_thread(
+                _remove_source_topics, source, settings
+            )
+            audit_resource_change(
+                user.user_id,
+                "source",
+                source.source,
+                "deleted",
+                details={"topics_removed": topics_removed, "topics_failed": topics_failed},
+            )
         if body.action == "delete":
             await _finish_deletes(request, registry, settings, succeeded)
         apps = await run_blocking(
