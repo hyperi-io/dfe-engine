@@ -20,12 +20,17 @@ import dfe_engine
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.ingest.models import IngestRules, RuleOrder
 from dfe_engine.schema.schema_builder_v2 import SchemaBuilderV2
-from dfe_engine.services.source_routing import RECEIVER_RULES_PROFILE, compile_ingest_rules
+from dfe_engine.services.source_routing import (
+    MAX_SOURCE_ROWS,
+    RECEIVER_RULES_PROFILE,
+    compile_ingest_rules,
+    match_rows,
+)
 from dfe_engine.sigma.condition import rule_condition
 from dfe_engine.sigma.plain_sql import write_condition
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import rule_fields
-from dfe_engine.source.models import SourceWriteRequest, source_from_write
+from dfe_engine.source.models import Source, SourceWriteRequest, source_from_write
 from dfe_engine.yaml_utils import yaml_load
 
 SOURCES = Path(dfe_engine.__file__).parent / "packs" / "xdr" / "sources"
@@ -58,9 +63,18 @@ KEYWORDS = {
 }
 
 
+def _source(path: Path) -> Source:
+    """The source that the POST body in *path* creates."""
+    body = yaml_load(path)
+    # A catalogue entry says where it came from, which is no part of the body.
+    body.pop("catalogue", None)
+    return source_from_write(
+        SourceWriteRequest.model_validate(body), source_name=body.get("source", path.stem)
+    )
+
+
 def _rule_fields(name: str) -> RuleFields:
-    body = SourceWriteRequest.model_validate(yaml_load(SOURCES / f"{name}.yaml"))
-    source = source_from_write(body, source_name=name)
+    source = _source(SOURCES / f"{name}.yaml")
     builder = SchemaBuilderV2(schemas_base_dir=dfe_schemas.schemas_root())
     return rule_fields(
         source,
@@ -402,21 +416,151 @@ RECORDED = [
 )
 def test_a_record_reaches_its_platform_whoever_ships_it(record: dict, source: str | None):
     names = [path.stem for path in sorted(SOURCES.glob("*.yaml"))]
-    sources = [
-        source_from_write(
-            SourceWriteRequest.model_validate(yaml_load(SOURCES / f"{name}.yaml")),
-            source_name=name,
-        )
-        for name in names
-    ]
-    # An operator can put the sources in any order, so no record may match two of them.
+    sources = [_source(SOURCES / f"{name}.yaml") for name in names]
+    # An operator can put the sources in any order, so no record here may match two of them.
     routes = set()
     for order in (names, names[::-1]):
         ingest = IngestRules(order=RuleOrder(source=[f"source.{name}" for name in order]))
-        compiled = compile_ingest_rules(sources, ingest).rule_set
-        rules = RuleSet.compile(
-            compiled.model_dump(mode="json", exclude_defaults=True),
-            CompileOptions(profile=RECEIVER_RULES_PROFILE),
-        )
-        routes.add(rules.evaluate(record).value("_source"))
+        routes.add(_receiver(sources, ingest).evaluate(record).value("_source"))
     assert routes == {source}
+
+
+def _receiver(sources: list[Source], ingest: IngestRules) -> RuleSet:
+    """The receiver's compiled rules for *sources*."""
+    compiled = compile_ingest_rules(sources, ingest).rule_set
+    return RuleSet.compile(
+        compiled.model_dump(mode="json", exclude_defaults=True),
+        CompileOptions(profile=RECEIVER_RULES_PROFILE),
+    )
+
+
+# Records of hyperi-agent's public compliance cases and product example at v0.6.0.
+COMPLIANCE = json.loads(
+    (Path(__file__).parents[2] / "fixtures" / "compliance" / "records.json").read_text()
+)
+
+
+def _line(record: dict) -> str:
+    return json.dumps(record, separators=(",", ":"))
+
+
+FAILED = COMPLIANCE["failed"]
+AGENT_REPORT = {
+    "_tags": {"hyperi": {"product": "hyperi-agent", "dataset": "hyperi.compliance"}},
+    "source": {"type": "agent", "name": "checks"},
+    "event": FAILED,
+}
+COMPLIANCE_XML = (
+    f"{NAMESPACE}<System><Provider Name='HyperI-Compliance'/><EventID>2003</EventID>"
+    "<Channel>HyperI-Compliance</Channel></System>"
+    f"<EventData><Data>{_line(FAILED)}</Data></EventData></Event>"
+)
+CHANNEL_FIELDS = {"Channel": "HyperI-Compliance", "EventRecordID": 5, "ProviderName": "HyperI"}
+OTEL_CHANNEL = {"channel": "HyperI-Compliance", "record_id": 5, "event_id": {"id": 2003}}
+AGENT_CHANNEL = {
+    "_tags": {"hyperi": {"product": "hyperi-agent", "dataset": "windows.other"}},
+    "source": {"type": EVENT_LOG, "name": "default"},
+    "event": {
+        "system": {"channel": "HyperI-Compliance", "event_id": 2003},
+        "data": [_line(FAILED)],
+    },
+}
+# Each route's line, as its shipper sends it.
+COMPLIANCE_LINES = [
+    pytest.param(AGENT_REPORT, id="agent-https"),
+    pytest.param(_over_syslog(AGENT_REPORT) | {"msgid": "hyperi.compliance"}, id="agent-syslog"),
+    pytest.param(
+        _over_syslog({"event": FAILED}) | {"msgid": "hyperi.compliance"},
+        id="agent-syslog-without-tags",
+    ),
+    pytest.param(
+        {"body": FAILED["message"], "attributes": {"hyperi_dataset": "hyperi.compliance"}},
+        id="agent-otlp-structured",
+    ),
+    pytest.param(
+        {"Body": FAILED["message"], "LogAttributes": {"hyperi_dataset": "hyperi.compliance"}},
+        id="agent-otlp",
+    ),
+    pytest.param(FAILED, id="https-check"),
+    pytest.param(COMPLIANCE["product"], id="https-product"),
+    pytest.param(
+        {"appname": "hyperi-tls", "facility": "local6", "msgid": "-", "message": _line(FAILED)},
+        id="linux-syslog",
+    ),
+    pytest.param(
+        {
+            "appname": "hyperi-audit",
+            "facility": "local6",
+            "msgid": "hyperi_report",
+            "message": _line(FAILED),
+        },
+        id="macos-syslog",
+    ),
+    pytest.param(
+        {
+            "winlog": {
+                "channel": "HyperI-Compliance",
+                "event_id": "2003",
+                "event_data": {"param1": _line(FAILED)},
+            }
+        },
+        id="winlogbeat",
+    ),
+    pytest.param(
+        {
+            "message": COMPLIANCE_XML,
+            "winlog": {"channel": "HyperI-Compliance", "event_id": "2003", "record_id": "5"},
+        },
+        id="forwarded-to-the-receiver",
+    ),
+    pytest.param(AGENT_CHANNEL, id="agent-reads-the-channel"),
+    pytest.param(
+        _over_syslog(AGENT_CHANNEL) | {"msgid": "windows.other"},
+        id="agent-reads-the-channel-syslog",
+    ),
+    pytest.param({"System": COMPLIANCE_XML}, id="fluent-bit-xml"),
+    pytest.param({"body": {"System": COMPLIANCE_XML}}, id="fluent-bit-xml-over-otlp"),
+    pytest.param({"body": COMPLIANCE_XML}, id="otel-xml"),
+    pytest.param({"EventXML": COMPLIANCE_XML}, id="nxlog-xml"),
+    pytest.param(CHANNEL_FIELDS, id="fluent-bit-fields"),
+    pytest.param({"body": CHANNEL_FIELDS}, id="fluent-bit-fields-over-otlp"),
+    pytest.param({"body": OTEL_CHANNEL}, id="otel-fields"),
+    pytest.param(_otlp(COMPLIANCE_XML), id="otlp-text-xml"),
+    pytest.param(_otlp(CHANNEL_FIELDS), id="otlp-text-fluent-fields"),
+    pytest.param(_otlp(OTEL_CHANNEL), id="otlp-text-otel-fields"),
+]
+
+
+@pytest.mark.parametrize("record", COMPLIANCE_LINES)
+def test_a_compliance_record_goes_to_its_own_source(record: dict):
+    """The platform sources match some of these too, so the order by name decides."""
+    catalogue = Path(dfe_schemas.schemas_root()) / "catalogue"
+    # The catalogue's source takes every Windows channel.
+    sources = [
+        *(_source(path) for path in SOURCES.glob("*.yaml")),
+        _source(next(catalogue.rglob("windows-forwarded.yaml"))),
+    ]
+
+    assert _receiver(sources, IngestRules()).evaluate(record).value("_source") == "compliance"
+
+
+@pytest.mark.parametrize(
+    ("record", "source"),
+    [
+        ({"appname": "hyperi-audit", "facility": "local6", "msgid": "-"}, "macos"),
+        ({"winlog": {"channel": "Security", "event_id": "4625"}}, "windows"),
+        ({"message": "hyperi-tls: {}", "appname": "sshd"}, None),
+        (FAILED | {"metadata": {"product": {"vendor_name": "Acme", "name": "scan"}}}, None),
+    ],
+)
+def test_other_records_stay_out_of_the_compliance_source(record: dict, source: str | None):
+    rules = _receiver([_source(path) for path in SOURCES.glob("*.yaml")], IngestRules())
+
+    assert rules.evaluate(record).value("_source") == source
+
+
+def test_every_source_fits_in_the_receivers_rows():
+    for path in SOURCES.glob("*.yaml"):
+        match = _source(path).versions["1.0.0"].match
+        assert match is not None
+        assert len(match_rows(match)) <= MAX_SOURCE_ROWS, path.stem

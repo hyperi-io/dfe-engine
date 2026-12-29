@@ -1,0 +1,65 @@
+# Source compliance: the POST /sources body that creates it.
+
+source: compliance
+display_name: TLS compliance
+description: TLS check results, scan summaries and product records, whichever shipper sends them.
+# What the shipper sends. The name sorts ahead of the sources that take a whole Windows channel
+# or syslog app name, so this one takes its records first.
+match:
+  any:
+    # hyperi-agent: the dataset as a tag, the syslog message id with no tag, or over OTLP.
+    - { field: _tags.hyperi.dataset, operator: equals, value: hyperi.compliance }
+    - all:
+        - { field: msgid, operator: equals, value: hyperi.compliance }
+        - { field: _tags.hyperi.dataset, operator: exists, negate: true }
+    - { field: attributes.hyperi_dataset, operator: equals, value: hyperi.compliance }
+    - { field: LogAttributes.hyperi_dataset, operator: equals, value: hyperi.compliance }
+    # The record as the whole event, which is what an HTTPS post of it is.
+    - all:
+        - { field: class_uid, operator: exists }
+        - { field: metadata.product.vendor_name, operator: equals, value: HyperI }
+    # edge-integration-linux over syslog, then edge-integration-macos.
+    - { field: appname, operator: equals, value: hyperi-tls }
+    - all:
+        - { field: appname, operator: equals, value: hyperi-audit }
+        - { field: msgid, operator: equals, value: hyperi_report }
+    # The Windows channel: parsed by the shipper or by dfe-receiver, then read by hyperi-agent.
+    - { field: winlog.channel, operator: equals, value: HyperI-Compliance }
+    - { field: event.system.channel, operator: equals, value: HyperI-Compliance }
+    - all:
+        - { field: appname, operator: equals, value: hyperi-agent }
+        - { field: message, operator: includes, value: '"channel":"HyperI-Compliance"' }
+    # The channel's event as XML from Fluent Bit, OpenTelemetry and NXLog.
+    - all:
+        - { field: System, operator: starts_with, value: "<Event " }
+        - { field: System, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
+    - all:
+        - { field: body.System, operator: starts_with, value: "<Event " }
+        - { field: body.System, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
+    - all:
+        - { field: body, operator: starts_with, value: "<Event " }
+        - { field: body, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
+    - all:
+        - { field: EventXML, operator: starts_with, value: "<Event " }
+        - { field: EventXML, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
+    # The same channel in the fields those shippers give a parsed event.
+    - { field: Channel, operator: equals, value: HyperI-Compliance }
+    - { field: body.Channel, operator: equals, value: HyperI-Compliance }
+    - { field: body.channel, operator: equals, value: HyperI-Compliance }
+    # And as JSON text, the receiver's default for OTLP.
+    - all:
+        - { field: Body, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
+        - { field: LogAttributes, operator: exists }
+    - all:
+        - { field: Body, operator: includes, value: '"Channel":"HyperI-Compliance"' }
+        - { field: LogAttributes, operator: exists }
+    - all:
+        - { field: Body, operator: includes, value: '"channel":"HyperI-Compliance"' }
+        - { field: LogAttributes, operator: exists }
+schema:
+  meta_schema: meta/elastic/ecs
+  derived_schema: derived/endpoint/compliance
+  additional_fields: additional/endpoint/compliance
+transform:
+  engine: elastic
+  variant: filebeat.hyperi_compliance.default
