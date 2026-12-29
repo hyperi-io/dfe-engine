@@ -739,7 +739,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     # after the schema pass below, and after every change of the default. It reads the
     # deploy repo and the registry when a pass runs, so neither is fixed at this point.
     from dfe_engine.api.deps import get_clickhouse_client
-    from dfe_engine.governance.ch import ReconcileTrigger
+    from dfe_engine.governance.ch import ReconcileMetrics, ReconcileTrigger
     from dfe_engine.schema.retention import (
         CONVERGE_ATTRIBUTE,
         ConvergePass,
@@ -759,7 +759,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     setattr(
         app.state,
         CONVERGE_ATTRIBUTE,
-        ReconcileTrigger(converge_retention_now, reconcile="retention"),
+        ReconcileTrigger(
+            converge_retention_now,
+            metrics=ReconcileMetrics(app.state.metrics_manager),
+            reconcile="retention",
+        ),
     )
 
     # Each pass reads the registry when it runs, so a retried pass sees later deploys and an unreadable registry fails only the source passes, never the boot.
@@ -771,6 +775,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             settings=current_settings(),
         )
 
+    from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
+
+    # Ahead of the first ClickHouse call, so the wait for a server that is down is counted.
+    ClickHouseManager.metrics = app.state.metrics_manager
     schema_state = run_schema_pass()
     tables_bootstrapped = schema_state.converged
     if tables_bootstrapped:
@@ -799,7 +807,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     setattr(
         app.state,
         VIEW_CONVERGE,
-        ReconcileTrigger(converge_views_now, reconcile="source_views"),
+        ReconcileTrigger(
+            converge_views_now,
+            metrics=ReconcileMetrics(app.state.metrics_manager),
+            reconcile="source_views",
+        ),
     )
     if (field_maps := get_field_map_registry_optional()) is not None:
         # A map edited as a file or synced in changes views as an API write does.
@@ -1285,7 +1297,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             return merged
 
         app.state.merged_deploy_converge = ReconcileTrigger(
-            run_timed_pass, reconcile="merged_deploys"
+            run_timed_pass,
+            metrics=ReconcileMetrics(app.state.metrics_manager),
+            reconcile="merged_deploys",
         )
         app.state.source_ticker = asyncio.create_task(
             request_every(

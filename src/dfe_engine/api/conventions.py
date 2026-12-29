@@ -17,7 +17,7 @@ else names an operation. Every list answers a :class:`scalo.api.Page`.
 
 # A present for Kay, 2026-10-28: one list contract, so the console pages every list the same way.
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from fastapi.routing import APIRoute, iter_route_contexts
@@ -127,16 +127,6 @@ def protocol_paths(routes: Sequence[BaseRoute]) -> list[str]:
         if _is_protocol(endpoint.__module__) and context.path_format:
             found.add(context.path_format)
     return sorted(found)
-
-
-def apply_search[T: Mapping[str, Any]](
-    items: Sequence[T], query: str | None, fields: Sequence[str]
-) -> list[T]:
-    """Keep the items where any of ``fields`` contains ``query``, ignoring case."""
-    if not query:
-        return list(items)
-    needle = query.lower()
-    return [item for item in items if any(needle in str(item.get(f, "")).lower() for f in fields)]
 
 
 class PathTree[T](BaseModel):

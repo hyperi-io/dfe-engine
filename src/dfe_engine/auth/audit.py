@@ -22,9 +22,12 @@ scalo masks a field whose name holds a credential word, such as ``auth`` or ``to
 so each field here is named to reach the log in clear.
 """
 
-from scalo.logger import logger
+from scalo.logger import logger as _engine_logger
 
 from dfe_engine.http_errors import describe_http_error
+
+# scalo keeps a line bound with ``audit`` where its full log queue drops the others.
+logger = _engine_logger.bind(audit=True)
 
 
 def audit_login_success(

@@ -32,6 +32,7 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     scalo_extra,
@@ -39,7 +40,6 @@ from scalo.api import (
 )
 
 from dfe_engine.api.body_limits import own_limit, refuse_declared_oversize, too_large
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     ClickHouseClient,
     CurrentUser,
@@ -591,7 +591,7 @@ def list_schemas(
         raw = [
             row for row in raw if str(row.get("path", "")).strip("/").split("/")[0] in schema_type
         ]
-    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
+    raw = filter_by_search(raw, query)
     raw = sort_by_order(raw, query.order_by)
     summaries = [
         SchemaSummaryObject(

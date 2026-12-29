@@ -34,6 +34,7 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     scalo_extra,
@@ -41,7 +42,6 @@ from scalo.api import (
 )
 from scalo.concurrency import run_blocking
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
@@ -1005,7 +1005,7 @@ async def list_accounts(
         ).model_dump()
         for account in accounts
     ]
-    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
+    rows = filter_by_search(rows, query)
     rows = sort_by_order(rows, query.order_by)
     summaries = [AccountResponse.model_validate(row) for row in rows]
     return paginate(

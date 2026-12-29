@@ -15,13 +15,13 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     scalo_extra,
     sort_by_order,
 )
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import CurrentUser, FieldMapReg, require_action
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
@@ -86,7 +86,7 @@ def list_field_maps(
 ):
     """List field maps with optional filtering."""
     raw = registry.list_maps(standard=standard)
-    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
+    raw = filter_by_search(raw, query)
     raw = sort_by_order(raw, query.order_by)
     summaries = [
         FieldMapSummary(

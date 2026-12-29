@@ -37,6 +37,7 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     scalo_extra,
@@ -44,8 +45,8 @@ from scalo.api import (
 )
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
+from scalo.outbound import confine_outbound_url
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
@@ -85,7 +86,6 @@ from dfe_engine.http_errors import (
 from dfe_engine.names import StoreName
 from dfe_engine.orgs.bound_records import remove_org_providers
 from dfe_engine.orgs.role_groups import usable_org_admins
-from dfe_engine.outbound_url import confine_outbound_url
 
 if TYPE_CHECKING:
     from dfe_engine.auth.oidc.models import GroupResolutionConfig, OIDCProvider
@@ -1026,7 +1026,7 @@ async def list_providers(
         for name, p in registry.list()
         if reaches_org(action=action, org=p.org, request=request, user=user)
     ]
-    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
+    rows = filter_by_search(rows, query)
     rows = sort_by_order(rows, query.order_by)
     summaries = [ProviderResponse.model_validate(row) for row in rows]
     return paginate(summaries, query)

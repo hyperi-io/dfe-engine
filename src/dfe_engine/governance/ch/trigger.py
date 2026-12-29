@@ -60,7 +60,7 @@ ReconcileKind = Literal[
     "saved_objects",
     "feeds",
 ]
-"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, what main holds and this engine has not applied, the deployed sources' views, the mirror Secrets a refused write left stale, or the saved objects of deleted orgs and groups."""
+"""Which reconcile a trigger runs: the full RBAC set, the service roles alone, the default TTL, what main holds and this engine has not applied, the deployed sources' views, the mirror Secrets a refused write left stale, the saved objects of deleted orgs and groups, or the rules generated from feeds."""
 
 # Long enough to fold the writes of one request and a UI saving several records
 # into one run, short beside the run itself.
@@ -111,25 +111,25 @@ class ReconcileMetrics:
             return
         self._reconciles = manager.counter(
             RECONCILES,
-            "CH RBAC reconciles the engine ran, at startup and in the background, by how they ended",
-            ["outcome"],
+            "Reconciles the engine ran, at startup and in the background, by which reconcile and how it ended",
+            ["reconcile", "outcome"],
         )
         self._retries = manager.counter(
             RETRIES,
-            "CH RBAC reconciles run again because the one before did not get through, by which reconcile",
+            "Reconciles run again because the one before did not get through, by which reconcile",
             ["reconcile"],
         )
         self._unconverged = manager.gauge(
             UNCONVERGED,
-            "1 while the last CH RBAC reconcile raised or left a statement failed, 0 once one applied everything",
+            "1 while the last run of a reconcile raised or left something unapplied, 0 once one applied everything",
             ["reconcile"],
         )
 
-    def reconcile(self, outcome: ReconcileOutcome) -> None:
-        """Record how one reconcile ended."""
+    def reconcile(self, reconcile: ReconcileKind, outcome: ReconcileOutcome) -> None:
+        """Record how one run of ``reconcile`` ended."""
         if self._manager is None:
             return
-        self._reconciles.labels(outcome=outcome).inc()
+        self._reconciles.labels(reconcile=reconcile, outcome=outcome).inc()
 
     def converged(self, reconcile: ReconcileKind, *, converged: bool) -> None:
         """Record whether the last run of ``reconcile`` applied every statement."""
@@ -201,7 +201,7 @@ class ReconcileTrigger:
     Args:
         run: the reconcile, returning what it did. It runs on the trigger's thread.
         metrics: where each run's outcome, and each retry, is counted.
-        reconcile: which reconcile ``run`` is, for the retry counter and the logs.
+        reconcile: which reconcile ``run`` is, for the metrics and the logs.
         settle_seconds: how long a run waits for the rest of a burst.
         retry_initial_seconds: the wait before the first retry of a failed run.
         retry_max_seconds: the longest wait between retries.
@@ -330,7 +330,7 @@ class ReconcileTrigger:
             with self._lock:
                 self._active = False
                 self._idle.notify_all()
-            self._metrics.reconcile("failed")
+            self._metrics.reconcile(self._reconcile, "failed")
             logger.error(
                 f"{self._what} reconcile could not start; the next change retries it",
                 error=str(exc),
@@ -387,7 +387,7 @@ class ReconcileTrigger:
         try:
             result = self._run()
         except Exception as exc:
-            self._metrics.reconcile("failed")
+            self._metrics.reconcile(self._reconcile, "failed")
             self._metrics.converged(self._reconcile, converged=False)
             if failures == 0:
                 logger.exception(f"{self._what} reconcile failed; retrying with back-off")
@@ -399,7 +399,7 @@ class ReconcileTrigger:
                 )
             return False
         if result.errors:
-            self._metrics.reconcile("partial")
+            self._metrics.reconcile(self._reconcile, "partial")
             self._metrics.converged(self._reconcile, converged=False)
             # Each error names its statement up to any password hash, never ClickHouse's text.
             logger.warning(
@@ -409,7 +409,7 @@ class ReconcileTrigger:
                 errors=result.errors,
             )
             return False
-        self._metrics.reconcile("ok")
+        self._metrics.reconcile(self._reconcile, "ok")
         self._metrics.converged(self._reconcile, converged=True)
         if failures:
             logger.info(f"{self._what} reconcile got through", failed_attempts=failures)

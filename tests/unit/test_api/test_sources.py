@@ -1313,13 +1313,17 @@ class TestDeleteSource:
         assert removed == []
 
     def test_bulk_delete_takes_each_source_topics_with_it(
-        self, client: TestClient, admin_headers: dict, app, monkeypatch
+        self, client: TestClient, admin_headers: dict, app, monkeypatch, audit_events
     ):
         removed: list[str] = []
-        monkeypatch.setattr(
-            "dfe_engine.kafka.topics.remove_topics",
-            lambda names, **kw: _removed(removed, names),
-        )
+
+        def remove(names: list[str], **_: object) -> TopicRemoveResult:
+            result = _removed(removed, names)
+            if names == ["bulk-y_land"]:
+                return TopicRemoveResult(failed=[(names[0], "no broker answered")])
+            return result
+
+        monkeypatch.setattr("dfe_engine.kafka.topics.remove_topics", remove)
         app.state.settings = app.state.settings.model_copy(
             update={"kafka": app.state.settings.kafka.model_copy(update={"ensure_topics": True})}
         )
@@ -1338,6 +1342,15 @@ class TestDeleteSource:
 
         assert resp.status_code == 200
         assert removed == ["bulk-x_land", "bulk-y_land"]
+        audited = {
+            event["resource_name"]: event["details"]
+            for event in audit_events
+            if event["event"] == "resource.source.deleted"
+        }
+        assert audited == {
+            "bulk-x": {"topics_removed": ["bulk-x_land"], "topics_failed": []},
+            "bulk-y": {"topics_removed": [], "topics_failed": ["bulk-y_land"]},
+        }
 
 
 class TestPatchSourceEnabled:

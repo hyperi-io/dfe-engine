@@ -32,11 +32,18 @@ from typing import Annotated, Any, NamedTuple
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.api import (
+    ListQuery,
+    Page,
+    ProblemError,
+    filter_by_search,
+    list_query,
+    paginate,
+    sort_by_order,
+)
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
@@ -709,7 +716,7 @@ async def list_groups(
     visible = visible_groups(request, user, store.list())
     linked = _link_holders(groups=visible, request=request)
     rows = [_response(g, linked_members=linked.get(g.name, [])).model_dump() for g in visible]
-    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
+    rows = filter_by_search(rows, query)
     rows = sort_by_order(rows, query.order_by)
     summaries = [GroupResponse.model_validate(row) for row in rows]
     return paginate(summaries, query)

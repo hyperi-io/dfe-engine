@@ -13,10 +13,12 @@ one ClickHouseManager per writer, as two replicas would hold.
 """
 
 import threading
+from datetime import timedelta
 from typing import Any
 
 import pytest
 
+from dfe_engine.repository import store as store_module
 from dfe_engine.repository.store import ConflictError, RepositoryStore
 
 pytestmark = pytest.mark.integration
@@ -120,5 +122,32 @@ def test_sequential_writes_inside_one_millisecond_still_get_distinct_etags(
         assert len(set(etags)) == 5
         with pytest.raises(ConflictError):
             store.put(*_KEY, b"stale", "text/plain", "seed", if_match=etags[0])
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("remove", ["delete", "clear"])
+def test_a_removal_on_a_slow_clock_holds_until_the_next_put(
+    ch_params, repository_db, monkeypatch, remove
+):
+    ahead = store_module._now_ms() + timedelta(minutes=5)
+    manager = _manager(ch_params)
+    try:
+        store = RepositoryStore(manager.get_clickhouse_client(), database=repository_db)
+        with monkeypatch.context() as fast:
+            fast.setattr(store_module, "_now_ms", lambda: ahead)
+            store.put(*_KEY, b"kept", "text/plain", "seed")
+        if remove == "delete":
+            assert store.delete(*_KEY) is True
+        else:
+            assert store.clear("org", "acme", "seed") == 1
+        assert store.get(*_KEY) is None
+
+        written = store.put(*_KEY, b"again", "text/plain", "seed")
+        stored = store.get(*_KEY)
+        assert stored is not None
+        assert stored["value"] == b"again"
+        assert stored["etag"] == written["etag"]
+        assert [row["key"] for row in store.list("org", "acme", "ui")] == ["layout"]
     finally:
         manager.close()

@@ -2679,6 +2679,9 @@ class OrgsSettings(BaseModel):
 class DFESettings(BaseModel):
     """Main DFE Engine settings container."""
 
+    # Pydantic reads this from the outermost model, so it covers the nested settings too.
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     config_dir: str = Field(
         default="",
         description=(

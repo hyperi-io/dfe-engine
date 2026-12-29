@@ -19,7 +19,7 @@ from scalo.metrics import create_metrics
 from scalo.metrics.groups import ResourceMetrics
 
 from dfe_engine.api import init_scalo_logger
-from dfe_engine.api.server import server_config
+from dfe_engine.api.server import exit_on_sigterm, server_config
 from dfe_engine.settings import DFESettings, load_settings
 
 from .app import create_app
@@ -51,6 +51,7 @@ def run() -> None:
     """Serve the shim until SIGTERM (k8s pod stop) / SIGINT (local ctrl-c)."""
     init_scalo_logger(_SERVICE_NAME, otel_tracing=True)
     settings = load_settings()
+    exit_on_sigterm()
     uvicorn.Server(shim_server_config(served_app(settings), settings)).run()
 
 

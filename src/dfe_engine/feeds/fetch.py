@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 
 from scalo.api import ProblemError
 from scalo.logger import logger
+from scalo.outbound import BlockedUrlError
 
 from dfe_engine.feeds.catalogue import (
     CatalogueChange,
@@ -630,6 +631,14 @@ def fetch_feed(
             if held is None:
                 return FetchResult(FetchState.BUSY, "another engine is fetching it")
             return _fetch(deps, name, held, actor=actor, confirm=confirm, dry_run=dry_run)
-    except (_Refused, UpstreamError, LeaseLostError, ForgeError, ProblemError, OSError) as exc:
+    except (
+        _Refused,
+        UpstreamError,
+        LeaseLostError,
+        ForgeError,
+        ProblemError,
+        BlockedUrlError,
+        OSError,
+    ) as exc:
         logger.warning("A feed was not fetched", feed=name, reason=str(exc))
         return FetchResult(FetchState.FAILED, str(exc))

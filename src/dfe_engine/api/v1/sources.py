@@ -53,6 +53,7 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     scalo_extra,
@@ -62,7 +63,6 @@ from scalo.api import FieldError as ProblemFieldError
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     ClickHouseClient,
     CurrentUser,
@@ -1430,7 +1430,7 @@ def list_sources(
     if enabled is False:
         raw_sources = [s for s in raw_sources if not s.get("enabled", True)]
 
-    raw_sources = apply_search(raw_sources, query.search, _SEARCH_FIELDS)
+    raw_sources = filter_by_search(raw_sources, query)
     raw_sources = sort_by_order(raw_sources, query.order_by)
     raw_sources = _pin_landing_source_first(raw_sources)
 
@@ -4083,7 +4083,16 @@ async def bulk_action(
         for source in deleted:
             # One pass per source: the delete is already done, and a broker that
             # cannot be reached must not cost the next source its cleanup.
-            await asyncio.to_thread(_remove_source_topics, source, settings)
+            topics_removed, topics_failed = await asyncio.to_thread(
+                _remove_source_topics, source, settings
+            )
+            audit_resource_change(
+                user.user_id,
+                "source",
+                source.source,
+                "deleted",
+                details={"topics_removed": topics_removed, "topics_failed": topics_failed},
+            )
         if body.action == "delete":
             await _finish_deletes(request, registry, settings, succeeded)
         apps = await run_blocking(

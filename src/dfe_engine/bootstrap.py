@@ -11,8 +11,6 @@
 Schemas are seeded from the image-baked ``dfe-schemas`` tree when the schemas directory's ``.seeded`` marker is absent or names a different engine version, so an upgrade refreshes the shipped defaults over a tree an older image seeded while leaving files the deployment added. Config is only ensured to exist. The config directory falls back to a baked default when unset. The schemas directory is bootstrapped only when configured (the container image sets ``DFE_ENGINE_SCHEMAS_DIR``), so an unconfigured schemas directory is skipped rather than forced onto an absolute default path. Both directories are expected to sit on a persistent volume.
 """
 
-from __future__ import annotations
-
 import os
 import shutil
 from pathlib import Path
@@ -59,6 +57,26 @@ def _resolve_dir(*, configured: str, default: str) -> Path:
     return Path(resolved)
 
 
+def pending_seed(settings: DFESettings) -> Path | None:
+    """The seed tree :func:`ensure_storage` would copy at the next start, or None."""
+    if not settings.schemas.schemas_dir:
+        return None
+    seed_dir = _seed_dir()
+    seeded_by = _seeded_by(Path(settings.schemas.schemas_dir))
+    return seed_dir if seeded_by != _seed_stamp() and seed_dir.is_dir() else None
+
+
+def _seed_dir() -> Path:
+    """The image's seed tree."""
+    return Path(os.environ.get(SEED_DIR_ENV_VAR, DEFAULT_SCHEMAS_SEED_DIR))
+
+
+def _seeded_by(schemas_dir: Path) -> str:
+    """The stamp of the engine that last seeded *schemas_dir*, or empty."""
+    marker = schemas_dir / SEED_MARKER_NAME
+    return marker.read_text().strip() if marker.exists() else ""
+
+
 def ensure_storage(*, settings: DFESettings) -> None:
     """Ensure the config directory exists and, when configured, seed schemas on first run.
 
@@ -73,14 +91,13 @@ def ensure_storage(*, settings: DFESettings) -> None:
         return
 
     schemas_dir = Path(settings.schemas.schemas_dir)
-    seed_dir = Path(os.environ.get(SEED_DIR_ENV_VAR, DEFAULT_SCHEMAS_SEED_DIR))
+    seed_dir = _seed_dir()
 
     _ensure_dir(path=schemas_dir)
     settings.schemas.schemas_dir = str(schemas_dir)
 
-    marker = schemas_dir / SEED_MARKER_NAME
     stamp = _seed_stamp()
-    seeded_by = marker.read_text().strip() if marker.exists() else ""
+    seeded_by = _seeded_by(schemas_dir)
     if seeded_by == stamp:
         logger.info(f"Schemas already seeded by {stamp!r}; skipping")
         return
@@ -89,7 +106,7 @@ def ensure_storage(*, settings: DFESettings) -> None:
         return
 
     _copy_seed(schemas_dir=schemas_dir, seed_dir=seed_dir)
-    marker.write_text(f"{stamp}\n")
+    (schemas_dir / SEED_MARKER_NAME).write_text(f"{stamp}\n")
     # Anything read before this seed came from the old tree.
     clear_schema_caches()
     if seeded_by:

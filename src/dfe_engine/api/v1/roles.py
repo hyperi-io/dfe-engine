@@ -20,13 +20,13 @@ caller holds system-wide, and an unscoped role only what the caller reads across
 orgs with, so holding role:write never adds up to more than the caller already has.
 """
 
+from dataclasses import replace
 from typing import Literal, cast
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
-from scalo.api import ListParams, Page, ProblemError, paginate
+from scalo.api import ListParams, Page, ProblemError, filter_by_search, paginate
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     live_role_config,
@@ -186,7 +186,7 @@ async def list_casbin_scopes(
     rows = [{"scope": s} for s in cast("list[str]", data["scopes"])]
     if prefix:
         rows = [row for row in rows if str(row["scope"]).startswith(prefix)]
-    rows = apply_search(rows, search, ["scope"])
+    rows = filter_by_search(rows, replace(query, search=search, search_fields=("scope",)))
     page = paginate(
         [str(row["scope"]) for row in rows], query, bound={"search": search, "prefix": prefix}
     )
@@ -254,7 +254,9 @@ async def list_roles(
         roles = [role for role in roles if role.resource_type == resource_type]
 
     rows = [_role_response(role).model_dump() for role in roles]
-    rows = apply_search(rows, search, ["name", "description"])
+    rows = filter_by_search(
+        rows, replace(query, search=search, search_fields=("name", "description"))
+    )
     summaries = [RoleResponse.model_validate(row) for row in rows]
     return paginate(summaries, query, bound={"resource_type": resource_type, "search": search})
 

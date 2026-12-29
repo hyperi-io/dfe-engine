@@ -18,10 +18,17 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field, model_validator
-from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.api import (
+    ListQuery,
+    Page,
+    ProblemError,
+    filter_by_search,
+    list_query,
+    paginate,
+    sort_by_order,
+)
 from scalo.concurrency import run_blocking
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     HuntConfigReg,
@@ -463,7 +470,7 @@ def list_rules(
     if source is not None:
         raw = [row for row in raw if row.get("source") == source]
 
-    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
+    raw = filter_by_search(raw, query)
     raw = sort_by_order(raw, query.order_by)
 
     summaries = [RuleSummary.model_validate(row) for row in raw]

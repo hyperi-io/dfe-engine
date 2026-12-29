@@ -6,11 +6,15 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+from pathlib import Path
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from dfe_engine.auth.reauth import REAUTH_HEADER
+from dfe_engine.orgs.home import PLAIN_FILE
+from dfe_engine.settings import DFESettings
 from tests.support.present import present
 from tests.unit.test_api.conftest import ADMIN_PASSWORD
 from tests.unit.test_api.test_account_reauth import _grant, _hold_to_grants
@@ -150,6 +154,31 @@ class TestAdminWriteReauth:
         resp = client.put(ORG, headers=admin_headers, json={"org_ids": ["bob-org", "acme"]})
 
         assert (resp.status_code, _code(resp)) == (409, "conflict"), resp.text
+
+    def test_an_unreadable_organisation_is_replaced_with_a_grant(
+        self,
+        admin_headers: dict[str, str],
+        api_settings: DFESettings,
+        bob_org: None,
+        client: TestClient,
+    ):
+        (Path(api_settings.config_dir) / PLAIN_FILE).write_text("- not a mapping\n", "utf-8")
+        path, body = "/api/v1/system/organisation", {"name": "bob-org"}
+        headers = {**admin_headers, "If-None-Match": "*"}
+
+        refused = client.put(path, headers=headers, json=body)
+        assert (refused.status_code, _code(refused)) == (403, "reauth_required"), refused.text
+
+        grant = _grant(
+            client=client,
+            headers=admin_headers,
+            kind="setting",
+            password=ADMIN_PASSWORD,
+            target="organisation",
+        )
+        replaced = client.put(path, headers={**headers, REAUTH_HEADER: grant}, json=body)
+        assert replaced.status_code == 200, replaced.text
+        assert client.get(path, headers=admin_headers).json()["name"] == "bob-org"
 
     def test_setup_names_the_first_organisation_without_asking(
         self, admin_headers: dict[str, str], app: FastAPI, client: TestClient

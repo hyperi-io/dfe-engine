@@ -14,9 +14,16 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
-from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.api import (
+    ListQuery,
+    Page,
+    ProblemError,
+    filter_by_search,
+    list_query,
+    paginate,
+    sort_by_order,
+)
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import CurrentUser, ServiceConfigReg, Settings, require_action
 from dfe_engine.appmgmt import contract
 from dfe_engine.appmgmt.appconfig import CONFIG_ROOT
@@ -121,7 +128,7 @@ async def list_service_configs(
 ):
     """List service configs with optional filtering."""
     raw = registry.list_configs(service=service)
-    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
+    raw = filter_by_search(raw, query)
     raw = sort_by_order(raw, query.order_by)
     summaries = [
         ServiceConfigSummary(

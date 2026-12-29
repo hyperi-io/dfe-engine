@@ -340,6 +340,54 @@ class TestStream:
         assert r.status_code == 400
         assert "bound" in r.text
 
+    @pytest.mark.usefixtures("loopback_is_own")
+    def test_a_password_in_the_receiver_url_is_masked(
+        self, client, admin_headers, viewer_headers, audit_events
+    ):
+        submit = client.post(
+            "/api/v1/synthetic-data/stream",
+            json={
+                "schema": "meta/syslog",
+                "count": 1,
+                "rate_eps": 200,
+                "receiver_url": "http://bob:hunter2@127.0.0.1:9/ingest",
+                "wait": 30,
+            },
+            headers=admin_headers,
+        )
+        assert submit.status_code == 202, submit.text
+        path = f"/api/v1/synthetic-data/streams/{submit.json()['metadata']['id']}"
+        read = client.get(path, headers=viewer_headers)
+        listed = client.get("/api/v1/synthetic-data/streams", headers=viewer_headers)
+
+        assert read.status_code == listed.status_code == 200
+        shown = read.json()["response"]["receiver_url"]
+        assert shown.startswith("http://bob:")
+        assert shown.endswith("@127.0.0.1:9/ingest")
+        (event,) = [e for e in audit_events if e["event"] == "resource.synthetic-data.executed"]
+        assert event["details"]["receiver_url"] == shown
+        for text in (submit.text, read.text, listed.text, str(event)):
+            assert "hunter2" not in text
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://[::1/ingest",
+            "http://receiver.example:port/ingest",
+            "http://bob:hunter2/x@receiver.example/ingest",
+            "http://bob:hunter2 x@receiver.example/ingest",
+        ],
+        ids=["open_bracket", "port_is_a_word", "slash_in_the_password", "space_in_the_password"],
+    )
+    def test_a_malformed_receiver_url_is_400(self, client, admin_headers, url):
+        r = client.post(
+            "/api/v1/synthetic-data/stream",
+            json={"schema": "meta/syslog", "count": 1, "receiver_url": url},
+            headers=admin_headers,
+        )
+        assert (r.status_code, r.json()["code"]) == (400, "bad_synthetic_data_request"), r.text
+        assert r.json()["detail"] == "receiver_url is not a URL"
+
     def test_non_http_receiver_rejected(self, client, admin_headers):
         r = client.post(
             "/api/v1/synthetic-data/stream",
