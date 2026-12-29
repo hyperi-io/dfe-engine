@@ -40,6 +40,7 @@ from dfe_engine.api.deps import (
     check_platform_action,
     get_source_registry,
     reaches_org,
+    reads_every_org,
     require_action,
     require_platform_action,
 )
@@ -56,7 +57,11 @@ from dfe_engine.auth.models import AuthContext, AuthorizationError
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.auto_merge import AutoMergeState, resolve_state, set_stored
-from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
+from dfe_engine.gitcrud.commit_policy import (
+    CommitPolicyError,
+    validate_name,
+    validate_resource_path,
+)
 from dfe_engine.gitcrud.log import LogEntry, UnknownCursorError, group_log, read_log
 from dfe_engine.gitcrud.models import ResourceClass
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
@@ -175,6 +180,10 @@ def _require_class_read(request: Request, user: AuthContext, rc: ResourceClass) 
             check_platform_action(request, user, scopes_dict["hunt_read"])
         case "packs":
             check_platform_action(request, user, scopes_dict["packs_read"])
+        case "feeds":
+            check_platform_action(request, user, scopes_dict["feeds_read"])
+        case "rule_groups" | "rule_choices" | "catalogue":
+            check_platform_action(request, user, scopes_dict["rule_groups_read"])
         case "roles":
             check_action(request, user, scopes_dict["role_read"])
 
@@ -217,6 +226,18 @@ def _require_shown(request: Request, user: AuthContext, gc: GitCrud, cls: str, n
             require_source_readable(request, user, get_source_registry(), name)
     elif name not in _shown_names(request, user, gc, cls, [name]):
         raise ResourceNotFoundError(name)
+
+
+def keeps_var(request: Request, user: AuthContext, cls: str, path: str) -> bool:
+    """Whether *path* of a *cls* resource is kept from a caller bound to orgs.
+
+    A rule's waiting version counts its matches in each org it runs for.
+    """
+    if cls != "rules" or path.partition(".")[0] != "next":
+        return False
+    return request.app.state.settings.auth.enabled and not reads_every_org(
+        request, user, scopes_dict["rule_read"]
+    )
 
 
 def may_read_resource(
@@ -269,7 +290,7 @@ def list_class_resources(
     return paginate(_shown_names(request, user, gc, cls, gc.list(cls)), query)
 
 
-@router.get("/classes/{cls}/resources/{name}/vars", response_model=Page[VarEntry])
+@router.get("/classes/{cls}/resources/{name:path}/vars", response_model=Page[VarEntry])
 def list_class_resource_vars(
     query: ListParams, cls: str, name: str, user: CurrentUser, request: Request
 ) -> Page[VarEntry]:
@@ -283,7 +304,7 @@ def list_class_resource_vars(
     rc = _resource_class(gc, cls)
     _require_class_read(request, user, rc)
     try:
-        validate_name(name)
+        (validate_resource_path if rc.nested else validate_name)(name)
     except CommitPolicyError as exc:
         raise ProblemError(400, str(exc), code="invalid_name") from exc
     policy = getattr(request.app.state, "policy_store", None)
@@ -300,6 +321,7 @@ def list_class_resource_vars(
                 protected=bool(policy and policy.is_protected(cls, name, path)),
             )
             for path, value in flat.items()
+            if not keeps_var(request, user, cls, path)
         ],
         query,
     )

@@ -1,11 +1,11 @@
 #  Project:      dfe-engine
 #  File:         tests/gitcrud/test_governed_store_routing.py
-#  Purpose:      Sigma and ingest writes take the review path in production+team
+#  Purpose:      Ingest writes take the review path in production+team
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""A production+team sigma or ingest write lands on a review branch, never main.
+"""A production+team ingest write lands on a review branch, never main.
 
 Each store is built as the API builds it with no posture, so the loaded settings
 decide. Real dulwich repos with a bare remote stand in for the deploy repo.
@@ -23,12 +23,6 @@ from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.ingest.models import CompatSetting, RuleOrder
 from dfe_engine.ingest.store import IngestStore
-from dfe_engine.sigma.catalog import (
-    SigmaCatalogStore,
-    SigmaProviderStore,
-    SigmaSelectionStore,
-    default_provider_configs,
-)
 
 
 def _seed_bare(tmp_path):
@@ -80,16 +74,8 @@ def posture(monkeypatch, request):
     reset_settings()
 
 
-_RULE = {"title": "Certutil Abuse", "logsource": {"product": "windows"}, "detection": {}}
-
-
 # Each writer: (store, the write) for one store method a route calls.
 WRITERS: dict[str, Callable[[GitCrud], Any]] = {
-    "sigma rule edit": lambda gc: SigmaCatalogStore(gc).edit_rule("r1", _RULE, "alice"),
-    "sigma selection": lambda gc: SigmaSelectionStore(gc).select("r1", "alice"),
-    "sigma provider": lambda gc: SigmaProviderStore(gc).save_config(
-        default_provider_configs()[0], "alice"
-    ),
     "ingest compat": lambda gc: IngestStore(gc).put_compat(
         CompatSetting(), "alice", base_revision=None
     ),
@@ -97,18 +83,10 @@ WRITERS: dict[str, Callable[[GitCrud], Any]] = {
 }
 
 
-def _seed_rule(gc: GitCrud) -> None:
-    """The rule the edit case changes, stored on main before the posture under test."""
-    from dfe_engine.sigma.catalog import RULES_CLASS, _sigma_crud
-
-    _sigma_crud(gc).put(RULES_CLASS, "r1", {"id": "r1", "rule": {}, "provenance": {}}, "seed")
-
-
 @pytest.mark.parametrize("posture", ["production"], indirect=True)
 @pytest.mark.parametrize("writer", sorted(WRITERS))
 def test_a_production_team_write_lands_on_a_review_branch(wired, posture, writer):
     gc, bare = wired
-    _seed_rule(gc)
     before = _remote_main(bare)
 
     WRITERS[writer](gc)
@@ -121,7 +99,6 @@ def test_a_production_team_write_lands_on_a_review_branch(wired, posture, writer
 @pytest.mark.parametrize("writer", sorted(WRITERS))
 def test_a_dev_write_still_lands_on_main(wired, posture, writer):
     gc, bare = wired
-    _seed_rule(gc)
     before = _remote_main(bare)
 
     WRITERS[writer](gc)

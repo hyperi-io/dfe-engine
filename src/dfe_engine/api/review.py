@@ -57,7 +57,7 @@ def apply_review_headers(response: Response, outcome: WriteOutcome | None) -> No
     set_review_headers(response, review_required=outcome.review_required, pr_url=outcome.pr_url)
 
 
-def name_taken(kind: str, name: str, branch: str | None) -> ProblemError:
+def name_taken(kind: str, name: str, branch: str | None, *, code: str = "conflict") -> ProblemError:
     """The 409 for a create whose name is on main, or on review *branch*."""
     detail = f"{kind} '{name}' already exists"
     if branch:
@@ -65,7 +65,7 @@ def name_taken(kind: str, name: str, branch: str | None) -> ProblemError:
             f" on review branch {branch}. If that review was merged or closed, delete the "
             "branch to free the name"
         )
-    return ProblemError(409, detail, code="conflict")
+    return ProblemError(409, detail, code=code)
 
 
 def review_audit_detail(outcome: WriteOutcome | None) -> dict[str, Any] | None:

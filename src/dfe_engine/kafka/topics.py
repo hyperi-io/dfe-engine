@@ -149,15 +149,6 @@ class TopicSpec:
     # dials existed already carries.
     config: dict[str, str] = field(default_factory=dict)
 
-    def to_dict(self) -> dict[str, Any]:
-        """The topic spec as a plain dict."""
-        return {
-            "name": self.name,
-            "partitions": self.partitions,
-            "replication_factor": self.replication_factor,
-            "config": dict(self.config),
-        }
-
 
 @dataclass
 class TopicEnsureResult:

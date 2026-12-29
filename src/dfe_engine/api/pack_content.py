@@ -24,7 +24,13 @@ from fastapi import Request
 from pydantic import ValidationError
 from scalo.api import ProblemError
 
-from dfe_engine.api.deps import refuse_unknown_orgs, registered_orgs, ttl_settings
+from dfe_engine.api.deps import (
+    get_hunt_config_registry_optional,
+    refuse_unknown_orgs,
+    registered_orgs,
+    ttl_settings,
+)
+from dfe_engine.api.feed_writes import refuse_unknown_type
 from dfe_engine.api.pack_apps import PackApps
 from dfe_engine.api.v1.hunts import (
     HuntCreateRequest,
@@ -35,6 +41,9 @@ from dfe_engine.api.v1.hunts import (
 from dfe_engine.api.v1.rules import RuleCreateRequest, checked_new_rule
 from dfe_engine.api.v1.sources import planned_source_schema
 from dfe_engine.clickhouse.quoting import plain_source_name
+from dfe_engine.feeds.models import Feed, RuleGroup
+from dfe_engine.feeds.reach import check_reach
+from dfe_engine.feeds.store import FEEDS, GROUPS, read
 from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitcrud.routing import WritePosture
@@ -42,10 +51,11 @@ from dfe_engine.gitcrud.staged import StagedCrud
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import strip_identity_fields_from_yaml
 from dfe_engine.hunts.rule_creation_service import service_from_settings
-from dfe_engine.hunts.rule_names import rule_entries
+from dfe_engine.hunts.rule_names import is_feed_rule, is_generated_hunt, rule_entries
 from dfe_engine.hunts.rule_registry import rule_to_yaml_dict
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.hyperdx.engine_sources import CONSOLE_SOURCES
+from dfe_engine.names import validate_feed_name
 from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.packs.change import ContentKind, ContentRefusedError, PackChangeError, Target
 from dfe_engine.packs.manifest import PackItem
@@ -69,7 +79,7 @@ HUNTS = "hunts"
 
 
 @contextmanager
-def _as_refusal(item: PackItem) -> Generator[None]:
+def _as_refusal(item: PackItem | Ref) -> Generator[None]:
     """Name the object in whatever the engine's own save refuses it with.
 
     Raises:
@@ -104,6 +114,9 @@ def _source_ref(reference: Any) -> set[Ref]:
 
 
 def _rule_sources(doc: Mapping[str, Any]) -> set[Ref]:
+    if is_feed_rule(doc):
+        # The pass takes these out once their source is gone, so none holds one back.
+        return set()
     return _source_ref(doc.get("source") or doc.get("source_table"))
 
 
@@ -156,7 +169,7 @@ class SourceContent:
             ):
                 planned_source_schema(item.name, self._registry, self._settings, source.current)
 
-    def reads(self, doc: Mapping[str, Any]) -> set[Ref]:
+    def reads(self, name: str, doc: Mapping[str, Any]) -> set[Ref]:
         """Return the sources that take records from this one, as deployed or as edited since."""
         found: set[Ref] = set()
         for version in _live_versions(doc):
@@ -167,12 +180,15 @@ class SourceContent:
                     found |= {(SOURCES, name) for name in pipeline.allowed_sources}
         return found
 
-    def follow(self, stored: dict[str, Any], was: Sequence[str], target: Target) -> dict[str, Any]:
+    def follow(
+        self, name: str, stored: dict[str, Any], was: Sequence[str], target: Target
+    ) -> dict[str, Any]:
         """Return *stored*, whose org a parameter sets, unless that is one the install drops.
 
         Raises:
             PackChangeError: It brings in the data of an org the install drops.
         """
+        del name
         dropped = set(was) - set(target.orgs)
         for version in _live_versions(stored):
             for pipeline in (version.fetcher, version.external, version.transform):
@@ -283,11 +299,13 @@ class RuleContent:
     def check(self, item: PackItem, doc: dict[str, Any]) -> None:
         """Do nothing: compiling a rule is what checks it."""
 
-    def reads(self, doc: Mapping[str, Any]) -> set[Ref]:
+    def reads(self, name: str, doc: Mapping[str, Any]) -> set[Ref]:
         """Return the source a rule names, or the one its table belongs to."""
         return _rule_sources(doc)
 
-    def follow(self, stored: dict[str, Any], was: Sequence[str], target: Target) -> dict[str, Any]:
+    def follow(
+        self, name: str, stored: dict[str, Any], was: Sequence[str], target: Target
+    ) -> dict[str, Any]:
         """Return *stored*: a rule names no org."""
         del was, target
         return stored
@@ -304,6 +322,14 @@ class _RuleDirectory(NamedTuple):
     """Rule files on disk, as the hunt checks ask a rule registry for them."""
 
     directory: Path
+
+
+def _moved(orgs: Sequence[str], was: Sequence[str], target: Target) -> list[str]:
+    """Return the orgs of an edited object without those dropped, and with those added."""
+    dropped, added = set(was) - set(target.orgs), set(target.orgs) - set(was)
+    kept = [org for org in orgs if org not in dropped]
+    moved = [*kept, *sorted(added - set(kept))]
+    return moved if moved or target.released else list(target.orgs)
 
 
 class HuntContent:
@@ -366,27 +392,121 @@ class HuntContent:
             found += [f"rule '{name}': {error.message}" for error in errors]
         return [problem for problem in found if problem]
 
-    def follow(self, stored: dict[str, Any], was: Sequence[str], target: Target) -> dict[str, Any]:
+    def follow(
+        self, name: str, stored: dict[str, Any], was: Sequence[str], target: Target
+    ) -> dict[str, Any]:
         """Return an edited hunt without the orgs the install dropped, and with those it added.
 
-        A hunt an operator narrowed to orgs that all go reads every org of the install.
+        A hunt an operator narrowed to orgs that all go reads every org of the install,
+        and none once the pack lets go of it.
         """
-        dropped, added = set(was) - set(target.orgs), set(target.orgs) - set(was)
-        if not dropped and not added:
+        del name
+        if set(was) == set(target.orgs):
             return stored
-        kept = [org for org in hunt_customers(stored) if org not in dropped]
-        customers = [*kept, *sorted(added - set(kept))] or list(target.orgs)
+        customers = _moved(hunt_customers(stored), was, target)
         ids = tenant_ids_by_org(customers, registered_orgs(self._request))
         return {**stored, "customers": customers, CUSTOMER_TENANT_IDS: ids}
 
-    def reads(self, doc: Mapping[str, Any]) -> set[Ref]:
-        """Return the rules a hunt runs and the source tables it names."""
+    def reads(self, name: str, doc: Mapping[str, Any]) -> set[Ref]:
+        """Return the rules a hunt runs and the source tables it names.
+
+        A generated hunt reads none, as the pass takes out of it what is gone.
+        """
+        if is_generated_hunt(name, doc):
+            return set()
         entries = rule_entries(doc.get("rules"))
         found: set[Ref] = {(RULES, entry["rule_name"]) for entry in entries}
         found |= _source_ref(doc.get("global_source_table_name"))
         for entry in entries:
             found |= _source_ref(entry.get("source_table_name"))
         return found
+
+
+class FeedContent:
+    """A pack's ``feeds/``."""
+
+    name = FEEDS
+    engine_paths = ()
+
+    def __init__(self, request: Request, settings: DFESettings) -> None:
+        self._request = request
+        self._settings = settings
+
+    def compile(
+        self, item: PackItem, stored: dict[str, Any] | None, target: Target
+    ) -> dict[str, Any]:
+        """Return the feed, which is the same for every org."""
+        del stored, target
+        with _as_refusal(item):
+            validate_feed_name(item.name)
+            feed = Feed.model_validate(dict(item.doc))
+            refuse_unknown_type(self._request, feed.type)
+            check_reach(feed, self._settings)
+        return feed.to_doc()
+
+    def check(self, item: PackItem, doc: dict[str, Any]) -> None:
+        """Nothing a feed names is elsewhere in the deploy repo."""
+
+    def reads(self, name: str, doc: Mapping[str, Any]) -> set[Ref]:
+        """Return nothing: a feed stands by itself."""
+        return set()
+
+    def follow(
+        self, name: str, stored: dict[str, Any], was: Sequence[str], target: Target
+    ) -> dict[str, Any]:
+        """Return *stored*, which names no org."""
+        return stored
+
+
+class RuleGroupContent:
+    """A pack's ``rule_groups/``."""
+
+    name = GROUPS
+    engine_paths = ()
+
+    def __init__(self, view: StagedCrud) -> None:
+        self._view = view
+
+    def compile(
+        self, item: PackItem, stored: dict[str, Any] | None, target: Target
+    ) -> dict[str, Any]:
+        """Return the group for the install's orgs."""
+        del stored
+        with _as_refusal(item):
+            validate_feed_name(item.name)
+            if "orgs" in item.doc:
+                raise ValueError("a pack's rule group takes its orgs from the install")
+            group = RuleGroup.model_validate({**item.doc, "orgs": list(target.orgs)})
+        return group.to_doc()
+
+    def check(self, item: PackItem, doc: dict[str, Any]) -> None:
+        """Check the group's feed is there once the change is made."""
+        with _as_refusal(item):
+            try:
+                read(self._view, FEEDS, doc["feed"], Feed)
+            except ResourceNotFoundError as exc:
+                raise ValueError(f"there is no feed {doc['feed']!r}") from exc
+
+    def reads(self, name: str, doc: Mapping[str, Any]) -> set[Ref]:
+        """Return the feed the group picks from."""
+        return {(FEEDS, str(doc.get("feed") or ""))}
+
+    def follow(
+        self, name: str, stored: dict[str, Any], was: Sequence[str], target: Target
+    ) -> dict[str, Any]:
+        """Return an edited group without the orgs the install dropped, and with those it added.
+
+        A group an operator narrowed to orgs that all go is for every org of the install,
+        and for none once the pack lets go of it.
+
+        Raises:
+            ContentRefusedError: It doesn't read as a group.
+        """
+        if set(was) == set(target.orgs):
+            return stored
+        with _as_refusal((GROUPS, name)):
+            group = RuleGroup.model_validate(stored)
+        return {**stored, "orgs": _moved(group.orgs, was, target)}
 
 
 def results_tables(
@@ -407,6 +527,24 @@ def results_tables(
             except STORED_YAML_ERRORS:
                 found[name] = None
     return found
+
+
+def follow_hunts(crud: GitCrud, settings: DFESettings, hunts: Iterable[str]) -> list[str]:
+    """Do for *hunts* committed past the API what a hunt's save does after its commit.
+
+    Returns:
+        One line for each hunt with a results table that has no tenant policy yet.
+    """
+    fence = service_from_settings(settings).fence_targets
+    left = []
+    for name, targets in results_tables(crud, settings, hunts).items():
+        if targets is None:
+            left.append(f"{HUNTS}/{name}: it can't be read")
+        elif not fence(targets):
+            left.append(f"{HUNTS}/{name}: its results table has no tenant policy yet")
+    if (registry := get_hunt_config_registry_optional()) is not None:
+        registry.committed_elsewhere()
+    return left
 
 
 def table_changes(crud: GitCrud, view: StagedCrud, source: str | None) -> bool:
@@ -484,6 +622,8 @@ def pack_content(request: Request, crud: GitCrud) -> PackContent:
             SourceContent(request, settings, view, made),
             RuleContent(settings, view, crud, made),
             HuntContent(request, settings, view, crud),
+            FeedContent(request, settings),
+            RuleGroupContent(view),
         ),
         PackApps(request, settings, view),
         getattr(request.app.state, "hyperdx_client", None) is not None,

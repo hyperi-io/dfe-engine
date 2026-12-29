@@ -21,6 +21,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from socketserver import ThreadingMixIn
+from types import SimpleNamespace
 from typing import Any
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
@@ -467,52 +468,41 @@ def test_a_callers_own_timeout_does_not_make_a_hard_failure_transient(
 
 
 def test_the_budget_bounds_a_call_to_a_silent_forge(
-    tmp_path: Path, no_proxy, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A retry waits only for what is left of the budget, so the budget ends the call.
 
-    With every retry waiting its full timeout, a forge that accepts and goes silent
-    cost two timeouts plus the budget. The bound is read off the timeout each attempt
-    is handed: the silent forge holds an attempt for at least that long, and elapsed
-    time would also count whatever the host stalled for.
+    The forge holds each attempt for the timeout it is handed. The clock moves only
+    with those waits and the back-off, so a busy host can't eat the budget.
     """
-    write_timeout, budget = 1.0, 0.5
-    bare, branch = _seed(tmp_path)
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(16)
-    try:
-        repo = _clone(
-            tmp_path,
-            bare,
-            branch,
-            f"http://127.0.0.1:{listener.getsockname()[1]}/deploy.git",
-            write=GitopsWriteSettings(
-                timeout_seconds=write_timeout,
-                wait_initial=0.05,
-                wait_max=0.1,
-                budget_seconds=budget,
-            ),
-        )
-        real_fetch = repo._fetch
-        handed: list[float] = []
+    repo = _faked_fetch_clone(tmp_path)
+    timeout_seconds, budget = repo._write.timeout_seconds, repo._write.budget_seconds
+    now = 100.0
+    handed: list[float] = []
 
-        def recording_fetch(errstream: Any, *, timeout: float) -> Any:
-            handed.append(timeout)
-            return real_fetch(errstream, timeout=timeout)
+    def wait(seconds: float) -> None:
+        nonlocal now
+        now += seconds
 
-        monkeypatch.setattr(repo, "_fetch", recording_fetch)
-        with pytest.raises(GitopsUnavailableError):
-            repo.publish({"x.yaml": "v: 1\n"}, message="silent forge")
-    finally:
-        listener.close()
+    def silent_fetch(_errstream: object, *, timeout: float) -> object:
+        handed.append(timeout)
+        wait(timeout)
+        raise TimeoutError("the forge never answered")
+
+    clock = SimpleNamespace(**{**vars(time), "monotonic": lambda: now})
+    monkeypatch.setattr(repo_module, "time", clock)
+    monkeypatch.setattr(repo._write_resilience, "_now", clock.monotonic)
+    monkeypatch.setattr(repo._write_resilience, "_sleep", wait)
+    monkeypatch.setattr(repo, "_fetch", silent_fetch)
+    with pytest.raises(GitopsUnavailableError):
+        repo.publish({"x.yaml": "v: 1\n"}, message="silent forge")
 
     first, *retries = handed
-    assert first == write_timeout
-    assert retries, "the first failure was not retried"
-    assert max(retries) <= budget, handed
-    # A retry lasts at least the shortest timeout, so the budget fits only so many.
-    assert len(retries) <= budget / repo_module._MIN_ATTEMPT_TIMEOUT_SECONDS, handed
+    assert first == timeout_seconds
+    assert len(retries) > 1, "the budget has room for a full retry and a capped one"
+    assert retries[-1] < timeout_seconds
+    shortest = repo_module._MIN_ATTEMPT_TIMEOUT_SECONDS
+    assert now - 100.0 - first == pytest.approx(budget, abs=shortest)
 
 
 @pytest.fixture

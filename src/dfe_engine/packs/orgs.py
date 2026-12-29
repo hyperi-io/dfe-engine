@@ -7,9 +7,14 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """An install record names its orgs, so a later org of the same name would be given its packs."""
 
+from collections.abc import Mapping
 from typing import Any
 
+from pydantic import ValidationError
+
 from dfe_engine.auth.audit import audit_resource_change
+from dfe_engine.feeds.models import RuleChoice, RuleGroup
+from dfe_engine.feeds.store import CHOICES, GROUPS
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitops.repo import GitopsUnavailableError
@@ -18,6 +23,7 @@ from dfe_engine.hunts.deploy_repo import read_mapping
 from dfe_engine.packs.record import (
     RECORD_CLASS,
     InstallRecord,
+    Ref,
     content_hash,
     read_object,
     scan_records,
@@ -28,7 +34,7 @@ _ENGINE_PATHS = (CUSTOMER_TENANT_IDS,)
 
 
 def remove_org_from_packs(*, actor: str, crud: GitCrud, org: str) -> list[str]:
-    """Take *org* off every install record that parses, and its hunts, as one commit to main.
+    """Take *org* off every install record that parses, and its objects, as one commit to main.
 
     A pack left with no org keeps its objects, and its next update has to name one. A hunt
     left with none runs nothing. The console takes the pack off the org's team on the next
@@ -64,22 +70,22 @@ def remove_org_from_packs(*, actor: str, crud: GitCrud, org: str) -> list[str]:
         with crud.reading():
             head = crud.head_revision()
             for name, record in scan_records(crud).good.items():
-                hunts = _hunts_without(crud, record, org)
-                if org not in record.orgs and not hunts:
+                changed = _objects_without(crud, record, org)
+                if org not in record.orgs and not changed:
                     continue
                 left[name] = record.model_copy(
                     update={
                         "orgs": tuple(o for o in record.orgs if o != org),
                         "objects": tuple(
-                            owned.model_copy(update={"hash": hunts[owned.id][1]})
-                            if owned.kind == _HUNTS and owned.id in hunts
+                            owned.model_copy(update={"hash": changed[owned.kind, owned.id][1]})
+                            if (owned.kind, owned.id) in changed
                             else owned
                             for owned in record.objects
                         ),
                     }
                 )
                 docs.append((RECORD_CLASS, name, left[name].to_doc()))
-                docs += [(_HUNTS, hunt, doc) for hunt, (doc, _) in hunts.items()]
+                docs += [(*ref, doc) for ref, (doc, _) in changed.items()]
         crud.put_many(docs, actor, message, base_revision=head)
         return left
 
@@ -90,35 +96,79 @@ def remove_org_from_packs(*, actor: str, crud: GitCrud, org: str) -> list[str]:
     return sorted(left)
 
 
-def _hunts_without(
-    crud: GitCrud, record: InstallRecord, org: str
-) -> dict[str, tuple[dict[str, Any], str]]:
-    """Return each of the pack's hunts naming *org* as it is without it, and the hash to record.
+def _hunt_without(doc: dict[str, Any], org: str) -> dict[str, Any] | None:
+    """Return a hunt without *org*, None where it doesn't name it."""
+    if org not in hunt_customers(doc):
+        return None
+    customers = [name for name in hunt_customers(doc) if name != org]
+    ids = doc.get(CUSTOMER_TENANT_IDS)
+    kept = {k: v for k, v in ids.items() if k != org} if isinstance(ids, dict) else {}
+    return {**doc, "customers": customers, CUSTOMER_TENANT_IDS: kept}
 
-    An edited hunt keeps the hash it had, so it still reads as edited.
+
+def _group_without(doc: dict[str, Any], org: str) -> dict[str, Any] | None:
+    """Return a rule group without *org*, None where it doesn't name it or isn't valid."""
+    try:
+        group = RuleGroup.model_validate(doc)
+    except ValidationError:
+        return None
+    return group.without_org(org).to_doc() if org in group.orgs else None
+
+
+# How each kind of object that names orgs loses one, and the dot-paths the engine writes.
+_WITHOUT = {_HUNTS: (_hunt_without, _ENGINE_PATHS), GROUPS: (_group_without, ())}
+
+
+def _objects_without(
+    crud: GitCrud, record: InstallRecord, org: str
+) -> dict[Ref, tuple[dict[str, Any], str]]:
+    """Return each of the pack's objects naming *org* as it is without it, and the hash to record.
+
+    An edited one keeps the hash it had, so it still reads as edited.
     """
-    found: dict[str, tuple[dict[str, Any], str]] = {}
+    found: dict[Ref, tuple[dict[str, Any], str]] = {}
     for owned in record.objects:
-        if owned.kind != _HUNTS:
+        if owned.kind not in _WITHOUT:
             continue
-        stored = read_object(crud, (_HUNTS, owned.id), _ENGINE_PATHS)
-        if stored is None or stored.doc is None or org not in hunt_customers(stored.doc):
+        without, paths = _WITHOUT[owned.kind]
+        ref = (owned.kind, owned.id)
+        stored = read_object(crud, ref, paths)
+        if stored is None or stored.doc is None or (doc := without(stored.doc, org)) is None:
             continue
-        customers = [name for name in hunt_customers(stored.doc) if name != org]
-        ids = stored.doc.get(CUSTOMER_TENANT_IDS)
-        kept = {k: v for k, v in ids.items() if k != org} if isinstance(ids, dict) else {}
-        doc = {**stored.doc, "customers": customers, CUSTOMER_TENANT_IDS: kept}
         edited = stored.hash != owned.hash
-        found[owned.id] = doc, owned.hash if edited else content_hash(doc, _ENGINE_PATHS)
+        found[ref] = doc, owned.hash if edited else content_hash(doc, paths)
     return found
 
 
+def _names_org(cls_name: str, doc: Mapping[str, Any], org: str) -> bool:
+    """Whether a pack's record, a rule group or a choice is for *org*."""
+    if cls_name != CHOICES:
+        return org in (doc.get("orgs") or [])
+    try:
+        choice = RuleChoice.model_validate(doc)
+    except ValidationError:
+        # The caller has seen the name in its text.
+        return True
+    return choice.without_org(org) != choice
+
+
 def reviews_naming(crud: GitCrud, org: str) -> list[str]:
-    """Return each review branch not yet merged that gives a pack to *org*.
+    """Return each review branch not yet merged that gives a pack, a rule group or a choice to *org*.
 
     Raises:
         GitopsRemoteError: The deploy repo's review branches could not be fetched.
     """
-    directory = crud.resource_class(RECORD_CLASS).directory
-    pending = crud.repo.review_branch_files(directory, holds=lambda _b, _f, read: org in read())
-    return sorted({f.branch for f in pending if org in (read_mapping(f.content).get("orgs") or [])})
+    heads = crud.repo.branch_heads()
+    return sorted(
+        {
+            file.branch
+            for cls_name in (RECORD_CLASS, GROUPS, CHOICES)
+            for file in crud.repo.review_branch_files(
+                crud.resource_class(cls_name).directory,
+                heads=heads,
+                holds=lambda _branch, _file, read: org in read(),
+                nested=cls_name == CHOICES,
+            )
+            if _names_org(cls_name, read_mapping(file.content), org)
+        }
+    )

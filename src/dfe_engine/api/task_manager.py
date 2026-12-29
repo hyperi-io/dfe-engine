@@ -213,6 +213,21 @@ class TaskManager:
         task = _Task(task_id, kind, _held(held_to))
         self._tasks[task_id] = task
 
+        def _cancelled() -> None:
+            task.status = TaskStatus.CANCELLED
+            task.message = "Cancelled"
+
+        def _ended() -> None:
+            task.completed_at = datetime.now(UTC).isoformat()
+            task._progress_event.set()
+            self._evict_completed()
+
+        def _ended_unstarted(run: asyncio.Task[None]) -> None:
+            # Cancelled before its first step, _run never runs to end the task itself.
+            if run.cancelled():
+                _cancelled()
+                _ended()
+
         async def _run() -> None:
             task.status = TaskStatus.RUNNING
             task.started_at = datetime.now(UTC).isoformat()
@@ -224,19 +239,17 @@ class TaskManager:
                 task.result = result
                 task.message = "Completed"
             except asyncio.CancelledError:
-                task.status = TaskStatus.CANCELLED
-                task.message = "Cancelled"
+                _cancelled()
             except Exception as exc:
                 logger.warning("background task failed", task_id=task.id, kind=kind, error=str(exc))
                 task.status = TaskStatus.FAILED
                 task.error = str(exc) if isinstance(exc, reportable) else TASK_FAILED_MESSAGE
                 task.message = f"Failed: {task.error}"
             finally:
-                task.completed_at = datetime.now(UTC).isoformat()
-                task._progress_event.set()
-                self._evict_completed()
+                _ended()
 
         task.asyncio_task = asyncio.get_running_loop().create_task(_run())
+        task.asyncio_task.add_done_callback(_ended_unstarted)
         return task.to_info()
 
     def get(self, task_id: str, *, reader_orgs: Iterable[str] | None = None) -> TaskInfo | None:
@@ -297,7 +310,7 @@ class TaskManager:
     async def await_terminal(self, task_id: str, wait: float) -> TaskInfo | None:
         """Block until the task is terminal or ``wait`` seconds elapse.
 
-        The submit -> poll convenience the synchronous API paths share (sigma sync,
+        The submit -> poll convenience the synchronous API paths share (synthetic data,
         sampler): returns the task's TaskInfo - terminal if it settled within the
         window, else the latest in-flight snapshot - or None for an unknown id.
         Waits on the task's own progress SIGNAL, not a poll timer (readiness-signal,

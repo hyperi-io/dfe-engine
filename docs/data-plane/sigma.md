@@ -1,24 +1,17 @@
 <!--
   Project:      dfe-engine
   File:         docs/data-plane/sigma.md
-  Purpose:      Sigma rule-provider pipeline - feeds, catalogue, propagation, views
+  Purpose:      Rule feeds and rule groups, with Sigma as the shipped feed type
   Language:     Markdown
   License:      BUSL-1.1
   Copyright:    (c) 2026 HYPERI PTY LIMITED
 -->
 
-# Sigma detection pipeline
+# Rule feeds and rule groups
 
-Sigma is a beta, held back until it is tested from feed to detection. It is off by default behind `sigma.enabled` (`DFE_ENGINE_SIGMA_ENABLED=true`), and while it is off every path under `/api/v1/sigma` answers 404. The work to finish it is tracked in <https://github.com/hyperi-io/dfe-engine/issues/887>.
+A feed brings in rules from outside the deployment, and a group says which of them run for which orgs. The engine fetches each feed, writes the rules this deployment's sources can answer, and tries each on past events without alerting. Quiet rules are turned on, and noisy ones wait for a person.
 
-What works today is the source mapping. A `sigma` entry in a source's `views` is a field-map view, and it deploys whether the flag is on or off. The console does not offer Sigma for a new view, and an existing view keeps it. The rest of the pipeline sits behind the flag, works through the API only with no console flow, and has not yet run from feed to detection.
-
-The design turns community and commercial Sigma rules into DFE detections. External
-feeds are pulled into an operator-curated catalogue. The operator SELECTS the
-rules they want. Propagation then generates a DFE detection rule for each selected rule and each
-source it matches and binds each rule into that source's one hunt, running
-against the source's own table. Everything is stored in the deploy repo via gitcrud, so
-every change is one attributed commit (survivable + audited).
+One feed type ships, `sigma`. A default install has no feeds, groups or generated rules. The work runs through the API and the `dfe` CLI, and the console has no page for it.
 
 ```mermaid
 ---
@@ -73,25 +66,19 @@ config:
     .ext .label-icon{color:#64748B}
 ---
 flowchart LR
-  accTitle: L4 Detail -- Sigma collection and selection
-  accDescr: Providers pull rules from SigmaHQ git, a local directory and the Valhalla API, normalise them and upsert them into the catalogue. The operator selects rules from the catalogue.
+  accTitle: L4 Detail -- from a rule feed to a running hunt
+  accDescr: A fetch writes a feed's files into the catalogue. The pass reads the catalogue with the groups and choices and writes the rules and one hunt a source, which the hunt runner runs.
 
-  subgraph COLLECT["Collect"]
-    GIT[("<b>SigmaHQ git</b>")]
-    LOCAL[("<b>local dir</b>")]
-    VAL[("<b>Valhalla API</b>")]
-    P["<b>providers</b>"]
-  end
-  CAT[("<b>catalogue</b><br/><span>id-keyed gitcrud</span>")]
-  SEL["<b>selection</b>"]
-  GIT --> P
-  LOCAL --> P
-  VAL --> P
-  P -->|normalise + upsert| CAT
-  CAT -->|operator selects| SEL
-  class GIT,VAL ext
-  class LOCAL,CAT store
-  class P,SEL part
+  UP[("<b>feed source</b>")]
+  CAT[("<b>catalogue</b>")]
+  OUT[("<b>rules and hunts</b>")]
+  HR["<b>hunt runner</b>"]
+  UP -->|fetch| CAT
+  CAT -->|pass| OUT
+  OUT --> HR
+  class UP ext
+  class CAT,OUT store
+  class HR part
   %% merrow:begin
   classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
   classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
@@ -104,172 +91,176 @@ flowchart LR
   classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
   classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
   classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style COLLECT fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
   %% merrow:end
 ```
 
-*Figure 1. L4 Detail -- Sigma collection and selection. The SigmaHQ git and Valhalla API boxes are outside DFE.* Up: [Data plane](README.md).
+*Figure 1. L4 Detail -- from a rule feed to a running hunt.* Up: [Data plane](README.md).
 
-```mermaid
----
-config:
-  theme: base
-  look: neo
-  fontFamily: Inter, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif
-  flowchart:
-    curve: linear
-    nodeSpacing: 40
-    rankSpacing: 64
-    padding: 18
-    wrappingWidth: 280
-    htmlLabels: true
-  elk:
-    preset: modelOrder
-    nodePlacementStrategy: BRANDES_KOEPF
-    nodePlacementAlignment: BALANCED
-  themeVariables:
-    fontSize: 15px
-    lineColor: "#64748B"
-    primaryTextColor: "#0F172A"
-    nodeBorder: "#334155"
-    clusterBorder: "#0072B2"
-    edgeLabelBackground: "#FFFFFF"
-  themeCSS: >-
-    p{margin:0}
-    .node[data-look] rect,.node[data-look] path,.node[data-look] polygon,.node[data-look] .outer-path{filter:drop-shadow(0 1px 2px rgba(15,23,42,.10)) drop-shadow(0 6px 14px rgba(15,23,42,.10))}
-    .node rect{rx:10px;ry:10px}
-    .cluster rect{rx:16px;ry:16px}
-    .node .label div{min-width:150px}
-    .node.decision .label div{min-width:0}
-    .cluster[data-look] rect{filter:none}
-    .nodeLabel{line-height:1.35}
-    .nodeLabel b{font-weight:600;font-size:15px;letter-spacing:-0.01em}
-    .nodeLabel span{font-size:12.5px;font-weight:400;color:#334155}
-    .cluster-label span.nodeLabel{display:inline-block;background:#FFFFFF;color:#0B2A3F;border:1.5px solid #0072B2;border-radius:999px;padding:2px 12px;font-size:11.5px;font-weight:700;letter-spacing:.09em;text-transform:uppercase}
-    .flowchart-link{stroke-width:1.75px}
-    .labelBkg{background:transparent!important}
-    span.edgeLabel{display:inline-block;background:#FFFFFF!important;color:#1E293B;border:1px solid #94A3B8;border-radius:999px;padding:2px 10px;font-size:12px;font-weight:500}
-    span.edgeLabel p{background:transparent!important}
-    span.edgeLabel:empty{display:none}
-    .label-icon{width:20px;height:20px;vertical-align:-4px;margin-right:6px}
-    .icon-shape path[stroke-width="0"][fill="none"]{fill:#FFFFFF;stroke:#FFFFFF;stroke-width:12px;stroke-linejoin:round}
-    .icon-shape p{background:transparent!important;color:#0F172A}
-    .ingest .label-icon{color:#0E8A7D}
-    .xform .label-icon{color:#7B4FB0}
-    .load .label-icon{color:#0072B2}
-    .bus .label-icon{color:#A8517F}
-    .store .label-icon{color:#00785A}
-    .ui .label-icon{color:#D9480F}
-    .ext .label-icon{color:#64748B}
----
-flowchart LR
-  accTitle: L4 Detail -- Sigma propagation and run
-  accDescr: Propagation generates a DFE rule for each selected rule and each source it matches, and binds the rule into that source's one Sigma hunt. The hunt runner runs it against the source's table.
+## The files
 
-  SEL["<b>selection</b>"]
-  RULES["<b>DFE rules + hunts</b>"]
-  subgraph RUN["Run"]
-    HR["<b>hunt runner</b>"]
-    SRC[("<b>source table</b>")]
-  end
-  SEL -->|propagate| RULES
-  RULES --> HR
-  HR --> SRC
-  class SRC store
-  class SEL,RULES,HR part
-  %% merrow:begin
-  classDef ingest fill:#FFFFFF,stroke:#0E8A7D,stroke-width:3px,color:#0F172A
-  classDef xform fill:#FFFFFF,stroke:#7B4FB0,stroke-width:3px,color:#0F172A
-  classDef load fill:#FFFFFF,stroke:#0072B2,stroke-width:3px,color:#0F172A
-  classDef bus fill:#FFFFFF,stroke:#A8517F,stroke-width:3px,color:#0F172A
-  classDef store fill:#FFFFFF,stroke:#00785A,stroke-width:3px,color:#0F172A
-  classDef ui fill:#FFFFFF,stroke:#D9480F,stroke-width:3px,color:#0F172A
-  classDef ext fill:#F4F6F8,stroke:#94A3B8,stroke-width:1.5px,stroke-dasharray:5 4,color:#0F172A
-  classDef decision fill:#FFFFFF,stroke:#9A6700,stroke-width:3px,color:#0F172A
-  classDef error fill:#FFFFFF,stroke:#C2410C,stroke-width:3px,color:#0F172A
-  classDef control fill:#FFFFFF,stroke:#334155,stroke-width:3px,color:#0F172A
-  classDef part fill:#FFFFFF,stroke:#94A3B8,stroke-width:1.5px,color:#0F172A
-  style RUN fill:none,stroke:#0072B2,stroke-width:1.5px,stroke-dasharray:6 4
-  %% merrow:end
+Everything is a file in the deploy repo. People and packs write the inputs, which are reviewed like any other file where the deployment reviews writes.
+
+| File | Holds | Written by |
+|---|---|---|
+| `feeds/<name>.yaml` | `type`, `from` (`git`, `files`, `valhalla`), `location`, `branch`, `subdir`, `secret_path`, `every`, `enabled`, `trial` | a person or a pack |
+| `rule_groups/<name>.yaml` | `feed`, `match`, `include`, `exclude`, `orgs` | a person or a pack |
+| `rule_choices/<feed>/<id>.yaml` | where a person overrules the engine | a person |
+| `catalogue/<feed>/<id>.yaml` | one item as fetched | the fetch |
+| `rules/<source>_<id>_<hash>.yaml` | one generated rule | the pass |
+| `hunts/feeds_<source>.yaml` | the source's generated hunt | the pass |
+
+The pass writes rules and hunts to main, also where writes are reviewed, because it works them out from what a merged review changed.
+
+## Set one up
+
+A feed that reads SigmaHQ's rules daily:
+
+```http
+PUT /api/v1/feeds/sigmahq
+If-None-Match: *
+
+{"type": "sigma", "from": "git", "location": "https://github.com/SigmaHQ/sigma", "branch": "master", "subdir": "rules"}
 ```
 
-*Figure 2. L4 Detail -- Sigma propagation and run.* Up: [Data plane](README.md).
+A group that runs its high and critical Windows rules for two orgs:
 
-## Providers - pull external feeds
+```http
+PUT /api/v1/rule-groups/windows
+If-None-Match: *
 
-A provider fetches Sigma rules from an external feed and normalises each via
-pySigma into a `SigmaRuleDoc` (a mandatory UUID `id` plus `modified`/`date` change
-signals, tagged with a provenance `origin`). Three kinds are built, and each works through the API with `sigma.enabled` on. The console has no page for providers or their sync status yet.
+{"feed": "sigmahq", "match": {"product": ["windows"], "level": ["high", "critical"]}, "orgs": ["acme", "beta"]}
+```
 
-| Kind | Source | Auth |
-| --- | --- | --- |
-| `git_repo` | any git repo of `*.yml`, cloned via dulwich | git token via the scalo.secrets |
-| `local_files` | a directory of `*.yml/*.yaml` under the config dir | - |
-| `valhalla` | the Nextron Valhalla JSON feed | api key via the secrets store |
+`POST /api/v1/rule-groups/preview` lists the items a group asks for and writes nothing. `POST /api/v1/feeds/sigmahq/sync` fetches a feed before it is due.
 
-The default `git_repo` is `github.com/SigmaHQ/sigma`.
+`match` names labels and the values that will do. A Sigma item has `product`, `category`, `service`, `level` and `status`. An empty `match` takes every item, and none takes only what `include` names.
 
-A provider config holds only a secret PATH, never a value. Reach is confined at
-register time (`_validate_provider_reach`): a `local_files` directory must resolve
-under the config dir. A `git_repo` url / `valhalla` base_url must be http(s), must
-not target a loopback/link-local host (the `169.254.169.254` metadata endpoint is
-link-local), and - when `DFE_ENGINE_SIGMA_ALLOWED_HOSTS` is set - must be allow-listed.
-A `git_repo` subdir must be a relative path with no `..` (422 `path_escape`), and a
-sync reads no file outside the clone and follows no symlink.
+A `files` feed reads a directory under the engine's config directory. A `git` or `valhalla` location is http or https, never a loopback or link-local host, and in `feeds.allowed_hosts` where that is set. A token or API key is named by `secret_path`, under `feeds/` in the secret store. A location holds no user or password. A redirect is followed to the same host alone.
 
-## Catalogue + selection
+`every` is how often a feed is fetched, which is at least every 366 days.
 
-`sync_provider` fetches a provider and UPSERTs its docs by `id` into the id-keyed
-gitcrud catalogue (`catalog.py`). The upsert is idempotent and local-edit
-preserving: an operator can edit a catalogued rule and a later re-sync keeps that
-edit (via `deep_merge`, where the operator's lists replace upstream's), reporting drift when the upstream
-changed. The operator then SELECTS the rules to activate. Selection is its own
-gitcrud object.
+## The fetch
 
-Writing a new rule is not built. `PUT /api/v1/sigma/catalogue/{rule_id}` edits a rule already in the catalogue and answers 404 for a new id, and the console has no catalogue browser or rule editor.
+A fetch reads the whole feed or nothing, and commits the difference from the catalogue as one change.
 
-## Propagation - selection to live detections
+- Where writes are reviewed, that change is one pull request. The next fetch waits until its branch is merged or deleted, and the feed shows the branch. To turn a fetch down, close its pull request and delete its branch.
+- An item goes when its id has left the feed or upstream has retired it (`deprecated` or `unsupported`). An item with a person's edit stays.
+- A file that can't be read is named in the feed's `problems`, and its items stay.
+- Two files that give one id different texts are both named, and the item stays as it was.
+- A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. Sync again with the `stops_hash` you were shown.
+- A feed with `enabled: false` isn't fetched, and its rules run on.
 
-`SigmaPropagator.propagate()` walks the selection and, for each selected rule,
-generates a DFE detection `Rule` (the Sigma detection converted to a ClickHouse
-WHERE over the source's table) plus a per-source hunt. The
-generated rule carries a `sigma_rule_id` back-reference and a `sigma_provenance`
-marker (the upstream change signal + a hash of the generated WHERE) so drift and
-hand-edits are detected. Deselecting a rule leaves its binding STALE until pruned.
-`bound_condition` holds the WHERE as data, each test with the column it reads, and
-the hunt runner runs [many rules in one statement](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches)
-from it until someone edits it or the WHERE. `origin` holds the rule's author and tags, which each detection carries
-as `rule_author` and `rule_tags`, and an edit through the API keeps both.
+Each fetch is bounded:
 
-Propagation runs through the API only. There is no console flow for it.
+| Bound | Value |
+|---|---|
+| Bytes received, inflated or read | `feeds.max_bytes`, 256 MiB |
+| Files and directories | `feeds.max_files`, 20,000 |
+| One file | 1 MiB, else it is skipped and named |
+| One git object | an eighth of `feeds.max_bytes` |
+| Values in one YAML file | 200,000, nested at most 50 deep |
+| Items in a catalogue | 20,000 |
+| One whole fetch | `feeds.fetch_seconds`, 900 s |
 
-pySigma parses the rule, and `condition.py` takes each test while its value is still typed. `plain_sql.py` writes the ClickHouse condition. Each test is true or false on every event, never NULL.
+A git feed takes the branch tip without its history and keeps no clone. Valhalla is asked for an uncompressed answer, and a compressed one fails the fetch.
+
+## The pass
+
+The pass turns the inputs on main into the generated rules and hunts. It runs at start, when an input changes and every `feeds.pass_seconds`, under one lease for all replicas.
+
+- An item a group asks for is bound to each source. It becomes a condition, waits (no source can run it yet) or is rejected.
+- A new rule is tried for each org, and runs for the orgs where it is quiet.
+- A new version of a running rule replaces it where no org gets noisier than it accepts, and otherwise waits.
+- A rule whose running version lost a column it reads is replaced at once, and tried again.
+- A file it can't read stops the pass or its source and is named in the log. What runs keeps running.
+
+A source gets rules when it is enabled, has its own table and has a schema. `sources_without_rules` on a feed lists the others with the reason.
+
+## The trial
+
+A trial counts a rule's matches in each of the last `trial.days` days, per `_org_id`, and writes no detection. An org is held when any of its ids matched more than `trial.max_a_day` in a day.
+
+An org is ready once the source holds an event of its that loaded a day ago. `trial.days: 0` turns every rule on untried.
+
+A trial reads as the hunt runner's user [under the rule role](../control-plane/rbac-clickhouse.md#a-hunt-rule-runs-under-the-same-policies), so row policies hold it to the org. A table with no tenant policy yet keeps its orgs waiting.
+
+Trials run one statement at a time on half the cores, within `feeds.trial_memory_bytes` and `feeds.trial_seconds`.
+
+## The generated hunt
+
+A source has one generated hunt, `feeds_<source>`. A rule runs in it for an org when any group asks for that, so two groups that overlap change nothing.
+
+```yaml
+org_lists: {a: [acme, beta]}
+rules:
+  - {rule_name: wef_0f3a_1b2c3d, orgs: a, held: {beta: {matches: 4210}}}
+```
+
+`orgs` names the orgs the rule was tried for, and `held` those that don't run it. The hunt's cron, destinations and `enabled` are yours, and the hunt API takes changes to those alone. A hand-written hunt can't name a generated rule, so copy the rule first. The runner reads many rules [in one statement](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches).
+
+Each detection carries the rule's author and tags as `rule_author` and `rule_tags`.
+
+## Overrule the engine
+
+`GET /api/v1/rule-decisions` lists what isn't running as asked, with its `state`:
+
+| State | Meaning |
+|---|---|
+| `noisy` | the org's matches are over its limit |
+| `unmeasured` | the trial failed, and is tried again daily |
+| `version_waiting` | a newer version is noisier than the running one |
+| `waiting` | no source can run it yet, or the org has no events a day old |
+| `rejected` | the text can't run here |
+| `name_taken` | a file the engine didn't write has the rule's name |
+
+A choice, at `PUT /api/v1/feeds/{feed}/items/{item}/choice`, changes that:
+
+```json
+{"sources": {"wef": {"acme": {"limit": 5000}, "beta": {"stop": true}}}}
+```
+
+`limit` accepts up to that many matches a day in place of the feed's, and `stop` holds the rule. `off: true` runs the item nowhere, and `edit` runs your own text in place of upstream's.
+
+## Remove things
+
+Deleting an org takes it off every group, choice and generated hunt. A generated hunt never blocks removing a source, an org or a pack. A feed a group names can't be removed.
+
+## Limits
+
+- A trial judges the events there are. A rule for events an org starts sending later is bounded by the runner's cap alone.
+- Generated rules share one schedule a source. One that is turned on may alert on the end of its trial window.
+- What matched during the trial isn't alerted.
+- One rule in two feeds runs twice.
+- Correlation rules are rejected.
+- Sigma filters aren't supported.
+- A new tenant id of an org takes the org's rules at once.
+- A lowered limit counts from the rule's next trial.
+
+## Sigma: which sources take a rule
+
+A rule goes to the sources whose `sigma` view names its product. A rule with no product goes to the sources that declare its category or service, or have their own entry for it. A declared `category` or `service` narrows what a source takes.
+
+pySigma parses the rule, and the condition is written for ClickHouse with each test true or false on every event, never NULL.
 
 - A test for an empty value (`field: ''`) also matches an event without the field, because ingest may drop an empty value. Where the source has no such field at all, the test matches nothing. Under `not` it matches only an event that holds a value.
-- Text matches whatever its case, as Sigma says, unless the rule uses `|cased`. `|re` keeps the pattern's own case rules.
+- Text matches whatever its case, unless the rule uses `|cased`. `|re` keeps the pattern's own case rules.
 - A column of any type is compared as text, so `EventID: 4688` finds a number or a string. `|gt` and `|lt` read the text as a number, and one that isn't a number matches nothing.
 - A list column passes a test when any one of its values does.
-- A list inside `_json` is compared as one text, `['a','b']`. `|contains` finds a value in it, unless the value holds a backslash or a quote, which that text escapes. A whole-value test doesn't find one.
+- A list inside `_json` is compared as one text, `['a','b']`. `|contains` finds a value in it unless the value holds a backslash or a quote. A whole-value test doesn't find one.
 - `|cidr` finds an IPv4 address in an IPv4, IPv6 or text column.
 
-A field the source doesn't have reads as absent, and the binding lists it in `missing_fields`, as it does a field of a log source alternative left out for it. A `_json` path is never listed, because only an event can say whether it's there. These go in the report as `failed`, with the source:
+A rule a source can't run is `waiting` or `rejected`, with the reason:
 
-- A rule that matches nothing, or everything, once its missing fields are gone.
-- A rule that would match more without a field, such as one it leaves events out by (`selection and not filter`).
-- A rule with a longer condition than a hunt can run.
-- A source with no table of its own, because it names no schema or its events land in a shared table.
-- A rule whose product the source's naming standard has no renaming for.
-- A correlation rule, which is a whole query and not a condition.
-- A keyword rule (`- needle`), because no column holds the whole event as text.
-- A rule whose log source the source can't tell apart. The error ends with the rule's `definition` where it has one, such as an audit setting it needs.
-
-A rule goes to the sources whose `sigma` view names its product. A rule with no product goes to the sources that declare its category or service, or have their own entry for it. A rule no source takes is listed in `skipped_no_source` with its log source.
-
-A binding the run didn't bind, such as one whose rule now fails, keeps running as it was. The report lists it in `stale_bindings` with the reason, and deleting it stops it.
+- the source lacks a field the rule can't do without
+- without a field the source lacks, the rule would match nothing, everything or more
+- the rule is longer than a hunt can run
+- the source's naming standard has no renaming for the rule's product
+- the rule is a keyword rule (`- needle`), and no column holds the whole event as text
+- the source can't tell the rule's log source apart
 
 ## Which events a log source means
 
-A rule's `logsource` names a `category`, a `service` or both. The standard's default field map says which events each one means (`log_sources`), and propagation ANDs that test into the rule. A source's `sigma` view adds or replaces entries:
+A rule's `logsource` names a `category`, a `service` or both. The standard's default field map says which events each one means (`log_sources`), and the engine ANDs that test into the rule. A source's `sigma` view adds or replaces entries:
 
 ```yaml
 views:
@@ -285,7 +276,7 @@ views:
 
 The source's entries win for every facet they cover. A rule naming both takes the source's entry for the pair, else each facet from the source where it has one and from the standard where it doesn't, else the standard's pair, else its two single entries.
 
-A rule is rejected when there is no entry, or when the source lacks a field in every alternative of one. A field that resolves only to a path inside `_json` counts as there, because only an event can say. A log source test the pySigma mapping adds is left out, because the entries replace it. The `ecs` and `sigma` maps list entries and `cim` lists none.
+A rule waits on a source with no entry for it, or one lacking a field in every alternative of an entry. A field that resolves only to a path inside `_json` counts as there, because only an event can say. A log source test the pySigma mapping adds is left out, because the entries replace it. The `ecs` and `sigma` maps list entries and `cim` lists none.
 
 ## Which field a rule reads
 
@@ -316,17 +307,19 @@ sit over the Sigma field maps, and each field reads a column or a path inside
 
 dfe-schemas ships a default Sigma map, `registries/field-maps/sigma/_default.yaml`. It maps the Sigma names of Windows, macOS, Zeek and Kubernetes events to ECS columns, from the pySigma ECS pipelines. A field with an ECS column that depends on the rule's logsource (`CommandLine`, `User`, `OriginalFileName`) has no default there, so a source maps it.
 
-## API + RBAC
+## API and permissions
 
-The `/api/v1/sigma` router exposes provider CRUD + sync, catalogue browse/edit/
-adopt, selection, field mappings, and propagate + bindings.
-Reads need `sigma:read`, mutations `sigma:write`, and the URL/path-accepting
-provider register/update/delete need `sigma:admin` (admin-only via the `*`
-wildcard - the SSRF/path-reach surface). See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
+| Path | Permission |
+|---|---|
+| `/api/v1/feeds`, items, choices and sync | `feeds:read`, `feeds:write` |
+| `/api/v1/rule-groups` and `/preview` | `rule_groups:read`, `rule_groups:write` |
+| `/api/v1/rule-decisions` | `rule_groups:read` |
+
+Feeds are for `admin`. `data_analyst` writes rule groups. A caller bound to orgs sees the decisions of their own. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
 
 ## Query cost attribution + the cost leaderboard
 
-This section and the next are not part of Sigma, and they work with `sigma.enabled` off.
+This section and the next are not part of rule feeds.
 
 Every ClickHouse query the engine issues carries a JSON `DfeQueryTags` `log_comment`
 (service / feature / tenant / kind / id), stamped by the `ClickHouseClientWrapper`

@@ -177,6 +177,7 @@ _AUTHOR = ["governance:write", "helmvars:write", "hunt:write", "rule:write", "so
 _CHANGES = {
     ("hunts", "beacon", "cron"): ("5 * * * *", "* * * * *"),
     ("rules", "certutil", "description"): ("new text", "stored text"),
+    ("rules", "counted", "next.counts.test_org_2"): (7, 5),
     ("infravars", "kafka", "kafka.replicas"): (7, 5),
     ("sources", "other-fetch", "description"): ("new text", "other text"),
 }
@@ -187,6 +188,8 @@ def dialled(deploy):
     """The deploy repo with a stored value behind each change of ``_CHANGES``."""
     rule = {"rule_id": "certutil", "name": "certutil", "where_clause": "a = 1"}
     deploy.put("rules", "certutil", rule | {"description": "stored text"}, actor="a")
+    counted = {"rule_id": "counted", "name": "counted", "next": {"counts": {_OTHER: 5}}}
+    deploy.put("rules", "counted", rule | counted, actor="a")
     aliased = {"rule_id": "aliased", "where_clause": "a = 1 AS stored_alias"}
     deploy.put("rules", "aliased", rule | aliased, actor="a")
     hunt = deploy.get("hunts", "beacon")
@@ -219,14 +222,14 @@ def _dial(changes) -> dict:
     ("grants", "scoped", "shown"),
     [
         pytest.param([], False, set(), id="no-reads"),
-        pytest.param(["rule:read"], False, {"rules"}, id="one-class"),
+        pytest.param(["rule:read"], False, {"certutil", "counted"}, id="one-class"),
         pytest.param(
-            [*_READS, "helmvars:read"], True, {"rules", "infravars"}, id="held-to-another-org"
+            [*_READS, "helmvars:read"], True, {"certutil", "kafka"}, id="held-to-another-org"
         ),
         pytest.param(
             [*_READS, "helmvars:read"],
             False,
-            {"hunts", "rules", "infravars", "sources"},
+            {"beacon", "certutil", "counted", "kafka", "other-fetch"},
             id="across-orgs",
         ),
     ],
@@ -246,9 +249,19 @@ def test_an_action_diff_shows_what_the_caller_may_read(
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert {(d["cls"], d["name"], d["path"]): (d["new"], d["old"]) for d in body["diff"]} == {
-        key: values for key, values in _CHANGES.items() if key[0] in shown
+        key: values for key, values in _CHANGES.items() if key[1] in shown
     }
-    assert body["not_shown"] == [f"{cls}/{name}" for cls, name, _ in _CHANGES if cls not in shown]
+    assert body["not_shown"] == [f"{cls}/{name}" for cls, name, _ in _CHANGES if name not in shown]
+
+
+@pytest.mark.parametrize(
+    ("scoped", "figures"), [(True, set()), (False, {"next.counts.test_org_2"})]
+)
+def test_a_rules_waiting_figures_open_to_a_reader_across_orgs(dialled, caller, scoped, figures):
+    resp = caller(scoped=scoped).get(f"{CLASSES}/rules/resources/counted/vars")
+
+    paths = {row["path"] for row in resp.json()["items"]}
+    assert paths == {"rule_id", "name", "where_clause", *figures}
 
 
 # Changes refused for what is stored, each with text only its document holds.
@@ -321,3 +334,17 @@ def test_a_validate_without_the_write_grant_tells_nothing_of_the_document(dialle
 
     assert answers[0] == answers[1]
     assert answers[0]["valid"] is False
+
+
+@pytest.mark.parametrize(
+    ("cls", "status", "code"),
+    [("catalogue", 200, None), ("hunts", 400, "invalid_name")],
+)
+def test_a_nested_name_is_read_where_its_class_nests(
+    deploy, client, admin_headers, cls, status, code
+):
+    deploy.put("catalogue", "core/one", {"id": "one", "body": "b", "path": "p"}, actor="a")
+
+    resp = client.get(f"{CLASSES}/{cls}/resources/core/one/vars", headers=admin_headers)
+
+    assert (resp.status_code, resp.json().get("code")) == (status, code), resp.text

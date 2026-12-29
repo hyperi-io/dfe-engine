@@ -220,6 +220,18 @@ class TestList:
         registry.save_source(_make_source("broken", match_value="mended"))
         assert registry.get_source("broken").enabled
 
+    def test_a_file_that_declares_another_source_is_not_read_as_either(
+        self, registry: SourceRegistry, sources_dir
+    ):
+        registry.save_source(_make_source("filebeat", match_value="filebeat"))
+        text = (sources_dir / "filebeat.yaml").read_text(encoding="utf-8")
+        (sources_dir / "copied.yaml").write_text(text, encoding="utf-8")
+        registry._require_store()._refresh_all()
+
+        with pytest.raises(SourceUnreadableError, match=r"'copied' can't be read: .*'filebeat'"):
+            registry.get_source("copied")
+        assert [s.source for s in registry.get_all_sources()] == ["filebeat"]
+
     def test_get_all_sources(self, registry: SourceRegistry):
         registry.save_source(_make_source("a", match_value="a"))
         registry.save_source(_make_source("b", match_value="b"))

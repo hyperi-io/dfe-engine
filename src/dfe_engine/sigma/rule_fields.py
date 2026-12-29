@@ -21,7 +21,7 @@ A standard refuses a value its events lose. A field the source maps itself is st
 for one, unless its column is where the standard's field map puts the field.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaLogSource
@@ -100,6 +100,8 @@ class RuleFields:
             places: Where the standard's map puts its fields, where *mapped* also holds
                 the source's own.
         """
+        # The table column behind each way a field has been read, by its SQL.
+        self._reads: dict[str, str] = {}
         self._table = table
         self._standard = standard
         self._steps = steps
@@ -108,6 +110,10 @@ class RuleFields:
         self._log_sources = log_sources
         self._places = mapped if places is None else places
         self._names: dict[tuple[str | None, ...], dict[str, list[str]]] = {}
+
+    def columns_behind(self, texts: Iterable[str]) -> frozenset[str]:
+        """Return the table columns that the fields read as *texts* come from."""
+        return frozenset(self._reads[text] for text in texts)
 
     def renaming(self, logsource: SigmaLogSource) -> ProcessingPipeline:
         """Return the renaming for the rules of one log source.
@@ -228,9 +234,15 @@ class RuleFields:
 
     def _column(self, name: str, position: int | None) -> Column | None:
         found = text_column(name, self._table[name])
-        return found if position is None else _item(found, position)
+        if position is not None:
+            found = _item(found, position)
+        if found is not None:
+            self._reads[found.text] = name
+        return found
 
     def _inside(self, path: str) -> Column | None:
         if JSON_COLUMN not in self._table:
             return None
-        return Column(json_text(path), missing=json_missing(path))
+        found = Column(json_text(path), missing=json_missing(path))
+        self._reads[found.text] = JSON_COLUMN
+        return found

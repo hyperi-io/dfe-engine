@@ -30,6 +30,7 @@ from sigma.rule import SigmaRule
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.fieldmap.remap_view import build_source_view_ddl
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
+from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import current_fire
@@ -37,13 +38,8 @@ from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.sigma.batch_sql import write_batches
 from dfe_engine.sigma.condition import rule_condition
+from dfe_engine.sigma.convert import Converted, bind_rule, convert_detection_to_where
 from dfe_engine.sigma.nodes import AllOf
-from dfe_engine.sigma.propagation import (
-    Converted,
-    bind_rule,
-    build_binding_rule,
-    convert_detection_to_where,
-)
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
@@ -178,6 +174,22 @@ OUTSIDE: dict[str, tuple[str, dict[str, str | int]]] = {
     "wscript_outbound.yml": ("script_to_public_ipv4", {"Channel": SYSMON, "EventID": 22}),
     "replay_attack.yml": ("replay_attack_event", {"Channel": "System"}),
 }
+
+
+def _bound_rule(rule_id: str, converted: Converted, database: str) -> Rule:
+    """A rule as a feed writes one, over the ``main`` table."""
+    return Rule(
+        rule_id=rule_id,
+        name=rule_id,
+        severity="high",
+        source="main",
+        source_db=database,
+        source_table="main",
+        where_clause=converted.where,
+        bound_condition=converted.bound_condition,
+        origin={"author": "A", "tags": ["t"]},
+        original_sql="",
+    )
 
 
 def _where_for(fixture: str, standard: str = "sigma") -> str:
@@ -537,16 +549,8 @@ def test_a_sigmahq_rule_runs_as_a_hunt_over_the_sources_table(
 ):
     """A generated rule runs in its hunt's batch, and as its text says once someone edits it."""
     marker = f"org-{uuid.uuid4().hex[:8]}"
-    sigma_id = "cc9cbe82-7bc0-4ef5-bc23-bbfb83947be7"
     hunt = f"sigma_hunt_{uuid.uuid4().hex[:8]}"
-    rule = build_binding_rule(
-        sigma_id,
-        {"title": "File Decoded Via Certutil", "rule": {"level": "high"}},
-        "main",
-        _converted("certutil_decode.yml"),
-        database=dfe_db,
-        table="main",
-    )
+    rule = _bound_rule("certutil_decode", _converted("certutil_decode.yml"), dfe_db)
     if edited:
         rule.where_clause = "`_json`.`CommandLine`::String LIKE '%-decode %'"
     registry = RuleRegistry(rules_directory=tmp_path / "rules", writable=True, refresh_interval=0)
@@ -600,9 +604,7 @@ def test_a_batch_stores_the_rows_each_rules_own_statement_does(
         registry = RuleRegistry(rules_directory=folder / "rules", writable=True, refresh_interval=0)
         names = []
         for fixture in LOG_SOURCE_EVENT:
-            doc = {"title": fixture, "rule": {"level": "high", "author": "A", "tags": ["t"]}}
-            name, converted = Path(fixture).stem, _converted(fixture, standard)
-            rule = build_binding_rule(name, doc, "main", converted, database=dfe_db, table="main")
+            rule = _bound_rule(Path(fixture).stem, _converted(fixture, standard), dfe_db)
             if hunt == "alone":
                 rule.bound_condition = None
             registry.save(rule)

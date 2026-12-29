@@ -38,6 +38,10 @@ if TYPE_CHECKING:
     from .forge import ForgeProvider
 
 
+_MAX_SLUG = 200
+"""The longest part of a review branch's name, under a file name's 255 bytes."""
+
+
 class ReviewRequiredError(Exception):
     """A production+team write may not hit main and no forge can open a PR.
 
@@ -136,8 +140,16 @@ class MergedReview:
 
 
 def branch_slug(resource: str) -> str:
-    """What a review branch's name keeps of a resource's: a dash at either end is dropped."""
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", resource).strip("-") or "resource"
+    """What a review branch's name keeps of a resource's: a dash at either end is dropped.
+
+    A long one is cut and ends in a digest of the whole, because a git ref is a file and
+    each part of its path has 255 bytes at most.
+    """
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resource).strip("-") or "resource"
+    if len(slug) <= _MAX_SLUG:
+        return slug
+    digest = hashlib.sha256(resource.encode()).hexdigest()[:16]
+    return f"{slug[: _MAX_SLUG - 17]}-{digest}"
 
 
 def pr_branch_name(rbac_class: str, resource: str, request_id: str) -> str:
@@ -323,10 +335,12 @@ class WritePosture:
         title: str,
         write: Callable[[str], _Published],
         create_only: bool = False,
+        request_id: str = "",
     ) -> WriteOutcome:
         """Write one resource of *cls_name* to main, or to a review branch where main is refused.
 
-        A *create_only* write takes the resource's one create branch.
+        A *create_only* write takes the resource's one create branch, and *request_id* names
+        the last segment of any other.
 
         Production with team mode refuses main. With no forge to open the PR, the change still goes to a branch and never to
         main, and takes effect once someone merges it.
@@ -335,6 +349,8 @@ class WritePosture:
         rbac_class = rc.rbac_prefix or rc.name
         resource = f"{cls_name}/{name}"
         branch = create_branch_name(rbac_class, resource) if create_only else ""
+        if request_id and not branch:
+            branch = pr_branch_name(rbac_class, resource, request_id)
         try:
             return route_write(
                 gc=gc,

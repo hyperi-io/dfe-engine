@@ -15,7 +15,7 @@ import pytest
 from sigma.exceptions import SigmaError, SigmaLevelError, SigmaLogsourceError
 
 from dfe_engine.clickhouse.function_guard import refuse_calls_outside_the_row
-from dfe_engine.sigma.propagation import NoReadableFieldError, convert_detection_to_where
+from dfe_engine.sigma.convert import NoReadableFieldError, convert_detection_to_where
 from dfe_engine.sigma.rule_fields import RuleFields, text_column
 
 

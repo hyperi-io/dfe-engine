@@ -39,11 +39,10 @@ listener is the whole deployment's.
 """
 
 import functools
-from collections.abc import Callable
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import (
     DryRun,
     FieldError,
@@ -96,7 +95,6 @@ from dfe_engine.ingest.models import (
     CompatSetting,
     HeaderField,
     IngestRules,
-    RuleOrder,
 )
 from dfe_engine.ingest.store import (
     CompatProfileNotFoundError,
@@ -147,9 +145,6 @@ _WRITE = Depends(require_action(scopes_dict["source_write"]))
 
 RuleTarget = Literal["_source", "_org_id"]
 
-# A write retried this many times over unrelated commits before it answers 409.
-_WRITE_ATTEMPTS = 3
-
 _REFUSED: dict[int | str, dict[str, Any]] = {
     422: {
         "description": (
@@ -157,7 +152,12 @@ _REFUSED: dict[int | str, dict[str, Any]] = {
             "invalid_order), or a binding the receiver could not compile (code invalid_binding)"
         ),
     },
-    503: {"description": "No deploy repo, where the ingest rules live"},
+    503: {
+        "description": (
+            "No deploy repo, where the ingest rules live (code not_configured), or other "
+            "writes kept moving it, so send this one again (code deploy_repo_busy)"
+        )
+    },
 }
 
 
@@ -320,52 +320,6 @@ def _refuse(code: str, message: str, problems: list[RuleProblem]) -> ProblemErro
     )
 
 
-def _conditional_write[T](
-    write: Callable[[str | None], object],
-    current: Callable[[dict[str, Any]], T],
-    etag: Callable[[T], str],
-    wanted: str,
-    head: str | None,
-    what: str,
-) -> None:
-    """Write against *head*, and against each newer head while the resource there is still *wanted*.
-
-    A refused push is never re-applied blind: the stored document at the newer
-    head is read back and its ETag compared with the one the request's
-    ``If-Match`` was checked against, so another write to it is never overwritten.
-
-    Raises:
-        ProblemError: 412 ``etag_mismatch`` when another write changed it, 409
-            ``conflict`` when the deploy repo kept moving over every attempt.
-    """
-    base = head
-    for _ in range(_WRITE_ATTEMPTS):
-        try:
-            write(base)
-            return
-        except ConcurrencyConflictError as exc:
-            try:
-                now = etag(current(exc.current or {}))
-            except ValidationError:
-                now = ""
-            if now != wanted:
-                raise ProblemError(
-                    412,
-                    f"The {what} changed while this request was writing it",
-                    code="etag_mismatch",
-                    etag=now or None,
-                ) from exc
-            base = exc.head
-    raise ProblemError(
-        409,
-        f"The deploy repo kept moving while this request wrote the {what}, retry",
-        code=ErrorCode.CONFLICT,
-    )
-
-
-# -- Rules -------------------------------------------------------------------
-
-
 def _readable_blocks(
     request: Request, user: CurrentUser, registry: SourceReg, blocks: list[RuleBlockResponse]
 ) -> list[RuleBlockResponse]:
@@ -405,7 +359,7 @@ def list_rule_blocks(
             "description": (
                 "The list names other blocks than the field has now, because a source or a "
                 "binding changed since it was read (code order_conflict, the current list in "
-                "blocks), or the deploy repo kept moving (code conflict)"
+                "blocks)"
             ),
         },
         **_REFUSED,
@@ -428,54 +382,50 @@ def reorder_rule_blocks(
     receiver reloads where it stands, so ``reload`` answers ``hot``.
     """
     store = _store(registry)
-    order, head = store.order_at_head()
-    current_etag = order_etag(order)
-    preconditions.check(current_etag)
-
     named = body.blocks
-    problems = [
-        RuleProblem(f"blocks.{index}", f"{block_id!r} is listed twice")
-        for index, block_id in enumerate(named)
-        if named.index(block_id) != index
-    ]
-    profiles = store.profiles()
-    defaults = tuple(store.compat().profiles)
-    compiled = _compiled(registry, IngestRules(order, profiles, defaults))
-    pinned = {block.id for block in compiled.blocks[body.target] if block.pinned}
-    problems += [
-        RuleProblem(f"blocks.{index}", f"{block_id!r} is pinned and keeps its place")
-        for index, block_id in enumerate(named)
-        if block_id in pinned
-    ]
-    if problems:
-        raise _refuse("invalid_order", "The order is not one the rule set can take", problems)
-    movable = _movable(compiled, body.target)
-    if sorted(named) != sorted(movable):
-        raise ProblemError(
-            409,
-            f"The {body.target} blocks are not the ones listed: send every one of them",
-            code="order_conflict",
-            target=body.target,
-            blocks=movable,
-        )
 
-    desired = order.with_ids(body.target, named)
-    response.headers["ETag"] = order_etag(desired)
-    reordered = _compiled(registry, IngestRules(desired, profiles, defaults))
+    def attempt() -> CompiledRules:
+        order, head = store.order_at_head()
+        preconditions.check(order_etag(order))
+        problems = [
+            RuleProblem(f"blocks.{index}", f"{block_id!r} is listed twice")
+            for index, block_id in enumerate(named)
+            if named.index(block_id) != index
+        ]
+        profiles = store.profiles()
+        defaults = tuple(store.compat().profiles)
+        compiled = _compiled(registry, IngestRules(order, profiles, defaults))
+        pinned = {block.id for block in compiled.blocks[body.target] if block.pinned}
+        problems += [
+            RuleProblem(f"blocks.{index}", f"{block_id!r} is pinned and keeps its place")
+            for index, block_id in enumerate(named)
+            if block_id in pinned
+        ]
+        if problems:
+            raise _refuse("invalid_order", "The order is not one the rule set can take", problems)
+        movable = _movable(compiled, body.target)
+        if sorted(named) != sorted(movable):
+            raise ProblemError(
+                409,
+                f"The {body.target} blocks are not the ones listed: send every one of them",
+                code="order_conflict",
+                target=body.target,
+                blocks=movable,
+            )
+        desired = order.with_ids(body.target, named)
+        response.headers["ETag"] = order_etag(desired)
+        reordered = _compiled(registry, IngestRules(desired, profiles, defaults))
+        if not dry_run:
+            store.put_order(desired, user.user_id, base_revision=head)
+        return reordered
+
+    reordered = request.app.state.gitcrud.retry_on_conflict(attempt)
     if dry_run:
         return RuleOrderResponse(
             target=body.target,
             blocks=_blocks(reordered, body.target),
             **_apps_fields(None, dry_run=True),
         )
-    _conditional_write(
-        lambda base: store.put_order(desired, user.user_id, base_revision=base),
-        RuleOrder.model_validate,
-        order_etag,
-        current_etag,
-        head,
-        "rule order",
-    )
     audit_resource_change(user.user_id, "ingest_rules", body.target, "reordered", {"blocks": named})
     held = store.writes.routing
     apply_routing_headers(response, held)
@@ -544,27 +494,23 @@ def apply_compat(
     422 ``invalid_binding``. A rules-only change answers ``reload: hot``.
     """
     store = _store(registry)
-    setting, head = store.compat_at_head()
-    current_etag = compat_etag(setting)
-    preconditions.check(current_etag)
-    ingest = IngestRules(store.order(), store.profiles(), tuple(body.profiles))
-    problems = _binding_refusals(body, registry, ingest)
-    if problems:
-        raise _refuse(
-            "invalid_binding", "The bindings are not ones the receiver can compile", problems
-        )
 
+    def attempt() -> None:
+        setting, head = store.compat_at_head()
+        preconditions.check(compat_etag(setting))
+        ingest = IngestRules(store.order(), store.profiles(), tuple(body.profiles))
+        problems = _binding_refusals(body, registry, ingest)
+        if problems:
+            raise _refuse(
+                "invalid_binding", "The bindings are not ones the receiver can compile", problems
+            )
+        if not dry_run:
+            store.put_compat(body, user.user_id, base_revision=head)
+
+    request.app.state.gitcrud.retry_on_conflict(attempt)
     response.headers["ETag"] = compat_etag(body)
     if dry_run:
         return CompatWriteResponse(profiles=body.profiles, **_apps_fields(None, dry_run=True))
-    _conditional_write(
-        lambda base: store.put_compat(body, user.user_id, base_revision=base),
-        CompatSetting.model_validate,
-        compat_etag,
-        current_etag,
-        head,
-        "compatibility bindings",
-    )
     audit_resource_change(
         user.user_id,
         "ingest_compat",

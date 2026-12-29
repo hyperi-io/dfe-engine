@@ -5,7 +5,7 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Hunt create, hunt update and sigma propagation answer 422 for a non-table target.
+"""Hunt create and hunt update answer 422 for a non-table target.
 
 The hunt runner splices the target into ``INSERT INTO``, so a target such as
 ``FUNCTION url(...)`` would send every detection row off the box. Nothing is
@@ -14,9 +14,6 @@ written when the target is refused. The address is in the documentation range
 """
 
 import pytest
-
-from dfe_engine.gitcrud import GitCrud, default_registry
-from dfe_engine.gitops.repo import GitopsRepo
 
 pytestmark = pytest.mark.usefixtures("customer_orgs", "certutil_rule")
 
@@ -78,20 +75,3 @@ def test_updating_a_hunt_to_a_non_table_target_is_refused_and_keeps_the_old_one(
     assert "is not a table name" in resp.json()["detail"]
     stored = client.get("/api/v1/hunts/windows_hunt", headers=admin_headers).json()
     assert stored["global_target_table_name"] == "dfe.detection"
-
-
-# The sigma routes mount only on a deployment that enables them.
-@pytest.mark.parametrize("sigma_enabled", [True])
-def test_propagating_sigma_rules_into_a_non_table_target_is_refused(
-    client, app, admin_headers, tmp_path
-):
-    app.state.gitcrud = GitCrud(
-        GitopsRepo(local_path=str(tmp_path / "deploy"), push=False), default_registry()
-    )
-
-    resp = client.post(
-        "/api/v1/sigma/propagate", json={"hunt_target_table": EXFIL}, headers=admin_headers
-    )
-
-    assert resp.status_code == 422, resp.text
-    assert "is not a table name" in resp.text

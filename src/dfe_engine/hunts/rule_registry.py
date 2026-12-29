@@ -290,10 +290,12 @@ class RuleRegistry:
         logger.info(f"Saved rule '{name}' -> {yaml_path}")
         return None
 
-    def _delete_raw(self, name: str, *, created_by: str | None) -> tuple[bool, WriteOutcome | None]:
+    def _delete_raw(
+        self, name: str, *, created_by: str | None, expected: str | None
+    ) -> tuple[bool, WriteOutcome | None]:
         """Remove one rule doc. False when it did not exist, plus the git outcome."""
         if self._deploy is not None:
-            outcome = self._deploy.delete(name, actor=created_by or "engine")
+            outcome = self._deploy.delete(name, actor=created_by or "engine", expected=expected)
             return outcome is not None, outcome
 
         store = self._require_store()
@@ -303,7 +305,9 @@ class RuleRegistry:
             return False, None
         if not yaml_path.exists():
             return False, None
-        yaml_path.unlink(missing_ok=True)
+        with store._write_lock(yaml_path):
+            refuse_edited(yaml_path, expected)
+            yaml_path.unlink(missing_ok=True)
 
         with store._lock:
             store._cache.pop(name, None)
@@ -376,9 +380,16 @@ class RuleRegistry:
             expected=expected,
         )
 
-    def delete(self, name: str, created_by: str | None = None) -> WriteOutcome | None:
-        """Remove one rule. Returns the git routing outcome, None off gitops."""
-        found, outcome = self._delete_raw(name, created_by=created_by)
+    def delete(
+        self, name: str, created_by: str | None = None, *, expected: str | None = None
+    ) -> WriteOutcome | None:
+        """Remove one rule. Returns the git routing outcome, None off gitops.
+
+        Raises:
+            EditedMeanwhileError: The file no longer holds *expected*, as :meth:`read` gave it.
+            RuleNotFoundError: There is no such rule.
+        """
+        found, outcome = self._delete_raw(name, created_by=created_by, expected=expected)
         if not found:
             raise RuleNotFoundError(f"Rule not found: '{name}'")
         logger.info(f"Deleted rule '{name}'")
@@ -410,7 +421,6 @@ class RuleRegistry:
                     "source_db": rule.source_db,
                     "source_table": rule.source_table,
                     "hunt_name": rule.hunt_name,
-                    "sigma_rule_id": rule.sigma_rule_id,
                     "created_at": rule.created_at,
                 }
             )

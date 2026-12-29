@@ -20,10 +20,12 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 from ruamel.yaml import YAMLError
 
+from dfe_engine.feeds.store import FEEDS
 from dfe_engine.gitcrud.staged import StagedCrud
 from dfe_engine.ingest.models import RuleOrder
 from dfe_engine.ingest.store import ORDER_SETTING, SETTINGS_CLASS
 from dfe_engine.packs.console import CONSOLE_KINDS, console_object, console_problem, sources_read
+from dfe_engine.packs.feed_files import feed_files
 from dfe_engine.packs.manifest import AppNeed, Pack, PackError, PackItem
 from dfe_engine.packs.record import (
     RECORD_CLASS,
@@ -87,6 +89,8 @@ class Target:
     pack: str
     version: str
     orgs: tuple[str, ...]
+    released: bool = False
+    """The pack lets go of the object, so an org is only ever taken off it."""
 
 
 class ContentKind(Protocol):
@@ -120,17 +124,20 @@ class ContentKind(Protocol):
         """
         ...
 
-    def reads(self, doc: Mapping[str, Any]) -> set[Ref]:
-        """Return the objects a stored doc of this kind stops working without."""
+    def reads(self, name: str, doc: Mapping[str, Any]) -> set[Ref]:
+        """Return the objects the stored *doc* of *name* stops working without."""
         ...
 
-    def follow(self, stored: dict[str, Any], was: Sequence[str], target: Target) -> dict[str, Any]:
+    def follow(
+        self, name: str, stored: dict[str, Any], was: Sequence[str], target: Target
+    ) -> dict[str, Any]:
         """Return a doc the pack doesn't write, moved from the orgs it *was* for to the target's.
 
         The orgs are the install's to set, so they move and every other edit stays.
 
         Raises:
             PackChangeError: It is still for an org the install drops, and can't be moved.
+            ContentRefusedError: It isn't a valid object, so whose it is can't be told.
         """
         ...
 
@@ -420,11 +427,6 @@ class Planner:
     ) -> PackChange:
         manifest = pack.manifest
         draft = _Draft()
-        if manifest.feeds:
-            raise PackChangeError(
-                "pack_unsupported",
-                f"pack {manifest.name!r} can't be installed: this version of DFE doesn't install feeds",
-            )
         self._check_needs(pack, draft)
         needed = manifest.needs.apps
         overlays = self._apps.overlays(needed)
@@ -469,7 +471,7 @@ class Planner:
             ]
             written = {(cls, name) for cls, name, _ in draft.writes}
             for item, doc in staged:
-                self._refuse_strangers(item, kind.reads(doc), draft)
+                self._refuse_strangers(item, kind.reads(item.name, doc), draft)
                 if (item.kind, item.name) in written:
                     kind.check(item, doc)
         self._check_app_sources(needed, draft)
@@ -536,7 +538,7 @@ class Planner:
             )
         else:
             shipped = self._if_valid(kind, item, stored.doc, target)
-        moved = kind.follow(stored.doc, was, target)
+        moved = kind.follow(item.name, stored.doc, was, target)
         if shipped is not None and (
             content_hash(moved, kind.engine_paths) == content_hash(shipped, kind.engine_paths)
         ):
@@ -602,10 +604,10 @@ class Planner:
         try:
             doc = kind.compile(item, stored, target)
         except ContentRefusedError:
-            if kind.reads(stored) & set(missing):
+            if kind.reads(item.name, stored) & set(missing):
                 return None
             raise
-        return None if kind.reads(doc) & set(missing) else doc
+        return None if kind.reads(item.name, doc) & set(missing) else doc
 
     @staticmethod
     def _if_valid(
@@ -784,7 +786,8 @@ class Planner:
         """
         # What isn't the pack's any more gains none.
         if target is not None:
-            target = replace(target, orgs=tuple(org for org in target.orgs if org in was))
+            left = tuple(org for org in target.orgs if org in was)
+            target = replace(target, orgs=left, released=True)
         for ref, written in gone.items():
             if ref[0] in CONSOLE_KINDS:
                 # The console keeps the copy an operator edited.
@@ -796,7 +799,7 @@ class Planner:
                     continue
                 if self._held_elsewhere(pack, ref):
                     continue
-                moved = self._kinds[ref[0]].follow(stored.doc, was, target)
+                moved = self._kinds[ref[0]].follow(ref[1], stored.doc, was, target)
                 if canonical(moved) != canonical(stored.doc):
                     draft.writes.append((*ref, self._stage(ref, moved)))
 
@@ -839,6 +842,8 @@ class Planner:
             self._view.unstage(*going)
             draft.deletions.append(going)
             draft.objects.append(ObjectChange(*going, Action.DELETE))
+        if ref[0] == FEEDS:
+            draft.deletions += [held for held in feed_files(self._view, ref[1]) if held != ref]
 
     def _check_needs(self, pack: Pack, draft: _Draft) -> None:
         needs = pack.manifest.needs
@@ -923,7 +928,8 @@ class Planner:
             readable.add(kind.name)
             for name in self._view.list(kind.name):
                 try:
-                    note((kind.name, name), kind.reads(self._view.find(kind.name, name) or {}))
+                    doc = self._view.find(kind.name, name) or {}
+                    note((kind.name, name), kind.reads(name, doc))
                 except STORED_YAML_ERRORS as exc:
                     if not any(ref[0] in readable for ref in dropped):
                         continue

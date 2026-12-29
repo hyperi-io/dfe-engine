@@ -9,8 +9,6 @@
 
 import json
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
 
 import dfe_schemas
 import pytest
@@ -26,7 +24,7 @@ from dfe_engine.services.source_routing import RECEIVER_RULES_PROFILE, compile_i
 from dfe_engine.sigma.condition import rule_condition
 from dfe_engine.sigma.plain_sql import write_condition
 from dfe_engine.sigma.rule_fields import RuleFields
-from dfe_engine.sigma.source_mapper import SigmaSourceMapper
+from dfe_engine.sigma.source_mapper import rule_fields
 from dfe_engine.source.models import SourceWriteRequest, source_from_write
 from dfe_engine.yaml_utils import yaml_load
 
@@ -64,16 +62,15 @@ def _rule_fields(name: str) -> RuleFields:
     body = SourceWriteRequest.model_validate(yaml_load(SOURCES / f"{name}.yaml"))
     source = source_from_write(body, source_name=name)
     builder = SchemaBuilderV2(schemas_base_dir=dfe_schemas.schemas_root())
-    mapper = SigmaSourceMapper(
-        cast(Any, SimpleNamespace(get_source=lambda _: source)),
-        FieldMapRegistry(""),
-        default_standard="ecs",
-        column_types=lambda source: {
+    return rule_fields(
+        source,
+        column_types={
             column.name: builder.column_type(column)
             for column in builder.load_columns_for_source_version(source)
         },
+        field_maps=FieldMapRegistry(""),
+        default_standard="ecs",
     )
-    return mapper.get_rule_fields(name)
 
 
 @pytest.mark.parametrize("name", sorted(CORE))

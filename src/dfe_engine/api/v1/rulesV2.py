@@ -66,8 +66,13 @@ from dfe_engine.api.review import (
 )
 from dfe_engine.api.v1.hunts import HuntExecution, _data_database_client, executions_page
 from dfe_engine.api.v1.rule_creates import (
+    DELETE_REFUSED,
+    EDIT_REFUSED,
     preview_tenant_ids,
+    remove_rule,
     repeat_warning,
+    rule_to_edit,
+    save_edited_rule,
     save_new_rule,
     save_search_rule,
 )
@@ -1016,7 +1021,7 @@ def get_rule(
 @router.put(
     "/{name}",
     response_model=RuleV2CreateResponse,
-    responses=_REFUSED_RULE_RESPONSES,
+    responses={**_REFUSED_RULE_RESPONSES, **EDIT_REFUSED},
     dependencies=[Depends(require_action(scopes_dict["rule_write"]))],
 )
 def update_rule(
@@ -1038,10 +1043,7 @@ def update_rule(
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so.
     """
-    try:
-        existing = registry.get(name)
-    except RuleNotFoundError:
-        raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
+    stored, existing = rule_to_edit(registry, name)
 
     display = body.display_name if body.display_name is not None else existing.name
     # Omitted keeps the stored description. An empty string clears it.
@@ -1059,15 +1061,14 @@ def update_rule(
     )
     _refuse_detection(rule, sql_errors)
     updated = rule.edit_of(existing)
-    outcome = registry.save(updated, created_by=user.user_id)
-    apply_review_headers(response, outcome)
-    audit_resource_change(user.user_id, "rule", name, "updated", review_audit_detail(outcome))
+    save_edited_rule(registry, updated, stored, user=user, response=response)
     return _build_create_response(updated, sql_errors, hunts=hunts)
 
 
 @router.delete(
     "/{name}",
     status_code=204,
+    responses=DELETE_REFUSED,
     dependencies=[Depends(require_action(scopes_dict["rule_delete"]))],
 )
 def delete_rule(
@@ -1082,16 +1083,7 @@ def delete_rule(
     A production+team delete is routed to a review branch, so the runner keeps
     compiling the rule until that branch is merged, which ``X-DFE-Review-Required`` says.
     """
-    used_by = hunt_registry.hunt_names_referencing_rule(name)
-    if used_by:
-        hunts = ", ".join(sorted(used_by))
-        raise ProblemError(409, f"Rule '{name}' is referenced by hunt(s): {hunts}", code="conflict")
-    try:
-        outcome = registry.delete(name, created_by=user.user_id)
-    except RuleNotFoundError:
-        raise ProblemError(404, f"Rule '{name}' not found", code="not_found") from None
-    apply_review_headers(response, outcome)
-    audit_resource_change(user.user_id, "rule", name, "deleted", review_audit_detail(outcome))
+    remove_rule(registry, hunt_registry, name, user=user, response=response)
 
 
 # -- Helpers --------------------------------------------------

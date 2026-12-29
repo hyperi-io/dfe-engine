@@ -16,6 +16,7 @@ roles:
       - "fieldmap:*"
       - "alert:*"
       - "rule:*"
+      - "rule_groups:*"
       - "schema:read"
       - "schema:write"
       - "transform:*"
@@ -33,6 +34,7 @@ roles:
       - "fieldmap:read"
       - "alert:read"
       - "rule:read"
+      - "rule_groups:read"
       - "schema:read"
       - "org:read"
   data_viewer:
@@ -116,6 +118,7 @@ roles:
       - "oidc:write"
       - "oidc:delete"
       - "packs:read"
+      - "rule_groups:read"
   org_viewer:
     description: "Org-restricted data viewer"
     resource_type: core

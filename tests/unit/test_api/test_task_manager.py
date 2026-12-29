@@ -110,6 +110,22 @@ class TestTaskSubmitAndGet:
         assert result.status == TaskStatus.CANCELLED
 
     @pytest.mark.asyncio
+    async def test_a_task_cancelled_before_it_starts_ends_and_frees_its_place(self):
+        manager = TaskManager(max_active=1)
+
+        async def never(*, task):
+            await asyncio.sleep(10)
+
+        info = manager.submit("test:slow", never)
+        assert manager.cancel(info.id) is True
+        ended = await manager.await_terminal(info.id, 1)
+
+        assert ended is not None
+        assert ended.status == TaskStatus.CANCELLED
+        assert ended.completed_at is not None
+        manager.cancel(manager.submit("test:slow", never).id)
+
+    @pytest.mark.asyncio
     async def test_cancel_nonexistent_returns_false(self, manager: TaskManager):
         assert manager.cancel("nonexistent") is False
 

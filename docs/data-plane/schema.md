@@ -832,13 +832,10 @@ A rule is a detection condition on a source's table, and a hunt groups rules and
 holds the schedule. Their files and fields are in
 [source-detections.md](source-detections.md).
 
-### Sigma Rules (converted)
+### Sigma rules
 
-Conversion is a beta behind `sigma.enabled`, default `false`, and has not yet run from feed to detection. Tracked in <https://github.com/hyperi-io/dfe-engine/issues/887>.
+A [rule feed](sigma.md) converts each Sigma rule for the sources whose events its log source means, and writes a DFE rule:
 
-Sigma rules are converted to DFE Rules by propagation (`dfe_engine.sigma.propagation`, `convert_detection_to_where`).
-The conversion produces a Rule definition with:
-
-- SQL query generated from the Sigma detection logic
-- Source determined by the Sigma `logsource` -> Source mapping
+- SQL from the Sigma detection logic
+- The source by the Sigma `logsource` against the source's `sigma` view
 - Each field read from the source's own column or `_json` path

@@ -34,6 +34,8 @@ from common.hunt_files import write_hunt, write_rule
 from dfe_engine.api.v1 import rulesV2
 from dfe_engine.clickhouse.all_sources import ALL_SOURCES, merge_columns, merge_table_ddl
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
+from dfe_engine.feeds.runner_trials import RunnerTrials
+from dfe_engine.feeds.types import SourceView
 from dfe_engine.governance.ch.models import default_service_roles, default_tiers, tenant_policy_name
 from dfe_engine.governance.ch.reconciler import ChRbacReconciler, fence_tables
 from dfe_engine.hunts import hunt_output, rule_compiler, rule_guard, rule_json_paths
@@ -54,6 +56,7 @@ from dfe_engine.settings import (
     ClickHouseSettings,
     DetectionGuardSettings,
     DFESettings,
+    FeedsSettings,
     SecretsSettings,
 )
 from dfe_engine.sigma.plain_sql import Column
@@ -618,5 +621,28 @@ def test_ddl_is_refused_by_grant(runner_world):
 
 def test_the_admin_reaches_url_so_the_refusal_is_the_grant(runner_world, ch_client):
     """The control: the same url() as the admin gets past the grant and fails on the network."""
-    message = _refusal(ch_client, f"SELECT * FROM {_URL} SETTINGS max_execution_time = 5")
+    # max_execution_time doesn't stop url()'s retries of the refused port, which run for minutes.
+    message = _refusal(ch_client, f"SELECT * FROM {_URL} SETTINGS http_max_tries = 1")
     assert "ACCESS_DENIED" not in message, message
+
+
+@pytest.mark.parametrize(
+    ("table", "ready"),
+    [
+        pytest.param("main", True, id="fenced"),
+        pytest.param("unfenced", False, id="no_tenant_policy"),
+        pytest.param("gone", False, id="no_table"),
+    ],
+)
+def test_a_feed_trial_reads_only_a_table_the_rule_role_may(runner_world, ch_client, table, ready):
+    db = runner_world.db
+    ch_client.command(f"CREATE TABLE `{db}`.unfenced AS `{db}`.main")
+    for name in ("main", "unfenced"):
+        ch_client.command(
+            f"INSERT INTO `{db}`.`{name}` (_timestamp_load, _timestamp, _org_id) "
+            f"SELECT now() - INTERVAL 2 DAY, now() - INTERVAL 2 DAY, '{OWN}'"
+        )
+    view = SourceView("main", db, table, frozenset(), {}, {})
+    trials = RunnerTrials(lambda: runner_world.runner, FeedsSettings)
+
+    assert trials.ready(view, [OWN]) == ({OWN} if ready else set())

@@ -35,7 +35,7 @@ import pytest
 from common.openapi_tools import load_route_map
 
 from dfe_engine.api.app import create_app
-from dfe_engine.settings import SigmaSettings, load_settings, reset_settings
+from dfe_engine.settings import load_settings, reset_settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SPEC_DIR = REPO_ROOT / "openapi"
@@ -68,9 +68,7 @@ def _drop_version(spec: dict) -> dict:
 def generated_app(monkeypatch):
     """The app the spec comes from, built exactly as generate.py builds it."""
     monkeypatch.setenv("DFE_ENGINE_ENV", "dev")
-    settings = load_settings().model_copy(
-        update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
-    )
+    settings = load_settings().model_copy(update={"e2e_server": False})
     return create_app(settings=settings)
 
 

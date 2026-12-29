@@ -124,13 +124,17 @@ def _default_standard() -> str:
 def _parse_stored(name: str, stored: dict[str, Any]) -> Source:
     """The stored document as a source, or :class:`SourceUnreadableError` saying why it isn't one."""
     try:
-        return Source.model_validate(stored)
+        source = Source.model_validate(stored)
     except ValidationError as exc:
         reasons = (
             ": ".join(part for part in (".".join(map(str, e["loc"])), e["msg"]) if part)
             for e in exc.errors(include_input=False, include_url=False)[:_UNREADABLE_REASONS]
         )
         raise SourceUnreadableError(name, "; ".join(reasons)) from exc
+    if source.source != name:
+        # Everything that reads one goes by the name inside, so it would stand for another source.
+        raise SourceUnreadableError(name, f"it says it is the source {source.source!r}")
+    return source
 
 
 class SourceValidationError(SourceRegistryError):

@@ -9,7 +9,7 @@
 
 ``dulwich.porcelain`` takes no SSL context, and its fetch and ls-remote take no pool
 manager or timeout either. These build the pool manager and the client the way
-porcelain does, for the deploy repo and the sigma git-repo provider alike.
+porcelain does, for the deploy repo and the rule feeds alike.
 """
 
 import os

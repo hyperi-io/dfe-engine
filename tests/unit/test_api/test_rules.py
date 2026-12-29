@@ -297,6 +297,35 @@ class TestRulesUpdateAndDelete:
         assert resp.json()["rule"]["display_name"] == "Updated Rule Name"
         assert resp.json()["rule"]["created_at"] == created_at
 
+    @pytest.mark.parametrize("api", ["rules", "rules-v2"])
+    @pytest.mark.parametrize(
+        ("now", "code"),
+        [("severity: low\nname: theirs\n", "conflict"), ("[not: valid", "file_unreadable")],
+    )
+    def test_an_edit_of_a_file_that_is_not_as_read_is_refused(
+        self, client, admin_headers, monkeypatch, api, now, code
+    ):
+        made = client.post("/api/v1/rules", json=_sample_create_payload(), headers=admin_headers)
+        name = made.json()["rule"]["name"]
+        registry = get_rule_registry()
+        file, read = registry.directory / f"{name}.yaml", registry.read
+
+        def read_then_changed(name: str):
+            found = read(name)
+            file.write_text(now, encoding="utf-8")
+            return found
+
+        if code == "conflict":
+            monkeypatch.setattr(registry, "read", read_then_changed)
+        else:
+            file.write_text(now, encoding="utf-8")
+
+        edit = {"severity": "high", "where_clause": "status = 500"}
+        resp = client.put(f"/api/v1/{api}/{name}", json=edit, headers=admin_headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (409, code), resp.text
+        assert file.read_text(encoding="utf-8") == now
+
     def test_update_keeps_the_description_it_cant_carry(self, client, admin_headers):
         created = client.post(
             "/api/v1/rules", json=_sample_create_payload(), headers=admin_headers

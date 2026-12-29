@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 352 operations, by what happens to each:
+The 344 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 56 | Same method and path |
-| frozen | 55 | Kept as it is |
+| unchanged | 72 | Same method and path |
+| frozen | 31 | Kept as it is |
 | decide | 143 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 352 | - |
+| total | 344 | - |
 
 ## Questions
 
@@ -91,6 +91,38 @@ The operation id and CLI command of each new path under deployment:
 | `POST /deployment/topics/ensure` | `deployment.topics.ensure` | `dfe deployment topics ensure` |
 | `POST /deployment/topics/remove` | `deployment.topics.remove` | `dfe deployment topics remove` |
 | `POST /deployment/topics/update` | `deployment.topics.update` | `dfe deployment topics update` |
+
+## feeds
+
+10 operations under feeds, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | ---: |
+| `GET /feeds` | `GET /feeds` | unchanged | 0 |
+| `GET /feeds/{name}` | `GET /feeds/{name}` | unchanged | 0 |
+| `PUT /feeds/{name}` | `PUT /feeds/{name}` | unchanged | 0 |
+| `DELETE /feeds/{name}` | `DELETE /feeds/{name}` | unchanged | 0 |
+| `GET /feeds/{name}/items` | `GET /feeds/{name}/items` | unchanged | 0 |
+| `GET /feeds/{name}/items/{item}` | `GET /feeds/{name}/items/{item}` | unchanged | 0 |
+| `GET /feeds/{name}/items/{item}/choice` | `GET /feeds/{name}/items/{item}/choice` | unchanged | 0 |
+| `PUT /feeds/{name}/items/{item}/choice` | `PUT /feeds/{name}/items/{item}/choice` | unchanged | 0 |
+| `DELETE /feeds/{name}/items/{item}/choice` | `DELETE /feeds/{name}/items/{item}/choice` | unchanged | 0 |
+| `POST /feeds/{name}/sync` | `POST /feeds/{name}/sync` | unchanged | 0 |
+
+The operation id and CLI command of each new path under feeds:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /feeds` | `feeds.list` | `dfe feeds list` |
+| `GET /feeds/{name}` | `feeds.get` | `dfe feeds get` |
+| `PUT /feeds/{name}` | `feeds.apply` | `dfe feeds apply` |
+| `DELETE /feeds/{name}` | `feeds.delete` | `dfe feeds delete` |
+| `GET /feeds/{name}/items` | `feeds.items.list` | `dfe feeds items list` |
+| `GET /feeds/{name}/items/{item}` | `feeds.items.get` | `dfe feeds items get` |
+| `GET /feeds/{name}/items/{item}/choice` | `feeds.items.choice.get` | `dfe feeds items choice get` |
+| `PUT /feeds/{name}/items/{item}/choice` | `feeds.items.choice.apply` | `dfe feeds items choice apply` |
+| `DELETE /feeds/{name}/items/{item}/choice` | `feeds.items.choice.delete` | `dfe feeds items choice delete` |
+| `POST /feeds/{name}/sync` | `feeds.sync` | `dfe feeds sync` |
 
 ## governance
 
@@ -380,6 +412,42 @@ The operation id and CLI command of each new path under packs:
 | `POST /packs/{name}/remove` | `packs.remove` | `dfe packs remove` |
 | `POST /packs/{name}/update` | `packs.update` | `dfe packs update` |
 
+## rule-decisions
+
+1 operation under rule-decisions, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | ---: |
+| `GET /rule-decisions` | `GET /rule-decisions` | unchanged | 0 |
+
+The operation id and CLI command of each new path under rule-decisions:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /rule-decisions` | `rule-decisions.list` | `dfe rule-decisions list` |
+
+## rule-groups
+
+5 operations under rule-groups, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | ---: |
+| `GET /rule-groups` | `GET /rule-groups` | unchanged | 0 |
+| `POST /rule-groups/preview` | `POST /rule-groups/preview` | unchanged | 0 |
+| `GET /rule-groups/{name}` | `GET /rule-groups/{name}` | unchanged | 0 |
+| `PUT /rule-groups/{name}` | `PUT /rule-groups/{name}` | unchanged | 0 |
+| `DELETE /rule-groups/{name}` | `DELETE /rule-groups/{name}` | unchanged | 0 |
+
+The operation id and CLI command of each new path under rule-groups:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /rule-groups` | `rule-groups.list` | `dfe rule-groups list` |
+| `POST /rule-groups/preview` | `rule-groups.preview` | `dfe rule-groups preview` |
+| `GET /rule-groups/{name}` | `rule-groups.get` | `dfe rule-groups get` |
+| `PUT /rule-groups/{name}` | `rule-groups.apply` | `dfe rule-groups apply` |
+| `DELETE /rule-groups/{name}` | `rule-groups.delete` | `dfe rule-groups delete` |
+
 ## schemas
 
 11 operations under schemas, where each goes and how many consumer files name its old path:
@@ -584,44 +652,6 @@ The 31 frozen operations keep their paths:
 | `PUT /scim/v2/Users/{user_id}` | `scim.v2.users.apply` | `dfe scim v2 users apply` | 0 |
 | `PATCH /scim/v2/Users/{user_id}` | `scim.v2.users.update` | `dfe scim v2 users update` | 0 |
 | `DELETE /scim/v2/Users/{user_id}` | `scim.v2.users.delete` | `dfe scim v2 users delete` | 0 |
-
-</details>
-
-## Frozen: sigma
-
-Inert for 2.2.1. The routes mount only when `sigma.enabled` is on, and the CLI builds from the default settings, so it has no sigma commands until then. Placed when sigma returns.
-
-<details>
-<summary>Frozen operations under sigma</summary>
-
-The 24 frozen operations keep their paths:
-
-| Operation | Operation id | CLI | Consumers |
-| --- | --- | --- | ---: |
-| `GET /sigma/bindings` | `sigma.bindings.list` | `dfe sigma bindings list` | 0 |
-| `GET /sigma/bindings/{rule_id}` | `sigma.bindings.get` | `dfe sigma bindings get` | 0 |
-| `DELETE /sigma/bindings/{rule_id}` | `sigma.bindings.delete` | `dfe sigma bindings delete` | 0 |
-| `GET /sigma/catalogue` | `sigma.catalogue.list` | `dfe sigma catalogue list` | 0 |
-| `GET /sigma/catalogue/{rule_id}` | `sigma.catalogue.get` | `dfe sigma catalogue get` | 0 |
-| `PUT /sigma/catalogue/{rule_id}` | `sigma.catalogue.apply` | `dfe sigma catalogue apply` | 0 |
-| `DELETE /sigma/catalogue/{rule_id}` | `sigma.catalogue.delete` | `dfe sigma catalogue delete` | 0 |
-| `POST /sigma/catalogue/{rule_id}/adopt` | `sigma.catalogue.adopt` | `dfe sigma catalogue adopt` | 0 |
-| `POST /sigma/catalogue/{rule_id}/deselect` | `sigma.catalogue.deselect` | `dfe sigma catalogue deselect` | 0 |
-| `POST /sigma/catalogue/{rule_id}/select` | `sigma.catalogue.select` | `dfe sigma catalogue select` | 0 |
-| `GET /sigma/logsource` | `sigma.logsource.list` | `dfe sigma logsource list` | 0 |
-| `GET /sigma/mappings/{source_name}` | `sigma.mappings.get` | `dfe sigma mappings get` | 0 |
-| `POST /sigma/propagate` | `sigma.propagate` | `dfe sigma propagate` | 0 |
-| `GET /sigma/propagations/{task_id}` | `sigma.propagations.get` | `dfe sigma propagations get` | 0 |
-| `GET /sigma/providers` | `sigma.providers.list` | `dfe sigma providers list` | 0 |
-| `POST /sigma/providers` | `sigma.providers.create` | `dfe sigma providers create` | 0 |
-| `GET /sigma/providers/{name}` | `sigma.providers.get` | `dfe sigma providers get` | 0 |
-| `PUT /sigma/providers/{name}` | `sigma.providers.apply` | `dfe sigma providers apply` | 0 |
-| `DELETE /sigma/providers/{name}` | `sigma.providers.delete` | `dfe sigma providers delete` | 0 |
-| `POST /sigma/providers/{name}/disable` | `sigma.providers.disable` | `dfe sigma providers disable` | 0 |
-| `POST /sigma/providers/{name}/enable` | `sigma.providers.enable` | `dfe sigma providers enable` | 0 |
-| `POST /sigma/providers/{name}/sync` | `sigma.providers.sync` | `dfe sigma providers sync` | 0 |
-| `GET /sigma/selected` | `sigma.selected.list` | `dfe sigma selected list` | 0 |
-| `GET /sigma/syncs/{task_id}` | `sigma.syncs.get` | `dfe sigma syncs get` | 0 |
 
 </details>
 

@@ -107,6 +107,15 @@ def validate_hunt_name(name: str) -> str:
     return _detection_name(name, "hunt")
 
 
+def validate_feed_name(name: str) -> str:
+    """Return *name* when a rule feed or rule group can be stored under it.
+
+    Raises:
+        InvalidNameError: *name* does not match :data:`DETECTION_NAME`.
+    """
+    return _detection_name(name, "feed or group")
+
+
 def _published(rule: re.Pattern[str]) -> WithJsonSchema:
     r"""The OpenAPI schema for *rule*, which validates nothing itself.
 
@@ -129,3 +138,6 @@ RuleName = Annotated[str, AfterValidator(validate_rule_name), _published(DETECTI
 
 HuntName = Annotated[str, AfterValidator(validate_hunt_name), _published(DETECTION_NAME)]
 """A request field holding the name a hunt is created under."""
+
+FeedName = Annotated[str, AfterValidator(validate_feed_name), _published(DETECTION_NAME)]
+"""A field holding a feed's or a rule group's name, which is a file and part of a branch."""

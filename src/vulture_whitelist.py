@@ -40,6 +40,7 @@ _.create_table, _.deploy_target, _.desired_partitions, _.desired_replication_fac
 _.directory_setting, _.editable, _.expires_in, _.execution_id, _.execution_time_ms
 _.explain_queries
 _.field_count, _.groups_skipped, _.sigma_field
+_.review_branch, _.sources_without_rules
 (
     _.has_fetcher,
     _.has_schema,
@@ -137,3 +138,9 @@ _.slot
 
 # Registry entries the schema vocabulary route reads through pydantic from_attributes.
 _.retired_names, _.retired_attributes, _.ch_overrides
+
+# Rule feed response fields, and what a fetch came to, which pydantic reads.
+_.also_in, _.branch_at, _.last_fetch, _.not_fetched, _.unreachable, _.waiting_since
+
+# What a feed type calls on the data it parses.
+_.refuse_deep

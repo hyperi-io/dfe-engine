@@ -7,18 +7,14 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """A sigma view definition is the source's ``views`` entry.
 
-Its ``_json`` fields render through the one view builder, and the Sigma source
-mapper reads the same entry. The DDL is asserted as a string only (no live
+Its ``_json`` fields render through the one view builder, and a rule reads the same
+entry. The DDL is asserted as a string only (no live
 ClickHouse).
 """
 
-from collections.abc import Collection
-
 from dfe_engine.fieldmap.remap_view import build_source_view_ddl
-from dfe_engine.ingest.models import IngestRules
-from dfe_engine.sigma.source_mapper import SigmaSourceMapper
+from dfe_engine.fieldmap.resolver import view_mappings
 from dfe_engine.source.models import Source
-from dfe_engine.source.registry import SourceNotFoundError
 from tests.support.present import present
 
 _MAPPINGS = {
@@ -26,24 +22,6 @@ _MAPPINGS = {
     "CommandLine": {"column": "process_command_line", "json_path": "process.command_line"},
     "Image": "process_name",
 }
-
-
-class _FakeSourceRegistry:
-    def __init__(self, sources: list[Source]) -> None:
-        self._sources = {s.source: s for s in sources}
-
-    def get_source(self, name: str) -> Source:
-        if name not in self._sources:
-            raise SourceNotFoundError(f"Source '{name}' not found")
-        return self._sources[name]
-
-    def get_all_sources(
-        self, enabled_only: bool = False, *, states: Collection[str] | None = None
-    ) -> list[Source]:
-        return list(self._sources.values())
-
-    def ingest_rules(self) -> IngestRules:
-        return IngestRules()
 
 
 def _source() -> Source:
@@ -58,7 +36,7 @@ def _source() -> Source:
 
 def test_a_stored_definition_reads_json_paths_and_columns():
     source = _source()
-    mappings = SigmaSourceMapper(_FakeSourceRegistry([source])).get_field_mappings("windows-audit")
+    mappings = view_mappings(present(source.view_for("sigma")), "sigma", source.source, None)
 
     ddl = present(
         build_source_view_ddl(

@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 from dulwich import porcelain
-from dulwich.client import SendPackResult
+from dulwich.client import FetchPackResult, SendPackResult
 from dulwich.objects import Blob, Commit, Tree
 from dulwich.refs import Ref
 from dulwich.repo import Repo
@@ -59,6 +59,7 @@ from dfe_engine.gitops.dulwich_auth import RedactingErrStream
 from dfe_engine.gitops.repo import GitopsRepo, read_scope
 from dfe_engine.settings import LocalAuthSettings, SeedAccount, _get_env_overrides
 from dfe_engine.yaml_utils import yaml_load, yaml_load_string
+from tests.support.breakglass_switch import set_enabled as switch_breakglass
 from tests.support.merge_commits import make_head_a_merge
 from tests.support.present import present
 
@@ -535,13 +536,7 @@ class TestBreakGlassHash:
 
         assert store.get(breakglass.USERNAME) is None
 
-    def test_enabled_defaults_true_and_round_trips(self, crud):
-        assert breakglass.is_enabled(crud) is True
-
-        breakglass.set_enabled(crud, False, "tester")
-        assert breakglass.is_enabled(crud) is False
-
-        breakglass.set_enabled(crud, True, "tester")
+    def test_enabled_defaults_true(self, crud):
         assert breakglass.is_enabled(crud) is True
 
     def test_an_unreadable_settings_file_leaves_recovery_open(self, crud):
@@ -557,9 +552,9 @@ class TestBreakGlassHash:
     def test_the_newest_settings_that_load_hold_behind_a_file_that_does_not(
         self, crud, content, merged_into
     ):
-        breakglass.set_enabled(crud, True, "tester")
+        switch_breakglass(crud, True, "tester")
         behind = present(crud.head_revision())
-        breakglass.set_enabled(crud, False, "tester")
+        switch_breakglass(crud, False, "tester")
         admin_retirement.set_retired(crud, "tester")
         main = present(crud.head_revision())
         crud.repo.publish({_AUTH_YAML: content}, "edit")
@@ -609,7 +604,7 @@ class TestBreakGlassHash:
     def test_a_version_that_does_not_load_is_parsed_once_for_all_the_commits_that_have_it(
         self, crud, monkeypatch
     ):
-        breakglass.set_enabled(crud, False, "tester")
+        switch_breakglass(crud, False, "tester")
         crud.repo.publish({_AUTH_YAML: _DOES_NOT_LOAD}, "edit")
         for number in range(5):
             crud.repo.publish({"README.md": f"{number}\n"}, "edit")
@@ -673,7 +668,7 @@ class TestBreakGlassHash:
         assert breakglass.stored_hash(crud) == "a"
 
     def test_a_break_glass_section_that_is_no_mapping_turns_the_account_off(self, crud):
-        breakglass.set_enabled(crud, True, "tester")
+        switch_breakglass(crud, True, "tester")
         crud.repo.publish({_AUTH_YAML: "breakglass: off\nadmin_retired: no\n"}, "edit")
 
         assert breakglass.is_enabled(crud) is False
@@ -950,11 +945,14 @@ class TestRecoveryTokenWritesOnAStaleView:
         """Run *calls* together, each having read the use file before any of them writes.
 
         Their pushes go one at a time, as a forge applies them: dulwich's local transport
-        fails a push that meets another's ref lock. With *committed_first* no push goes
-        out until every call has made its commit.
+        fails a push that meets another's ref lock. A fetch takes the same turn, because
+        that transport reads the refs again after copying the objects, so a push landing
+        in between names a commit the fetch never sent. With *committed_first* no push
+        goes out until every call has made its commit.
         """
         read = recovery_tokens._read_use
         send = GitopsRepo._send_pack
+        fetch = GitopsRepo._fetch
         forge = threading.Lock()
 
         def _one_push_at_a_time(
@@ -965,6 +963,12 @@ class TestRecoveryTokenWritesOnAStaleView:
                 all_committed.wait()
             with forge:
                 return send(repo, refspec, errstream, timeout=timeout)
+
+        def _fetch_between_pushes(
+            repo: GitopsRepo, errstream: RedactingErrStream, *, timeout: float
+        ) -> FetchPackResult:
+            with forge:
+                return fetch(repo, errstream, timeout=timeout)
 
         all_read = threading.Barrier(len(calls), timeout=30)
         all_committed = threading.Barrier(len(calls), timeout=30)
@@ -980,6 +984,7 @@ class TestRecoveryTokenWritesOnAStaleView:
         with monkeypatch.context() as patched, ThreadPoolExecutor(len(calls)) as pool:
             patched.setattr(recovery_tokens, "_read_use", _read_then_wait)
             patched.setattr(GitopsRepo, "_send_pack", _one_push_at_a_time)
+            patched.setattr(GitopsRepo, "_fetch", _fetch_between_pushes)
             return [future.result(timeout=60) for future in [pool.submit(c) for c in calls]]
 
     def test_two_replicas_racing_bind_one_session_to_one_name(self, tmp_path, monkeypatch):
@@ -1099,7 +1104,6 @@ class TestRecoveryTokenWritesOnAStaleView:
     @pytest.mark.parametrize(
         "writer",
         [
-            pytest.param(lambda crud: breakglass.set_enabled(crud, False, "kaz"), id="switch"),
             pytest.param(lambda crud: breakglass.mint_hash(crud, MINTED_BREAKGLASS), id="mint"),
             pytest.param(lambda crud: admin_retirement.set_retired(crud, "kaz"), id="retire"),
             pytest.param(
@@ -1133,10 +1137,8 @@ class TestRecoveryTokenWritesOnAStaleView:
         with read_scope():
             assert recovery_tokens.status(second).issued == 1
             _issue(first, 1, "alice")
-            breakglass.set_enabled(second, False, "kaz")
             admin_retirement.set_retired(second, "kaz")
 
-        assert breakglass.is_enabled(first) is False
         assert admin_retirement.is_retired(first) is True
 
 

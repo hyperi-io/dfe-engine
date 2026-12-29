@@ -2,6 +2,7 @@
 
 import pytest
 
+from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry, may_store
 from dfe_engine.yaml_utils import yaml_dump_string, yaml_load_string
@@ -111,3 +112,18 @@ def test_a_rule_file_written_by_hand_may_store_it_too(text):
 
 def test_a_rule_file_with_another_condition_may_not_store_it():
     assert not may_store("display_name: x\nwhere_clause: a = 2\n", "a = 3")
+
+
+def test_a_delete_made_from_text_the_file_no_longer_holds_is_refused(tmp_path):
+    registry = RuleRegistry(str(tmp_path))
+    file = tmp_path / "mine.yaml"
+    file.write_text("severity: low\nwhere_clause: 1 = 1\n", encoding="utf-8")
+    stored, _rule = registry.read("mine")
+    file.write_text("severity: high\nwhere_clause: 1 = 1\n", encoding="utf-8")
+
+    with pytest.raises(EditedMeanwhileError):
+        registry.delete("mine", expected=stored)
+    assert file.exists()
+
+    registry.delete("mine", expected=registry.read("mine")[0])
+    assert not file.exists()

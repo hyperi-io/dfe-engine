@@ -259,7 +259,7 @@ class TestExplainPlan:
         assert plan.total_estimated_cost == 1.5
         assert plan.total_estimated_rows == 10000
 
-    def test_to_dict(self):
+    def test_a_plan_dumps_for_a_json_response(self):
         """Test conversion to dict for JSON responses."""
         plan = ExplainPlan(
             steps=[
@@ -274,7 +274,7 @@ class TestExplainPlan:
             raw_plan="EXPLAIN output...",
         )
 
-        data = plan.to_dict()
+        data = plan.model_dump(mode="json")
 
         assert "steps" in data
         assert len(data["steps"]) == 1

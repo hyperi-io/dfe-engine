@@ -29,7 +29,6 @@ from dfe_engine.settings import (
     SchemasSettings,
     SecretsSettings,
     ServicesSettings,
-    SigmaSettings,
     SourceSettings,
 )
 from tests.support.accounts import admin_on_its_own_password, session_token
@@ -46,13 +45,7 @@ BREAKGLASS_PASSWORD = "test-breakglass-pw"
 
 
 @pytest.fixture
-def sigma_enabled() -> bool:
-    """Off, as a deployment ships. A module testing the sigma API overrides it to True."""
-    return False
-
-
-@pytest.fixture
-def api_settings(tmp_path: Path, sigma_enabled: bool) -> DFESettings:
+def api_settings(tmp_path: Path) -> DFESettings:
     """Minimal DFESettings for API tests with tmp_path isolation."""
     sources_dir = tmp_path / "sources"
     sources_dir.mkdir()
@@ -83,7 +76,6 @@ def api_settings(tmp_path: Path, sigma_enabled: bool) -> DFESettings:
         services=ServicesSettings(config_yaml_dir=str(services_dir)),
         schemas=SchemasSettings(schemas_dir=str(schemas_dir)),
         hunts=HuntsSettings(rules_dir=str(rules_dir), hunt_dir=str(hunts_dir)),
-        sigma=SigmaSettings(enabled=sigma_enabled),
         auth=AuthSettings(
             enabled=True,
             auth_dir=str(auth_dir),

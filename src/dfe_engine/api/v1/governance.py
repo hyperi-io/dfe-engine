@@ -61,7 +61,7 @@ from dfe_engine.api.review import (
     set_review_headers,
 )
 from dfe_engine.api.v1.backing_services import SCALE_DOWN_REFUSAL, guard_action_change
-from dfe_engine.api.v1.gitops import may_read_resource
+from dfe_engine.api.v1.gitops import keeps_var, may_read_resource
 from dfe_engine.api.v1.helm import has_override
 from dfe_engine.api.v1.hunts import hunt_targets, schedule_flatness
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -176,12 +176,18 @@ def _unreadable(request: Request, user: AuthContext, action: ActionDef) -> list[
     """
     gc = _gitcrud(request)
     kept = []
-    for cls, name in dict.fromkeys((change.cls, change.name) for change in action.changes):
+    changed: dict[tuple[str, str], list[str]] = {}
+    for change in action.changes:
+        changed.setdefault((change.cls, change.name), []).append(change.path)
+    for (cls, name), paths in changed.items():
         try:
             opened = gc.registry.get(cls).rbac_prefix != "governance"
         except UnknownResourceClassError:
             continue
-        if opened and not may_read_resource(request, user, gc, cls, name):
+        if opened and (
+            not may_read_resource(request, user, gc, cls, name)
+            or any(keeps_var(request, user, cls, path) for path in paths)
+        ):
             kept.append(f"{cls}/{name}")
     return kept
 

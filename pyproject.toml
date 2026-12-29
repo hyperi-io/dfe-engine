@@ -203,7 +203,6 @@ convention = "google"
 [tool.ruff.lint.per-file-ignores]
 # hyperi-ci's `--select D` re-enables `ignore`, so D105 and D107 stay off here.
 "src/**/*.py" = ["D105", "D107"]
-"src/dfe_engine/sigma/*" = ["S701"]  # Jinja2 autoescape (controlled templates)
 # Each entry is a bare attribute access, which is how vulture sees a use.
 "src/vulture_whitelist.py" = ["B018"]
 "tests/**/*.py" = [
@@ -228,6 +227,7 @@ extra-paths = ["tests"]
 # Frameworks call these through registration, which leaves no caller in the source.
 ignore_decorators = [
     "@router.*",  # FastAPI routes
+    "@decisions_router.*",  # FastAPI routes on a module's second router
     "@app.*",  # FastAPI app routes and exception handlers
     "@*.command",  # click and typer commands
     "@field_validator",  # pydantic

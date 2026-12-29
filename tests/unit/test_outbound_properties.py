@@ -10,17 +10,17 @@
 import ipaddress
 import json
 
-import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 from scalo.api import ProblemError
 
+from dfe_engine.feeds.types import UnreadableFileError
 from dfe_engine.outbound_url import confine_apprise_url
 from dfe_engine.services.schema.elastic_schema_service import (
     ElasticSchemaConversionError,
     ElasticSchemaService,
 )
-from dfe_engine.sigma.providers.base import parse_sigma_file
+from dfe_engine.sigma.feed_type import SigmaFeedType
 
 FUZZ = settings(
     max_examples=300,
@@ -78,20 +78,18 @@ def test_any_channel_text_is_accepted_or_refused_with_a_problem(url):
         pass
 
 
-@pytest.fixture(scope="module")
-def rule_path(tmp_path_factory):
-    return tmp_path_factory.mktemp("rules") / "rule.yml"
+_SIGMA = SigmaFeedType(field_maps=lambda: None, default_standard=lambda: "sigma")
 
 
 @FUZZ
-@given(st.binary(max_size=600))
-def test_any_rule_file_parses_or_is_skipped_with_a_warning(rule_path, content):
-    rule_path.write_bytes(content)
-
-    docs, warnings = parse_sigma_file(rule_path, "file", "rule.yml")
-
-    assert all(doc.source_ref == "rule.yml" for doc in docs)
-    assert all(w.startswith("rule.yml: ") for w in warnings)
+@given(st.text(max_size=600))
+def test_any_rule_file_parses_or_says_it_cannot_be_read(text):
+    try:
+        items = _SIGMA.parse("rule.yml", text)
+    except UnreadableFileError:
+        return
+    # A rule with no id has an empty one, which the catalogue turns away by name.
+    assert all(isinstance(item.id, str) for item in items)
 
 
 _TEMPLATE_KEYS = st.sampled_from(["template", "mappings", "properties", "type", "fields", "a"])

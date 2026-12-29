@@ -16,9 +16,12 @@ from typing import Any
 import pytest
 
 from dfe_engine.api.v1.packs import shipped_packs_directory
+from dfe_engine.feeds.rule_pass import PassState
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitops.repo import PublishResult
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from tests.support.feed_pass import pass_now
+from tests.support.feed_types import NAME, MadeUpType, NoTrials
 from tests.support.held_callers import caller_in_group
 from tests.unit.test_api.test_pack_routes.conftest import (
     BAKERY,
@@ -29,6 +32,7 @@ from tests.unit.test_api.test_pack_routes.conftest import (
     RecordingForge,
     actions,
     content,
+    damage,
     edit,
     manifest,
 )
@@ -226,6 +230,12 @@ def _operators_hunt_on_a_table(bench: Bench) -> None:
     bench.crud.put("hunts", "day-shift", {**doc, "global_source_table_name": "oven-temps"}, "op")
 
 
+def _operators_hunt_with_org_lists(bench: Bench) -> None:
+    """Store a hunt that lists its orgs as a generated one does, under a name of its own."""
+    doc = {"org_lists": {"a": ["org_a"]}, "rules": [{"rule_name": "cold-oven", "orgs": "a"}]}
+    bench.crud.put("hunts", "late-shift", {"cron": "0 * * * *", **doc}, "operator")
+
+
 def _operators_route(bench: Bench) -> None:
     """Store a fetcher that hands some of its records to the bakery pack's source."""
     fetcher = {
@@ -249,6 +259,7 @@ def _drop_all_but_deliveries(folder: Path) -> None:
     ("reader", "reads"),
     [
         (_operators_hunt, "hunts/night-shift reads rules/cold-oven"),
+        (_operators_hunt_with_org_lists, "hunts/late-shift reads rules/cold-oven"),
         (_operators_hot_oven, "rules/hot-oven reads sources/oven-temps"),
         (_operators_hunt_on_a_table, "hunts/day-shift reads sources/oven-temps"),
         (_operators_route, "sources/crates reads sources/oven-temps"),
@@ -291,6 +302,26 @@ def _stack(version: str) -> Callable[[Bench], None]:
         manifest(needs={"dfe": ">=3"})(bench)
 
     return change
+
+
+_FEED = {"type": NAME, "from": "git", "location": "https://93.184.216.34/recipes.git"}
+
+
+def _group_on_a_broken_feed(bench: Bench) -> None:
+    """Ship a group whose feed is there and doesn't validate."""
+    damage(bench, "config/feeds/recipes.yaml", f"type: {NAME}\n")
+    _shipped("rule_groups/ovens.yaml", feed="recipes", match={})(bench)
+
+
+def _shipped(relative: str, **doc: Any) -> Callable[[Bench], None]:
+    """A content file the bakery ships besides its own."""
+
+    def write(bench: Bench) -> None:
+        target = bench.packs / BAKERY / relative
+        target.parent.mkdir(exist_ok=True)
+        yaml_dump(doc, target)
+
+    return write
 
 
 @pytest.mark.parametrize(
@@ -343,7 +374,36 @@ def _stack(version: str) -> Callable[[Bench], None]:
         ),
         pytest.param(_stack("2.9.1"), {}, 409, "pack_needs_unmet", "this is 2.9.1", id="too-old"),
         pytest.param(
-            manifest(feeds=[{"type": "git"}]), {}, 409, "pack_unsupported", "feeds", id="feeds"
+            _shipped("rule_groups/ovens.yaml", feed="no-such"),
+            {},
+            422,
+            "pack_content_refused",
+            "there is no feed 'no-such'",
+            id="group-of-no-feed",
+        ),
+        pytest.param(
+            _shipped("rule_groups/ovens.yaml", feed="recipes", orgs=["org_b"]),
+            {},
+            422,
+            "pack_content_refused",
+            "takes its orgs from the install",
+            id="group-naming-orgs",
+        ),
+        pytest.param(
+            _group_on_a_broken_feed,
+            {},
+            422,
+            "pack_content_refused",
+            "feeds/recipes",
+            id="group-on-a-feed-that-does-not-validate",
+        ),
+        pytest.param(
+            _shipped("feeds/recipes.yaml", **_FEED),
+            {},
+            422,
+            "pack_content_refused",
+            "reads no feed type",
+            id="feed-of-a-type-the-engine-reads-none-of",
         ),
         pytest.param(
             manifest(colour="red"), {}, 422, "invalid_pack", "colour", id="broken-manifest"
@@ -611,3 +671,83 @@ def test_the_pages_example_installs(bench: Bench, console: FakeHyperDX) -> None:
 
     assert actions(installed)["helmvars/dfe-archiver-default-values"] == "create"
     assert not [warning for warning in installed["warnings"] if "console" in warning]
+
+
+def _drop_the_feed(folder: Path) -> None:
+    (folder / "feeds/recipes.yaml").unlink()
+    (folder / "rule_groups/ovens.yaml").unlink()
+
+
+def _catalogue(*names: str) -> list[tuple[str, str, dict[str, Any]]]:
+    """Catalogue items as a fetch stores them."""
+    said = {"title": "", "body": "wants: x", "path": "a.yaml", "labels": {"level": "high"}}
+    return [("catalogue", name, {"id": name.partition("/")[2], **said}) for name in names]
+
+
+@pytest.mark.parametrize("change", ["update", "remove"])
+def test_a_pack_s_feed_and_group_go_to_its_orgs_and_leave_with_it(
+    bench: Bench, change: str
+) -> None:
+    bench.app.state.feed_types = {NAME: MadeUpType()}
+    _shipped("feeds/recipes.yaml", **_FEED)(bench)
+    _shipped("rule_groups/ovens.yaml", feed="recipes", match={"level": ["high"]})(bench)
+
+    bench.install(BAKERY)
+
+    assert bench.crud.get("feeds", "recipes")["type"] == NAME
+    group = {"feed": "recipes", "match": {"level": ["high"]}, "orgs": ["org_a"]}
+    assert bench.crud.get("rule_groups", "ovens") == {**group, "include": [], "exclude": []}
+    fetched = ("catalogue", "recipes/_fetch", {"revision": "1", "location": _FEED["location"]})
+    stops = {"sources": {"deliveries": {"org_a": {"stop": True}}}}
+    kept = [
+        fetched,
+        *_catalogue("recipes/one", "recipes-2/one"),
+        ("rule_choices", "recipes/one", {"off": True}),
+        ("rule_choices", "recipes/gone", stops),
+        ("rule_choices", "recipes-2/one", {"off": True}),
+        ("rule_groups", "mine", {**group, "match": {}}),
+    ]
+    bench.crud.put_many(kept, "admin", "cfg: fetched")
+    bench.ship(BAKERY, "2.0.0", _drop_the_feed)
+    refused = bench.act(BAKERY, change)
+    assert (refused.status_code, refused.json()["code"]) == (409, "pack_in_use")
+
+    bench.crud.put_many([], "admin", "cfg: gone", deletions=[("rule_groups", "mine")])
+    before = len(bench.commits())
+    bench.ok(bench.act(BAKERY, change))
+
+    assert len(bench.commits()) == before + 1
+    assert bench.files("config/feeds/", "config/rule_groups/") == set()
+    assert bench.files("config/catalogue/", "config/rule_choices/") == {
+        "config/catalogue/recipes-2/one.yaml",
+        "config/rule_choices/recipes-2/one.yaml",
+    }
+
+
+def test_what_a_feed_wrote_holds_no_pack_back(bench: Bench) -> None:
+    assert bench.app.state.rule_feeds_pass.close(30)
+    bench.app.state.feed_types = {NAME: MadeUpType()}
+    bench.app.state.rule_trials = NoTrials()
+    bench.install(BAKERY)
+    source = bench.crud.get("sources", "deliveries")
+    bench.crud.put("sources", "mine", {**source, "source": "mine", "match": None}, "admin")
+    written = [
+        ("feeds", "core", {**_FEED, "trial": {"days": 0}}),
+        ("rule_groups", "every", {"feed": "core", "match": {}, "orgs": ["org_a"]}),
+        *_catalogue("core/one"),
+    ]
+    bench.crud.put_many(written, "admin", "cfg: a feed")
+    made = pass_now(bench.app)
+    assert made.state is PassState.DONE, made.detail
+    assert {"feeds_deliveries", "feeds_mine"} <= set(bench.crud.list("hunts"))
+    rules = set(bench.crud.list("rules"))
+
+    bench.ok(bench.act(BAKERY, "remove"))
+    left = pass_now(bench.app)
+
+    assert left.state is PassState.DONE, left.detail
+    assert bench.crud.list("sources") == ["main", "mine"]
+    assert bench.crud.list("hunts") == ["feeds_mine"]
+    [rule] = bench.crud.list("rules")
+    assert rule in rules
+    assert bench.crud.get("rules", rule)["origin"]["source"] == "mine"

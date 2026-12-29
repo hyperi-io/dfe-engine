@@ -15,7 +15,7 @@ from common.openapi_tools import load_route_map
 
 from dfe_engine.api.app import create_app
 from dfe_engine.api.conventions import protocol_paths
-from dfe_engine.settings import SigmaSettings, load_settings, reset_settings
+from dfe_engine.settings import load_settings, reset_settings
 
 TEMPLATES = (
     "/api/v1/sources",
@@ -96,9 +96,7 @@ def test_a_row_whose_route_has_already_moved_passes(route_map):
 def test_the_committed_plan_freezes_exactly_the_protocol_routers(route_map, monkeypatch):
     """The plan's protocol rows and the conformance exemptions are one list, read twice."""
     monkeypatch.setenv("DFE_ENGINE_ENV", "dev")
-    settings = load_settings().model_copy(
-        update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
-    )
+    settings = load_settings().model_copy(update={"e2e_server": False})
     app = create_app(settings=settings)
     rows, _ = route_map.load_plan()
 
@@ -225,9 +223,7 @@ def test_a_route_the_spec_leaves_out_is_listed_on_its_own(route_map):
 
 def test_the_operation_stream_is_served_but_not_in_the_schema(route_map, monkeypatch):
     monkeypatch.setenv("DFE_ENGINE_ENV", "dev")
-    settings = load_settings().model_copy(
-        update={"e2e_server": False, "sigma": SigmaSettings(enabled=True)}
-    )
+    settings = load_settings().model_copy(update={"e2e_server": False})
     app = create_app(settings=settings)
 
     unlisted = route_map.unlisted_operations(app, app.openapi())

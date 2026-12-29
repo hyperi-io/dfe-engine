@@ -318,7 +318,8 @@ def _create_hunts_first(
         ProblemError: 409 ``conflict`` for a name taken, a tenant id another org holds or a
             group differing from one of the new org's only in case, or 409
             ``tenant_id_held`` for a tenant id a hunt still reads for another org. Also
-            409 ``conflict`` while a pack change that names the org is in review.
+            409 ``conflict`` while a change to a pack, rule group or choice that names the
+            org is in review.
     """
     if registry.get(body.name) is not None:
         raise ProblemError(409, f"Org '{body.name}' already exists", code="conflict")
@@ -344,7 +345,7 @@ def _create_hunts_first(
     if branches:
         raise ProblemError(
             409,
-            f"A pack change for an earlier org '{body.name}' waits on review branch "
+            f"A change that names an earlier org '{body.name}' waits on review branch "
             f"{', '.join(branches)}. Merge or close that review, and delete its branch, first",
             code="conflict",
         )

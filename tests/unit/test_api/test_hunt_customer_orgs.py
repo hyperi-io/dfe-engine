@@ -162,20 +162,19 @@ def test_an_author_makes_a_hunt_only_over_orgs_they_may_read(
 
 
 @pytest.mark.parametrize(
-    ("customers", "status"),
+    ("held", "customers", "status"),
     [
-        pytest.param(["globex", "acme"], 200, id="as-stored"),
-        pytest.param(["acme"], 200, id="another-dropped"),
-        pytest.param(["globex"], 403, id="own-dropped"),
-        pytest.param(["acme", "globex", "initech"], 403, id="another-added"),
+        pytest.param(["acme"], ["acme"], 200, id="own"),
+        pytest.param(["acme"], ["acme", "globex"], 403, id="another-added"),
+        pytest.param(["acme", "globex"], ["globex", "acme"], 403, id="shared-as-stored"),
+        pytest.param(["acme", "globex"], ["acme"], 403, id="another-dropped"),
+        pytest.param(["globex"], ["acme"], 403, id="another-s-taken"),
     ],
 )
-def test_an_edit_names_only_orgs_the_author_may_read_or_the_stored_ones(
-    acme_author, client, admin_headers, api_settings, customers, status
+def test_an_edit_needs_every_org_the_hunt_reads_and_every_org_it_names(
+    acme_author, client, admin_headers, api_settings, held, customers, status
 ):
-    made = client.post(
-        HUNTS, json={**_HUNT, "customers": ["acme", "globex"]}, headers=admin_headers
-    )
+    made = client.post(HUNTS, json={**_HUNT, "customers": held}, headers=admin_headers)
     assert made.status_code == 201, made.text
     body = {k: v for k, v in _HUNT.items() if k != "name"} | {"cron": "0 * * * *"}
 
@@ -185,4 +184,26 @@ def test_an_edit_names_only_orgs_the_author_may_read_or_the_stored_ones(
     stored = _stored(api_settings)
     changed = status == 200
     assert stored["cron"] == ("0 * * * *" if changed else _HUNT["cron"])
-    assert stored["customers"] == (customers if changed else ["acme", "globex"])
+    assert stored["customers"] == (customers if changed else held)
+
+
+@pytest.mark.parametrize(
+    ("held", "granted"),
+    [pytest.param(["acme"], True, id="own"), pytest.param(["acme", "globex"], False, id="shared")],
+)
+@pytest.mark.parametrize("ask", ["run", "delete"])
+def test_running_or_deleting_a_hunt_needs_every_org_it_reads(
+    acme_author, client, admin_headers, held, granted, ask
+):
+    made = client.post(HUNTS, json={**_HUNT, "customers": held}, headers=admin_headers)
+    assert made.status_code == 201, made.text
+    hunt = f"{HUNTS}/windows_hunt"
+
+    resp = acme_author.post(f"{hunt}/run") if ask == "run" else acme_author.delete(hunt)
+
+    assert (resp.status_code != 403) is granted, resp.text
+    if not granted:
+        assert resp.json()["code"] == "org_not_granted"
+        assert "globex" not in resp.json()["detail"]
+    gone = ask == "delete" and granted
+    assert client.get(hunt, headers=admin_headers).status_code == (404 if gone else 200)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from dfe_engine.appmgmt.contract import RefusedConfigError
 from dfe_engine.gitcrud import (
     ResourceClass,
     UnknownResourceClassError,
@@ -22,14 +23,16 @@ def test_default_registry_classes_are_the_rbac_prefixes():
     # deploy-repo scope: helmvars + governance + library + source (the first
     # datamodel class to land. The rest arrive with multi-repo) + schema (the
     # derived column selections those sources name) + the hunt and rule classes
-    # the hunt runner git-syncs
+    # the hunt runner git-syncs + rule feeds and their groups
     assert default_registry().classes() == [
+        "feeds",
         "governance",
         "helmvars",
         "hunt",
         "library",
         "packs",
         "rule",
+        "rule_groups",
         "schema",
         "source",
     ]
@@ -93,3 +96,45 @@ def test_gov_settings_class_registered():
     assert cls.directory == "governance/settings"
     assert cls.rbac_prefix == "governance"
     assert cls.versioned is False
+
+
+_FEED = {"type": "sigma", "from": "git", "location": "https://rules.example/core"}
+_ITEM = {"id": "one", "body": "title: x", "path": "one.yml"}
+
+
+@pytest.mark.parametrize(
+    ("cls", "name", "doc", "at"),
+    [
+        ("feeds", "core", _FEED, None),
+        ("feeds", "core", {"type": "sigma"}, "location"),
+        ("feeds", "core", _FEED | {"every": "1s"}, "every"),
+        ("rule_groups", "night", {"feed": "core"}, None),
+        ("rule_groups", "night", {"feed": "core", "surprise": 1}, "surprise"),
+        ("rule_choices", "core/one", {"off": True}, None),
+        ("rule_choices", "core/one", {"sources": {"wef": {"acme": {"limit": -1}}}}, "sources"),
+        ("rule_choices", "core/one", {}, "core/one"),
+        ("rule_choices", "core/one", {"sources": {"wef": {}}}, "core/one"),
+        ("catalogue", "core/one", _ITEM, None),
+        ("catalogue", "core/one", {"id": "one"}, "body"),
+        ("catalogue", "core/_fetch", {"revision": "abc"}, None),
+    ],
+)
+def test_a_feed_document_no_route_would_write_is_refused(cls, name, doc, at):
+    check = default_registry().get(cls).check
+    assert check is not None
+    if at is None:
+        check(name, doc)
+        return
+    with pytest.raises(RefusedConfigError) as refused:
+        check(name, doc)
+    assert any(path.startswith(at) for path in refused.value.paths)
+
+
+def test_a_refused_feed_never_repeats_what_its_location_holds():
+    check = default_registry().get("feeds").check
+    assert check is not None
+
+    with pytest.raises(RefusedConfigError) as refused:
+        check("core", _FEED | {"location": ["https://me:hunter2@rules.example"]})
+
+    assert "hunter2" not in str(refused.value)

@@ -590,7 +590,7 @@ class ActionStore:
             if cls == HUNT_CLASS:
                 checkpoint = doc.get("checkpoint_timestamp_field") or TIMESTAMP_FIELD
                 HuntValidator.validate_hunt_configuration(
-                    hunt_as_written(doc), self.rules_dir, checkpoint
+                    hunt_as_written(doc), self.rules_dir, checkpoint, hunt_id=name
                 )
             elif cls == RULE_CLASS:
                 HuntValidator.validate_rule_source(doc, "the rule")

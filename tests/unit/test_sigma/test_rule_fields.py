@@ -19,14 +19,10 @@ import dfe_engine.sigma
 from dfe_engine.clickhouse.quoting import quote_literal
 from dfe_engine.fieldmap.models import LogSources, Renames, Values
 from dfe_engine.fieldmap.registry import FieldMapRegistry, known_standards
+from dfe_engine.sigma.convert import Converted, NoReadableFieldError, convert_detection_to_where
 from dfe_engine.sigma.log_source import UnboundLogSourceError, log_source_test
 from dfe_engine.sigma.naming import UnknownMappingError, UnknownValueError
 from dfe_engine.sigma.nodes import AllOf, AnyOf, Constant, Number, Text, Truth
-from dfe_engine.sigma.propagation import (
-    Converted,
-    NoReadableFieldError,
-    convert_detection_to_where,
-)
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget, LogSource
 from tests.support.clickhouse_local import clickhouse_local

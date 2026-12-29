@@ -206,14 +206,18 @@ View execution returns JSON (`QueryResponse`) with fields `rows`, `columns`, `ro
 
 A raw query needs `raw_query:execute`, which only `admin` holds.
 
-### Sigma (`/api/v1/sigma`)
-
-Sigma is a beta behind `sigma.enabled`, default `false`, and with it off every path below answers 404. Tracked in <https://github.com/hyperi-io/dfe-engine/issues/887>.
+### Rule feeds (`/api/v1/feeds`, `/rule-groups`, `/rule-decisions`)
 
 | Path | Method | Purpose |
 |---|---|---|
-| `/sigma/mappings/{source}` | GET | Sigma field mappings for a source |
-| `/sigma/logsource` | GET | Find sources for a logsource selector |
+| `/feeds`, `/feeds/{feed}` | GET, PUT, DELETE | The feeds and what each last fetched |
+| `/feeds/{feed}/sync` | POST | Fetch a feed now |
+| `/feeds/{feed}/items` | GET | The catalogue a feed brought |
+| `/feeds/{feed}/items/{item}/choice` | GET, PUT, DELETE | Overrule the engine for one item |
+| `/rule-groups`, `/rule-groups/preview` | GET, PUT, DELETE, POST | Which items run for which orgs |
+| `/rule-decisions` | GET | What waits on a person |
+
+[Rule feeds and rule groups](../data-plane/sigma.md) says how they work.
 
 ### Schemas (`/api/v1/schemas`)
 

@@ -7,7 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The check every URL a caller makes the engine call goes through.
 
-A sigma feed, an OIDC issuer and an alert webhook are all fetched from the engine's
+A rule feed, an OIDC issuer and an alert webhook are all fetched from the engine's
 pod or the hunt runner's, so a caller who picks the URL picks where the engine
 connects. The check refuses loopback, link-local (the cloud metadata endpoint among
 them), unspecified, multicast and reserved hosts. A private RFC1918 host is allowed,
@@ -79,10 +79,13 @@ def confine_outbound_url(url: str, field: str, *, allowed_hosts: Collection[str]
     Raises:
         ProblemError: 422 ``bad_url_scheme``, ``bad_url``, ``host_blocked`` or ``host_not_allowed``.
     """
-    parsed = urlparse(url.strip())
+    try:
+        parsed = urlparse(url.strip())
+        host = (parsed.hostname or "").rstrip(".").lower()
+    except ValueError:
+        raise ProblemError(422, f"{field} is not a URL", code="bad_url") from None
     if parsed.scheme not in ("http", "https"):
         raise ProblemError(422, f"{field} must be http(s)", code="bad_url_scheme")
-    host = (parsed.hostname or "").rstrip(".").lower()
     if not host:
         raise ProblemError(422, f"{field} has no host", code="bad_url")
     try:

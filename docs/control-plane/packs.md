@@ -1,7 +1,7 @@
 <!-- Project: dfe-engine -->
 # Packs
 
-A pack is a versioned folder of sources, rules, hunts, dashboards and saved searches that ships inside the engine. Installing one writes its objects to the deploy repo as one commit. A default install has none.
+A pack is a versioned folder of sources, rules, hunts, dashboards, saved searches, rule feeds and rule groups that ships inside the engine. Installing one writes its objects to the deploy repo as one commit. A default install has none.
 
 ## Using a pack
 
@@ -44,6 +44,8 @@ One commit holds every object and the install record. In production+team it is o
 | Source | `config/sources/` | Two labels and its deployed version |
 | Rule | `config/rules/` | - |
 | Hunt | `config/hunts/` | The install's orgs as its `customers` |
+| Rule feed | `config/feeds/` | - |
+| Rule group | `config/rule_groups/` | The install's orgs as its `orgs` |
 | Dashboard, saved search | The install record | - |
 | App overlay | `values/` | The whole file |
 | Rule order | `governance/settings/ingest-order.yaml` | The new sources, at the front |
@@ -77,7 +79,7 @@ The install record is what says a pack owns an object. An object with a hash tha
 
 - Attaching an alert destination to a pack's hunt is an edit, and so is adding a label to its source.
 - The orgs are the install's to set. An update takes an org the install dropped off an edited hunt too and gives it one the install added. A hunt left with no org takes all of the install's. Every other edit stays. An edited source still bound to an org the update drops stops the update.
-- Deleting an org takes it off every pack and off the packs' hunts. A pack left with no org needs one at its next update, and a hunt left with none runs nothing until then.
+- Deleting an org takes it off every pack, the packs' hunts, every rule group and rule choice, and the hunts written from rule feeds. A pack left with no org needs one at its next update, and a hunt left with none runs nothing until then.
 - An org can't take a name that a pack change still in review gives a pack to.
 - An edited object the pack later ships in the same form is the pack's again.
 - Any change an operator made to a source's own app, such as its scaling or a transform's program, keeps the source when the pack drops it. An update of a source the pack still has goes ahead and leaves the app's changes alone.
@@ -99,7 +101,6 @@ A rejected change writes nothing. `conflict` alone is worth sending again unchan
 | `pack_in_use` | 409 | Something left behind needs what would go, or can't be read to tell |
 | `pack_needs_unmet` | 409 | A pack, app or DFE version it needs isn't there |
 | `pack_installed` | 409 | It is installed with other settings, so use `update` |
-| `pack_unsupported` | 409 | It has content this engine doesn't install |
 | `pack_record_unreadable` | 409 | A record in `packs/` doesn't parse, so fix it there |
 | `pack_in_review` | 409 | A review branch installs it: merge or delete that |
 | `conflict` | 409 | The deploy repo moved during the checks |
@@ -154,13 +155,13 @@ parameters:
 ```
 
 - Each content file is the body of that object's create call, named after the object.
-- A hunt has no `customers`. They come from the install.
+- A hunt has no `customers` and a rule group no `orgs`. Both come from the install.
 - A pack reads its own sources and rules, an operator's, and those of a pack in `needs.packs`. Content that reads any other pack's is rejected.
 - `covers` lists the datasets each source takes, with `*` at the end for any ending. The plan and the install then warn of each deployed source with a match on one of them. It rejects nothing. A deployed source that matches on what a record holds, such as how its line starts, gets no warning. A test holds every shipped pack's datasets to those in the dfe-schemas catalogue.
 - `needs.dfe` is a version range. Where the engine can't tell which DFE version runs, the response has a warning in place of the check.
 - A pack holds YAML and JSON files alone. A symlink, any other file, an unknown directory or an unknown manifest key makes the whole pack invalid.
 - A file is at most 1 MiB, a pack 8 MiB, and nothing nests more than 64 deep.
-- `feeds` is part of the format, but the engine rejects a pack that uses it.
+- Rule feeds go in `feeds/` and rule groups in `rule_groups/`. A group names a feed of the deploy repo, the pack's own or another.
 
 ## Apps, console content and parameters
 
