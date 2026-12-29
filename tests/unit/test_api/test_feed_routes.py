@@ -29,7 +29,11 @@ from dfe_engine.feeds.fetch import _snapshot
 from dfe_engine.feeds.lease import Held
 from dfe_engine.feeds.rule_pass import FeedsLoadingError, PassState
 from dfe_engine.feeds.states import take_hunt_entries
-from dfe_engine.feeds.store import read_feed_files, take_running_rules
+from dfe_engine.feeds.store import (
+    log_skipped,
+    read_feed_files,
+    take_running_rules,
+)
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import pr_branch_name
 from dfe_engine.gitops.repo import GitopsRepo
@@ -1116,6 +1120,8 @@ def test_a_name_the_feeds_cannot_use_is_skipped_named_and_logged_once(
     add_feed(api, **{"from": "files", "location": "upstream"})
     add_group(api)
     _write(app, file, "{}\n")
+    # Another test in this process may have named the same file.
+    log_skipped.cache_clear()
     logged: list[str] = []
     sink = logger.add(logged.append, level="WARNING")
     asked = {"feed": "core", "match": {"level": ["high"]}, "orgs": ["org_a"]}
