@@ -51,7 +51,7 @@ LOADER = "dfe-loader"
 TRANSFORMS = tuple(name for name in services() if name.startswith(TRANSFORM_SERVICE_PREFIX))
 
 _DLQ = "routing.dlq"
-_ACKNOWLEDGEMENTS = "server.acknowledgements.enabled"
+_ACKNOWLEDGEMENTS = ("server.acknowledgements.enabled", "otlp.acknowledgements.enabled")
 _OVERRIDES = "kafka.librdkafka_overrides"
 _BROKERS = "kafka.brokers"
 _BINDINGS = "ingest_bindings.credentials"
@@ -78,6 +78,7 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
     RECEIVER: {
         "routing": {"dlq": {**_DLQ_DEFAULTS, "file_max_bytes": 32 << 20}},
         "server": {"acknowledgements": {"enabled": True}},
+        "otlp": {"acknowledgements": {"enabled": True}},
         "kafka": {},
         "wec": {"enabled": False},
     },
@@ -93,7 +94,7 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
 
 _JUDGED: dict[str, tuple[str, ...]] = {
     RECEIVER: (
-        _ACKNOWLEDGEMENTS,
+        *_ACKNOWLEDGEMENTS,
         _BROKERS,
         f"{_OVERRIDES}.acks",
         *(f"{_DLQ}.{key}" for key in (*_DLQ_DEFAULTS, "file_max_bytes", "file_durable")),
@@ -209,9 +210,11 @@ def _apply_env(
 
 def _receiver_needs(config: dict[str, Any], bus: bool) -> dict[str, str]:
     """What each wrong receiver setting has to be, in the order the receiver checks them."""
-    needs: dict[str, str] = {}
-    if get_path(config, _ACKNOWLEDGEMENTS) is not True:
-        needs[_ACKNOWLEDGEMENTS] = "has to be true"
+    needs = {
+        setting: "has to be true"
+        for setting in _ACKNOWLEDGEMENTS
+        if get_path(config, setting) is not True
+    }
     has_kafka = bus or bool(get_path(config, _BROKERS))
     overrides = get_path(config, _OVERRIDES)
     if has_kafka and isinstance(overrides, dict):
@@ -349,8 +352,8 @@ def _faults(
     # Over a base that cannot be read, only the config replaced says a sync has been.
     awaits_sync = not bound if base is None else not _relay_bindings(stated)
     if service == RECEIVER and awaits_sync:
-        # A sync writes both beside the first binding, bar one the base config sets.
-        for setting in (_ACKNOWLEDGEMENTS, f"{_DLQ}.file_durable"):
+        # A sync writes each beside the first binding, bar one the base config sets.
+        for setting in (*_ACKNOWLEDGEMENTS, f"{_DLQ}.file_durable"):
             if get_path(stated, setting) is None:
                 set_path(stated, setting, True)
     config = deep_merge(_defaults(service), stated)

@@ -80,6 +80,7 @@ from dfe_engine.api.deps import (
     require_own_org_action,
     source_bound_detail,
     ttl_settings,
+    without_relay_reason,
 )
 from dfe_engine.api.errors import (
     ACCESS_RULES_NOT_APPLIED,
@@ -116,7 +117,6 @@ from dfe_engine.appmgmt import (
 )
 from dfe_engine.appmgmt import catalogue as app_catalogue
 from dfe_engine.appmgmt.appconfig import OverlayConflictError
-from dfe_engine.appmgmt.relay_delivery import RelayDeliveryError
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -506,9 +506,7 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
 
 def _refusal_for(request: Request, user: Any, exc: OverlayConflictError) -> str:
     """Why an overlay was not written, as *user* may be told it."""
-    scoped = held_org_names(request, user, scopes_dict["org_read"]) is not None
-    # Only a caller whose grant covers every org may know a relay credential exists.
-    if scoped and isinstance(exc, RelayDeliveryError):
+    if without_relay_reason(request, user, exc) is not None:
         return "an app overlay was not written; the engine log has the reason"
     return str(exc)
 

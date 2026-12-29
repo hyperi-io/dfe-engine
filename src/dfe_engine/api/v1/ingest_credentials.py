@@ -177,7 +177,7 @@ class IngestCredentialSpec(BaseModel):
         default_factory=lambda: list(BEARER_LISTENERS),
         min_length=1,
         description="The receiver listeners that accept its token. Unset is every one, or "
-        "http alone on one with relay, which takes no other",
+        "http alone on one with relay, which takes http and otlp",
     )
     wec: WecIdentity | None = Field(
         default=None,
@@ -543,7 +543,7 @@ def _refuse_unread_relay(credential: IngestCredential) -> None:
 
 
 def _refuse_unsafe_relay(request: Request, credential: IngestCredential) -> None:
-    """Refuse a new remote site while the deployed apps could lose a record it was confirmed.
+    """Refuse a new remote site, or a new listener of one, while an app could lose its records.
 
     Raises:
         ProblemError: 409 ``relay_delivery_unsafe``, naming each setting to change.
@@ -1356,7 +1356,8 @@ async def apply_ingest_credential(
     answers 422 ``invalid_binding``. An edit is not refused for an org and source the stored
     one already names. Adding a source answers 503 and stores nothing while the deploy repo's
     remote does not answer. Where the deployed dfe-receiver's config schema has no
-    ``relay`` key it answers 409 ``relay_unsupported``. Creating one answers 409
+    ``relay`` key it answers 409 ``relay_unsupported``. It opens ``http`` alone unless
+    ``listeners`` names ``otlp``. Creating one, or adding a listener to one, answers 409
     ``relay_delivery_unsafe`` while a dfe-receiver or dfe-loader setting could lose a record the
     site was told is stored, naming each setting to change, or a config the engine cannot read.
     On Kubernetes it answers the same until the charts deploy the apps for remote sites.
@@ -1411,7 +1412,7 @@ async def apply_ingest_credential(
         )
     _refuse_forwards(registry, desired)
     _refuse_unread_relay(desired)
-    if current is None:
+    if current is None or set(desired.listeners) - set(current.listeners):
         await run_blocking(functools.partial(_refuse_unsafe_relay, request, desired))
     await run_blocking(functools.partial(_refuse_open_listeners, request, user, desired))
     await run_blocking(functools.partial(_refuse_wec, request, desired))

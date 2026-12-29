@@ -38,7 +38,7 @@ from dfe_engine.source.models import Source
 from dfe_engine.source.registry import read_tenancy_from
 from dfe_engine.yaml_utils import yaml_dump_string
 from tests.support.deploy_remote import remote_files, seeded_remote, write_meanwhile
-from tests.support.receiver_contract import mount_loader_with_no_queue
+from tests.support.receiver_contract import mount_loader_with_no_queue, mount_switched_off
 
 from .conftest import FakeRegistry
 
@@ -146,6 +146,7 @@ def _create_refusal(crud: GitCrud, settings: DFESettings) -> str:
     ("service", "setting", "refused", "taken"),
     [
         (RECEIVER, "server.acknowledgements.enabled", False, True),
+        (RECEIVER, "otlp.acknowledgements.enabled", False, True),
         (RECEIVER, ACKS, {"acks": 1}, {"acks": "all"}),
         (RECEIVER, ACKS, {" request.required.acks ": "0"}, {" request.required.acks ": -1}),
         (RECEIVER, f"{DLQ}.enabled", False, True),
@@ -254,6 +255,8 @@ def test_kafka_counts_only_where_there_is_a_broker(
 
 NESTED = [
     (RECEIVER, "SERVER__ACKNOWLEDGEMENTS__ENABLED", "false", "true"),
+    (RECEIVER, "OTLP__ACKNOWLEDGEMENTS__ENABLED", "false", "true"),
+    (RECEIVER, "OTLP", "{}", ""),
     (RECEIVER, "KAFKA__LIBRDKAFKA_OVERRIDES__ACKS", "1", "-1"),
     (RECEIVER, "ROUTING__DLQ__ENABLED", "no", "true"),
     (RECEIVER, "Routing__Dlq__Mode", '"kafka_only"', "cascade"),
@@ -492,6 +495,16 @@ def test_an_app_whose_own_default_is_wrong_deploys_only_with_it_mended(
 
     crud.delete(instances.HELMVARS_CLASS, _name(LOADER), ACTOR)
     assert crud.list(instances.HELMVARS_CLASS) == []
+
+
+@pytest.mark.parametrize("listener", ["server", "otlp"])
+def test_a_new_site_waits_on_no_setting_its_sync_writes(
+    crud, settings, tmp_path, monkeypatch, listener
+):
+    mount_switched_off(monkeypatch, tmp_path / "contract", RECEIVER, listener, "acknowledgements")
+    crud.put(instances.HELMVARS_CLASS, _name(RECEIVER), _doc(RECEIVER), ACTOR)
+
+    assert _create_refusal(crud, settings) == ""
 
 
 class TestOnCompose:
@@ -845,10 +858,13 @@ def test_a_stored_override_stops_only_a_write_that_changes_it(crud, settings, pa
     assert crud.put(instances.HELMVARS_CLASS, name, doc, ACTOR).changed
 
 
+@pytest.mark.parametrize("listener", ["server", "otlp"])
 @pytest.mark.parametrize(("value", "compiled"), [(True, True), (False, False)])
-def test_a_pack_reads_an_operator_s_acknowledgements_as_an_edit(crud, settings, value, compiled):
+def test_a_pack_reads_an_operator_s_acknowledgements_as_an_edit(
+    crud, settings, value, compiled, listener
+):
     read_tenancy_from(Tenancy)
-    path = "config.server.acknowledgements.enabled"
+    path = f"config.{listener}.acknowledgements.enabled"
     assert _refusal(crud, RECEIVER, {path: value}) == ""
 
     apps = PackApps(None, settings, StagedCrud(crud))  # ty: ignore[invalid-argument-type]
