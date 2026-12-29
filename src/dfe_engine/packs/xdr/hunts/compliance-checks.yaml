@@ -1,0 +1,17 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/hunts/compliance-checks.yaml
+# Purpose:   A check record comes at start, daily and on change, so a standing one matches daily
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: compliance-checks
+display_name: "TLS checks that fail or can't be told"
+cron: "*/15 * * * *"
+rules:
+  - compliance-check-failed
+  - compliance-check-unknown
+  - compliance-version-limit
+global_source_table_name: compliance
+checkpoint_timestamp_field: _timestamp_load

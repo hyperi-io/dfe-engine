@@ -1,0 +1,17 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/rules/compliance-check-unknown.yaml
+# Purpose:   A check of high or critical severity ended with no result
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: compliance-check-unknown
+display_name: A severe TLS check could not be told
+description: A check of high or critical severity ended with no result
+severity: medium
+source: compliance
+source_type: raw
+where_clause: >-
+  NOT endsWith(compliance_control, '.summary') AND
+  compliance_status_id = 0 AND event_severity >= 4

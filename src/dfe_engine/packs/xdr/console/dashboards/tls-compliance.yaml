@@ -1,0 +1,222 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/console/dashboards/tls-compliance.yaml
+# Purpose:   The TLS state of the XDR pack's hosts
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# A check's record comes once a day, so one more than 26 hours older than the range's end reads
+# No report, never a pass, as does a host with none. Host names are compared without case, in full
+# or by first label where one side has no domain.
+name: TLS compliance
+tags: [xdr]
+filters:
+  - id: host
+    type: QUERY_EXPRESSION
+    name: Host
+    expression: host_name
+    source: compliance
+    whereLanguage: sql
+tiles:
+  - id: silent
+    x: 0
+    y: 0
+    w: 6
+    h: 4
+    config:
+      configType: sql
+      displayType: number
+      name: Hosts with no TLS report
+      source: compliance
+      sqlTemplate: |-
+        WITH (
+          SELECT groupUniqArray(lower(ifNull(host_name, ''))) FROM $__sourceTable
+          WHERE _timestamp >= $__toTime - INTERVAL 26 HOUR
+            AND _timestamp <= $__toTime
+            AND _timestamp_load >= $__toTime - INTERVAL 27 HOUR
+        ) AS reported
+        SELECT uniqExact(lower(host_name)) AS "hosts"
+        FROM (
+          SELECT host_name FROM $__sourceTable
+          WHERE _timestamp >= $__fromTime - INTERVAL 26 HOUR
+            AND _timestamp <= $__toTime
+            AND _timestamp_load >= $__fromTime - INTERVAL 27 HOUR
+            AND $__filters
+          UNION ALL
+          SELECT host_name FROM `${data_database}`.`linux`
+          WHERE $__timeFilter(_timestamp)
+            AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+            AND $__filters
+          UNION ALL
+          SELECT host_name FROM `${data_database}`.`macos`
+          WHERE $__timeFilter(_timestamp)
+            AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+            AND $__filters
+          UNION ALL
+          SELECT host_name FROM `${data_database}`.`windows`
+          WHERE $__timeFilter(_timestamp)
+            AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+            AND $__filters
+        )
+        WHERE isNotNull(host_name)
+          AND NOT has(reported, lower(host_name))
+          AND NOT has(reported, splitByChar('.', lower(assumeNotNull(host_name)))[1])
+          AND NOT (position(host_name, '.') = 0
+                   AND has(arrayMap(x -> splitByChar('.', x)[1], reported), lower(host_name)))
+  - id: failures
+    x: 6
+    y: 0
+    w: 18
+    h: 8
+    config:
+      configType: sql
+      displayType: stacked_bar
+      name: Failed checks over time
+      source: compliance
+      sqlTemplate: |-
+        SELECT $__timeInterval(_timestamp) AS ts,
+               compliance_control AS control,
+               uniqExact(compliance_finding_uid) AS "findings"
+        FROM $__sourceTable
+        WHERE $__timeFilter(_timestamp)
+          AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+          AND $__filters
+          AND compliance_status_id = 3 AND NOT endsWith(compliance_control, '.summary')
+        GROUP BY ts, control
+        ORDER BY ts, control
+  - id: host-state
+    x: 0
+    y: 8
+    w: 24
+    h: 9
+    config:
+      configType: sql
+      displayType: table
+      name: State of each host
+      source: compliance
+      sqlTemplate: |-
+        SELECT host AS "Host", state AS "State", failed AS "Failed", unreadable AS "Unknown",
+               last_scan AS "Last scan"
+        FROM (
+          SELECT argMax(name, last_record) AS host,
+                 multiIf(countIf(code IN ('checks_error', 'profile_error', 'untrusted', 'error')) > 0, 'Nothing checked',
+                         countIf(code = 'fail' OR (code = '' AND failed_checks > 0)) > 0, 'Fail',
+                         countIf(code = 'stale') > 0 OR max(last_record) < $__toTime - INTERVAL 26 HOUR, 'No report',
+                         countIf(code = 'unknown') > 0, 'Unknown',
+                         countIf(code = 'warn') > 0, 'Warning',
+                         countIf(code = 'met') > 0, 'Pass',
+                         countIf(code = 'none_apply') > 0, 'Nothing to check',
+                         'No scan') AS state,
+                 sumIf(failed_checks, code != 'stale') AS failed,
+                 sumIf(unreadable_checks, code != 'stale') AS unreadable,
+                 max(scanned) AS last_scan
+          FROM (
+            SELECT argMax(host_name, _timestamp) AS name,
+                   max(_timestamp) AS last_record,
+                   maxOrNullIf(_timestamp, endsWith(compliance_control, '.summary')) AS scanned,
+                   if(scanned < $__toTime - INTERVAL 26 HOUR, 'stale',
+                      argMaxIf(ifNull(compliance_status_code, ''), _timestamp, endsWith(compliance_control, '.summary'))) AS code,
+                   argMaxIf(ifNull(compliance_report_failed, 0), _timestamp, endsWith(compliance_control, '.summary')) AS failed_checks,
+                   argMaxIf(ifNull(compliance_report_unreadable, 0), _timestamp, endsWith(compliance_control, '.summary')) AS unreadable_checks
+            FROM $__sourceTable
+            WHERE _timestamp >= $__fromTime - INTERVAL 26 HOUR
+              AND _timestamp <= $__toTime
+              AND _timestamp_load >= $__fromTime - INTERVAL 27 HOUR
+              AND $__filters
+            GROUP BY lower(host_name), compliance_product_name, compliance_control
+          )
+          GROUP BY lower(name)
+          UNION ALL
+          WITH (
+            SELECT groupUniqArray(lower(ifNull(host_name, ''))) FROM $__sourceTable
+            WHERE _timestamp >= $__fromTime - INTERVAL 26 HOUR
+              AND _timestamp <= $__toTime
+              AND _timestamp_load >= $__fromTime - INTERVAL 27 HOUR
+          ) AS listed
+          SELECT any(host_name) AS host, 'No report' AS state, 0 AS failed, 0 AS unreadable,
+                 CAST(NULL, 'Nullable(DateTime64(3))') AS last_scan
+          FROM (
+            SELECT host_name FROM `${data_database}`.`linux`
+            WHERE $__timeFilter(_timestamp)
+              AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+              AND $__filters
+            UNION ALL
+            SELECT host_name FROM `${data_database}`.`macos`
+            WHERE $__timeFilter(_timestamp)
+              AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+              AND $__filters
+            UNION ALL
+            SELECT host_name FROM `${data_database}`.`windows`
+            WHERE $__timeFilter(_timestamp)
+              AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
+              AND $__filters
+          )
+          WHERE isNotNull(host_name)
+            AND NOT has(listed, lower(host_name))
+            AND NOT has(listed, splitByChar('.', lower(assumeNotNull(host_name)))[1])
+            AND NOT (position(host_name, '.') = 0
+                     AND has(arrayMap(x -> splitByChar('.', x)[1], listed), lower(host_name)))
+          GROUP BY lower(host_name)
+        )
+        ORDER BY indexOf(['Nothing checked', 'Fail', 'No report', 'No scan', 'Unknown', 'Warning'], state) = 0,
+                 indexOf(['Nothing checked', 'Fail', 'No report', 'No scan', 'Unknown', 'Warning'], state),
+                 host
+        LIMIT 500
+  - id: unchecked
+    x: 0
+    y: 17
+    w: 24
+    h: 6
+    config:
+      configType: sql
+      displayType: table
+      name: Hosts whose last scan checked nothing
+      source: compliance
+      sqlTemplate: |-
+        SELECT argMax(host_name, _timestamp) AS "Host",
+               compliance_control AS "Set",
+               argMax(compliance_status_code, _timestamp) AS "Why",
+               argMax(compliance_status_detail, _timestamp) AS "Detail",
+               max(_timestamp) AS "Last scan"
+        FROM $__sourceTable
+        WHERE _timestamp >= $__fromTime - INTERVAL 26 HOUR
+          AND _timestamp <= $__toTime
+          AND _timestamp_load >= $__fromTime - INTERVAL 27 HOUR
+          AND $__filters
+          AND endsWith(compliance_control, '.summary')
+        GROUP BY lower(host_name), compliance_product_name, compliance_control
+        HAVING argMax(ifNull(compliance_status_code, ''), _timestamp) IN ('checks_error', 'profile_error', 'untrusted', 'error')
+          AND max(_timestamp) >= $__toTime - INTERVAL 26 HOUR
+        ORDER BY 1, 2
+        LIMIT 500
+  - id: findings
+    x: 0
+    y: 23
+    w: 24
+    h: 12
+    config:
+      configType: sql
+      displayType: table
+      name: Latest result of each check
+      source: compliance
+      sqlTemplate: |-
+        SELECT argMax(host_name, _timestamp) AS "Host",
+               argMax(compliance_control, _timestamp) AS "Check",
+               argMax(compliance_target_name, _timestamp) AS "Target",
+               if(max(_timestamp) < $__toTime - INTERVAL 26 HOUR, 'No report',
+                  argMax(ifNull(compliance_status_code, ''), _timestamp)) AS "Result",
+               argMax(event_severity, _timestamp) AS "Severity",
+               argMax(compliance_check_outside, _timestamp) AS "Outside",
+               argMax(compliance_check_wanted, _timestamp) AS "Wanted",
+               max(_timestamp) AS "Last"
+        FROM $__sourceTable
+        WHERE _timestamp >= $__fromTime - INTERVAL 26 HOUR
+          AND _timestamp <= $__toTime
+          AND _timestamp_load >= $__fromTime - INTERVAL 27 HOUR
+          AND $__filters
+          AND compliance_finding_uid != ''
+        GROUP BY compliance_finding_uid
+        HAVING argMax(ifNull(compliance_status_code, ''), _timestamp) != 'removed'
+        ORDER BY argMax(compliance_status_id, _timestamp) IN (1, 99), 5 DESC, 1, 2
+        LIMIT 500

@@ -1,0 +1,16 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/hunts/compliance-not-checked.yaml
+# Purpose:   Runs the rule on scans that checked nothing once a day
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+# A summary follows every scan, so a tighter schedule would repeat the alert all day.
+name: compliance-not-checked
+display_name: "TLS scans that checked nothing"
+cron: "0 6 * * *"
+rules:
+  - compliance-not-checked
+global_source_table_name: compliance
+checkpoint_timestamp_field: _timestamp_load

@@ -1,0 +1,17 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/rules/compliance-check-failed.yaml
+# Purpose:   A host's setting is outside its TLS profile
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: compliance-check-failed
+display_name: A TLS check failed
+description: A host's setting is outside its TLS profile
+severity: high
+source: compliance
+source_type: raw
+where_clause: >-
+  NOT endsWith(compliance_control, '.summary') AND
+  compliance_status_id = 3 AND ifNull(compliance_status_code, '') != 'version_limit'

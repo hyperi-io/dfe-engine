@@ -1,0 +1,17 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/rules/compliance-not-checked.yaml
+# Purpose:   A scan summary says the host's checks did not run
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: compliance-not-checked
+display_name: A TLS scan checked nothing
+description: A scan summary says the host's checks did not run
+severity: high
+source: compliance
+source_type: raw
+where_clause: >-
+  endsWith(compliance_control, '.summary') AND
+  compliance_status_code IN ('checks_error', 'profile_error', 'untrusted', 'error')

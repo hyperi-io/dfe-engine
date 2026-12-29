@@ -805,9 +805,12 @@ def test_the_xdr_pack_runs_core_rules_on_its_own_sources(bench: Bench) -> None:
     made = pass_now(bench.app)
 
     assert made.state is PassState.DONE, made.detail
-    assert set(bench.crud.list("hunts")) == {f"feeds_{name}" for name in core}
+    own = {"compliance-checks", "compliance-not-checked"}
+    assert set(bench.crud.list("hunts")) == own | {f"feeds_{name}" for name in core}
     ran = {
         (rule["origin"]["source"], rule["origin"]["item"])
         for rule in (bench.crud.get("rules", name) for name in bench.crud.list("rules"))
+        # The pack's own rules come from no feed.
+        if rule.get("origin")
     }
     assert ran == {(name, _sigma_id(f"{name}-proof")) for name in core}

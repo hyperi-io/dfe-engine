@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """A pack's sources go first in the receiver's rule order, and leave nothing in it behind."""
 
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,30 @@ def test_an_update_leaves_the_order_an_operator_gave_its_sources(bench: Bench) -
     updated = actions(bench.ok(bench.act(BAKERY, "update")))
     assert (updated["sources/deliveries"], updated["sources/drops"]) == ("delete", "create")
     assert _order(bench) == ["source.drops", "source.oven-temps", "source.generic"]
+
+
+def test_the_xdr_update_from_1_1_0_puts_compliance_ahead_of_a_windows_source(
+    bench: Bench,
+) -> None:
+    """A source that takes every Windows channel would otherwise take compliance's."""
+    shipped = shipped_packs_directory() / "xdr"
+    folder = bench.packs / "xdr"
+    shipped.copy(folder)
+    for added in [*folder.rglob("*compliance*")]:
+        added.unlink()
+    needs = yaml_load(folder / "pack.yaml")["needs"]
+    needs["apps"] = [app for app in needs["apps"] if app["source"] != "compliance"]
+    edit(folder / "pack.yaml", version="1.1.0", needs=needs)
+    bench.install("xdr")
+    older = ["source.windows-forwarded", "source.linux", "source.macos", "source.windows"]
+    _store_order(bench, *older)
+
+    shutil.rmtree(folder)
+    shipped.copy(folder)
+    updated = actions(bench.ok(bench.act("xdr", "update")))
+
+    assert updated["sources/compliance"] == "create"
+    assert _order(bench) == ["source.compliance", *older]
 
 
 def test_an_order_that_cannot_be_read_is_left_by_a_remove(bench: Bench) -> None:

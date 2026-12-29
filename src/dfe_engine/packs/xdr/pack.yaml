@@ -8,12 +8,13 @@
 
 name: xdr
 title: Endpoint detection and response
-version: 1.1.0
-summary: Sources, dashboards and SigmaHQ's core detection rules for Windows, Linux and macOS endpoints.
+version: 1.2.0
+summary: Sources, dashboards and detection rules for Windows, Linux and macOS endpoints, with their TLS compliance.
 licence: BUSL-1.1
 needs:
   dfe: ">=2.2.7"
   apps:
+    - { app: dfe-transform-elastic, source: compliance }
     - { app: dfe-transform-elastic, source: linux }
     - { app: dfe-transform-elastic, source: macos }
     - { app: dfe-transform-elastic, source: windows }
