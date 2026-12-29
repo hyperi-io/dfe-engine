@@ -455,6 +455,7 @@ COMPLIANCE_XML = (
     "<Channel>HyperI-Compliance</Channel></System>"
     f"<EventData><Data>{_line(FAILED)}</Data></EventData></Event>"
 )
+COMPLIANCE_CHANNEL_XML = "<Channel>HyperI-Compliance</Channel>"
 CHANNEL_FIELDS = {"Channel": "HyperI-Compliance", "EventRecordID": 5, "ProviderName": "HyperI"}
 OTEL_CHANNEL = {"channel": "HyperI-Compliance", "record_id": 5, "event_id": {"id": 2003}}
 AGENT_CHANNEL = {
@@ -526,6 +527,11 @@ COMPLIANCE_LINES = [
     pytest.param({"body": CHANNEL_FIELDS}, id="fluent-bit-fields-over-otlp"),
     pytest.param({"body": OTEL_CHANNEL}, id="otel-fields"),
     pytest.param(_otlp(COMPLIANCE_XML), id="otlp-text-xml"),
+    # Windows renders its XML with single quotes.
+    pytest.param(
+        _otlp({"System": COMPLIANCE_XML.replace(NAMESPACE, NAMESPACE.replace('"', "'"))}),
+        id="otlp-text-fluent-bit-xml",
+    ),
     pytest.param(_otlp(CHANNEL_FIELDS), id="otlp-text-fluent-fields"),
     pytest.param(_otlp(OTEL_CHANNEL), id="otlp-text-otel-fields"),
 ]
@@ -544,6 +550,14 @@ def test_a_compliance_record_goes_to_its_own_source(record: dict):
     assert _receiver(sources, IngestRules()).evaluate(record).value("_source") == "compliance"
 
 
+def _quoting_windows_event(body: str, attributes: str, quoted: str) -> dict:
+    """hyperi-agent's OTLP form of a Windows event whose rendered message quotes *quoted*."""
+    return {
+        body: f"Process created. Command line: findstr {quoted}",
+        attributes: {"hyperi_dataset": "windows.security"},
+    }
+
+
 @pytest.mark.parametrize(
     ("record", "source"),
     [
@@ -551,6 +565,35 @@ def test_a_compliance_record_goes_to_its_own_source(record: dict):
         ({"winlog": {"channel": "Security", "event_id": "4625"}}, "windows"),
         ({"message": "hyperi-tls: {}", "appname": "sshd"}, None),
         (FAILED | {"metadata": {"product": {"vendor_name": "Acme", "name": "scan"}}}, None),
+        (FAILED | {"class_uid": 4001}, None),
+        # A record that only quotes the channel stays with its own source.
+        (_otlp(f"{AUDIT} a1={COMPLIANCE_CHANNEL_XML}"), "linux"),
+        (_otlp(f'{AUDIT} a1="channel":"HyperI-Compliance"'), "linux"),
+        (_otlp(f'{AUDIT} a1="Channel":"HyperI-Compliance"'), "linux"),
+        (_quoting_windows_event("Body", "LogAttributes", COMPLIANCE_CHANNEL_XML), "windows"),
+        (
+            _quoting_windows_event("Body", "LogAttributes", '"channel":"HyperI-Compliance"'),
+            "windows",
+        ),
+        (
+            _quoting_windows_event("Body", "LogAttributes", '"Channel":"HyperI-Compliance"'),
+            "windows",
+        ),
+        (_otlp(FLUENT_BIT_XML | {"Message": COMPLIANCE_CHANNEL_XML}), "windows"),
+        (
+            _otlp(
+                WINDOWS_XML.replace("&lt;Provider", '"channel":"HyperI-Compliance" &lt;Provider')
+            ),
+            "windows",
+        ),
+        (
+            {
+                "appname": "hyperi-agent",
+                "msgid": "windows.security",
+                "message": 'powershell -c \'"channel":"HyperI-Compliance"\'',
+            },
+            "windows",
+        ),
         # hyperi-agent with `routing_tags` off names no dataset, over HTTPS or syslog.
         ({"source": AGENT_REPORT["source"], "event": FAILED}, None),
         (_over_syslog({"event": FAILED}) | {"msgid": "agent"}, None),

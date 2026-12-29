@@ -14,9 +14,12 @@ match:
         - { field: _tags.hyperi.dataset, operator: exists, negate: true }
     - { field: attributes.hyperi_dataset, operator: equals, value: hyperi.compliance }
     - { field: LogAttributes.hyperi_dataset, operator: equals, value: hyperi.compliance }
-    # The record as the whole event, which is what an HTTPS post of it is.
+    # The record as the whole event, which is what an HTTPS post of it is. Its class is a
+    # compliance finding or a product's lifecycle record.
     - all:
-        - { field: class_uid, operator: exists }
+        - any:
+            - { field: class_uid, operator: equals, value: "2003" }
+            - { field: class_uid, operator: equals, value: "6002" }
         - { field: metadata.product.vendor_name, operator: equals, value: HyperI }
     # edge-integration-linux over syslog, then edge-integration-macos.
     - { field: appname, operator: equals, value: hyperi-tls }
@@ -28,6 +31,7 @@ match:
     - { field: event.system.channel, operator: equals, value: HyperI-Compliance }
     - all:
         - { field: appname, operator: equals, value: hyperi-agent }
+        - { field: message, operator: starts_with, value: "{" }
         - { field: message, operator: includes, value: '"channel":"HyperI-Compliance"' }
     # The channel's event as XML from Fluent Bit, OpenTelemetry and NXLog.
     - all:
@@ -46,14 +50,25 @@ match:
     - { field: Channel, operator: equals, value: HyperI-Compliance }
     - { field: body.Channel, operator: equals, value: HyperI-Compliance }
     - { field: body.channel, operator: equals, value: HyperI-Compliance }
-    # And as JSON text, the receiver's default for OTLP.
+    # And as text, the receiver's default for OTLP. A quoted copy of either form is escaped
+    # inside JSON or XML, so the text's start tells it apart.
     - all:
+        - { field: Body, operator: starts_with, value: "<Event " }
         - { field: Body, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
         - { field: LogAttributes, operator: exists }
+    # Fluent Bit's XML in a JSON object, matched from the key to the channel's provider.
     - all:
+        - { field: Body, operator: starts_with, value: "{" }
+        - field: Body
+          operator: includes
+          value: "\"System\":\"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='HyperI-Compliance'"
+        - { field: LogAttributes, operator: exists }
+    - all:
+        - { field: Body, operator: starts_with, value: "{" }
         - { field: Body, operator: includes, value: '"Channel":"HyperI-Compliance"' }
         - { field: LogAttributes, operator: exists }
     - all:
+        - { field: Body, operator: starts_with, value: "{" }
         - { field: Body, operator: includes, value: '"channel":"HyperI-Compliance"' }
         - { field: LogAttributes, operator: exists }
 schema:
