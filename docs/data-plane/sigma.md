@@ -317,11 +317,12 @@ dfe-schemas ships a default Sigma map, `registries/field-maps/sigma/_default.yam
 
 | Path | Permission |
 |---|---|
-| `/api/v1/feeds`, items, choices and sync | `feeds:read`, `feeds:write` |
+| `/api/v1/feeds` and sync | `feeds:read`, `feeds:write` |
+| a feed's items and choices | `rule_groups:read`, `rule_groups:write` |
 | `/api/v1/rule-groups` and `/preview` | `rule_groups:read`, `rule_groups:write` |
 | `/api/v1/rule-decisions` | `rule_groups:read` |
 
-Feeds are for `admin`. `data_analyst` writes rule groups. A caller bound to orgs sees the decisions of their own. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
+Feeds are for `admin`. `data_analyst` writes rule groups and choices. A caller bound to orgs sees the decisions of their own. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
 
 ## Query cost attribution + the cost leaderboard
 
