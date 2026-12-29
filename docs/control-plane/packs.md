@@ -163,7 +163,7 @@ parameters:
 
 - Each content file is the body of that object's create call, named after the object.
 - A hunt has no `customers` and a rule group no `orgs`. Both come from the install.
-- A pack reads its own sources and rules, an operator's, and those of a pack in `needs.packs`. Content that reads any other pack's is rejected.
+- A pack reads its own sources, rules and feeds, an operator's, and those of a pack in `needs.packs`. Content that reads any other pack's is rejected.
 - `covers` lists the datasets each source takes, with `*` at the end for any ending. The plan and the install then warn of each deployed source with a match on one of them. It rejects nothing. A deployed source that matches on what a record holds, such as how its line starts, gets no warning. A test holds every shipped pack's datasets to those in the dfe-schemas catalogue.
 - `needs.dfe` is a version range. Where the engine can't tell which DFE version runs, the response has a warning in place of the check.
 - A pack holds YAML and JSON files alone. A symlink, any other file, an unknown directory or an unknown manifest key makes the whole pack invalid.

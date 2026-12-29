@@ -173,6 +173,7 @@ def _is_transient(exc: BaseException, *, outer: BaseException | None = None) -> 
 _CLONE_STAGING = ".clone-staging"
 # In ``.git``: the paths of a write that hasn't finished, for a process killed part way.
 _UNFINISHED_WRITE = "dfe-unfinished-write"
+_TAKE_OFF = "take off "
 # The held repo this context is taking up.
 _TAKING_UP: ContextVar[GitopsRepo | None] = ContextVar("dfe_gitops_taking_up", default=None)
 # The clones whose head this scope has already taken. None outside a scope.
@@ -322,6 +323,8 @@ class ReviewBranchFile:
     """When that commit was made, in seconds since the epoch."""
     base: str | None = field(default=None, compare=False)
     """The commit id of that merge base, None when the branches share no history."""
+    removed: bool = False
+    """Whether the branch removes the file, where *content* is empty."""
 
 
 # Every review branch gitcrud opens is named under this (gitcrud/routing.pr_branch_name).
@@ -507,21 +510,25 @@ def _branch_changes(
     holds: Callable[[str, str, Callable[[], str]], bool] | None = None,
     *,
     nested: bool = False,
+    deletions: bool = False,
 ) -> list[ReviewBranchFile]:
     """The files in ``directory`` that merging review branch ``ref`` would change.
 
     Of those, only the ones *holds* picks. It is asked first, since the walk that finds the
     merge base costs far more than one file. A file the tracked branch has *held* as the
-    review branch does is left out before either.
+    review branch does is left out before either. With *deletions* a file the branch
+    removed, which the tracked branch still has, is listed with empty content.
     """
     branch = _branch_name(ref)
+    own = _directory_blobs(repo, head, directory, nested=nested)
     files = {
         name: blob
-        for name, blob in _directory_blobs(repo, head, directory, nested=nested).items()
+        for name, blob in own.items()
         if held.get(name) != blob
         and (holds is None or holds(branch, _file_name(name), lambda blob=blob: _text(repo[blob])))
     }
-    if not files:
+    absent = held.keys() - own.keys() if deletions else set()
+    if not files and not absent:
         return []
     base = None if tracked is None else _merge_base(repo, head, tracked)
     before = _directory_blobs(repo, base, directory, nested=nested)
@@ -542,6 +549,19 @@ def _branch_changes(
                 base=None if base is None else base.decode(),
             )
         )
+    changed += [
+        ReviewBranchFile(
+            branch=branch,
+            name=_file_name(name),
+            content="",
+            base_content=_text(repo[before[name]]),
+            message=commit.message.decode("utf-8", errors="replace"),
+            committed_at=commit.commit_time,
+            base=None if base is None else base.decode(),
+            removed=True,
+        )
+        for name in sorted(absent & before.keys())
+    ]
     return changed
 
 
@@ -816,6 +836,7 @@ class GitopsRepo:
         holds: Callable[[str, str, Callable[[], str]], bool] | None = None,
         unmerged: Callable[[str], None] | None = None,
         nested: bool = False,
+        deletions: bool = False,
     ) -> list[ReviewBranchFile]:
         """Each file directly in ``directory`` that merging a review branch would change.
 
@@ -844,6 +865,7 @@ class GitopsRepo:
             unmerged: Told the name of each picked branch that the tracked branch's
                 history does not hold.
             nested: Look in the directories below it as well, naming each file by its path.
+            deletions: List the files a branch removes as well, with empty content.
 
         Returns:
             The changed files, by branch and then name.
@@ -874,7 +896,15 @@ class GitopsRepo:
                 if unmerged is not None:
                     unmerged(_branch_name(ref))
                 found += _branch_changes(
-                    repo, ref, head, tracked, held, directory, holds, nested=nested
+                    repo,
+                    ref,
+                    head,
+                    tracked,
+                    held,
+                    directory,
+                    holds,
+                    nested=nested,
+                    deletions=deletions,
                 )
         return found
 
@@ -906,6 +936,34 @@ class GitopsRepo:
         with self._lock, Repo(str(self._path)) as repo:
             refs: dict[bytes, bytes] = dict(repo.get_refs().items())
         return BranchHeads(refs, refs.get(b"HEAD"))
+
+    def listed_branch_heads(self) -> BranchHeads:
+        """Every branch as the remote lists it now, for a read that mustn't wait on a write.
+
+        It fetches nothing, so a branch whose commit this clone hasn't got yet is left out.
+        A remote that doesn't answer inside the read timeout, or a clone that doesn't push,
+        gives this clone's own branches.
+
+        Raises:
+            GitopsUnavailableError: The deploy repo is not attached.
+        """
+        from dulwich.repo import Repo
+
+        held = self.branch_heads(fetch=False)
+        if not self.pushes():
+            return held
+        try:
+            listed = self._remote_op(lambda _errstream: self._ls_remote()).refs
+        except GitopsRemoteError as exc:
+            self._note_unreachable(exc)
+            return held
+        with Repo(str(self._path)) as repo:
+            refs: dict[bytes, bytes] = {
+                ref: sha
+                for ref, sha in listed.items()
+                if sha is not None and sha in repo.object_store
+            }
+        return BranchHeads(refs, held.tracked)
 
     @contextmanager
     def history(self, heads: BranchHeads) -> Generator[TrackedHistory]:
@@ -1652,7 +1710,7 @@ class GitopsRepo:
             if not self._has_staged():
                 return PublishResult(changed=False)
             with self._discarding_on_failure(batch.artifacts):
-                sha = self._commit(batch.commit_message())
+                sha = self._commit(batch.commit_message(), unpushed=self.pushes())
             self._pushing = self.pushes()
         written = sorted([*batch.artifacts, *batch.deletions])
         return self._push_tracked(
@@ -1839,8 +1897,13 @@ class GitopsRepo:
         """Put right what a process killed part way through a write left behind.
 
         Its lock files would refuse every later write, and what it staged would be read
-        and committed as another write's. Call as the server starts, with no write of
-        this clone running. :meth:`ensure` calls it again where it failed.
+        and committed as another write's. A commit it was still pushing is taken off the
+        tracked branch, unless a later one is on top. One the remote took just before the
+        kill goes too, and is back once the remote is next reached. Taking off a first commit
+        leaves an empty clone, which serves nothing until the remote is reached.
+
+        Call as the server starts, with no write of this clone running. :meth:`ensure`
+        calls it again where it failed.
 
         Raises:
             OSError: A lock file or the tree can't be put back.
@@ -1855,30 +1918,32 @@ class GitopsRepo:
                     lock.unlink()
                     logger.warning("Removed a git lock a killed process left", lock=str(lock))
             if (left := self._unfinished()) is not None:
-                base, paths = left
+                commit, paths = left
                 logger.warning("Undoing a write a killed process left part done", paths=len(paths))
-                if base:
-                    self._take_off_tracked_branch(base)
+                if commit and commit == self.head_revision():
+                    self._take_back(commit, None)
                 self._discard_staged(paths)
             self._unrecovered = False
 
     def _unfinished(self) -> tuple[str, list[str]] | None:
-        """The head a review write started from, else empty, and the paths it touches."""
+        """The commit to take off main, else empty, and the paths the write touches."""
         marker = self._path / ".git" / _UNFINISHED_WRITE
         if not marker.is_file():
             return None
-        base, *paths = marker.read_text(encoding="utf-8").split("\n")
-        return base, paths
+        first, *paths = marker.read_text(encoding="utf-8").split("\n")
+        # An older engine wrote the head to go back to here, with no prefix.
+        commit = first.removeprefix(_TAKE_OFF) if first.startswith(_TAKE_OFF) else ""
+        return commit, paths
 
-    def _note_unfinished(self, paths: Iterable[str], *, review_base: str = "") -> None:
+    def _note_unfinished(self, paths: Iterable[str], *, commit: str = "") -> None:
         """Record what a write is about to touch, before it touches it.
 
-        ``review_base`` is the tracked head, which a review write must leave as it was.
+        ``commit`` is the one main is about to move to, which mustn't stay there after a kill.
         """
         marker = self._path / ".git" / _UNFINISHED_WRITE
-        base, held = self._unfinished() or ("", [])
+        noted, held = self._unfinished() or ("", [])
         staged = marker.with_suffix(".new")
-        lines = [review_base or base, *sorted({*held, *paths})]
+        lines = [f"{_TAKE_OFF}{commit or noted}", *sorted({*held, *paths})]
         staged.write_text("\n".join(lines), encoding="utf-8", newline="\n")
         staged.replace(marker)
 
@@ -1956,9 +2021,9 @@ class GitopsRepo:
             if branch and base_head is None:
                 raise ValueError("cannot open a review branch: the deploy repo has no commits yet")
 
-            if branch:
-                self._note_unfinished([], review_base=cast("str", base_head))
-            sha_str, written = self._stage_and_commit(artifacts, deletions, message)
+            sha_str, written = self._stage_and_commit(
+                artifacts, deletions, message, unpushed=bool(branch) or refs is not None
+            )
             if sha_str is None:
                 logger.info("Gitops repo unchanged; skipping commit")
                 return PublishResult(changed=False, files=written)
@@ -2115,7 +2180,9 @@ class GitopsRepo:
                         "Gitops push rejected; re-applying the write on the remote head",
                         error=str(beaten),
                     )
-                    sha, written = self._stage_and_commit(artifacts, deletions, message)
+                    sha, written = self._stage_and_commit(
+                        artifacts, deletions, message, unpushed=True
+                    )
                 if sha is None:
                     logger.info("Gitops repo unchanged after the remote caught up")
                     return PublishResult(changed=False, files=written)
@@ -2160,6 +2227,7 @@ class GitopsRepo:
             with self._lock:
                 if remote_head is not None and self._descends(remote_head, sha.encode()):
                     self._move_onto(remote_head, discard_local=False)
+                    self._forget_unfinished()
                     logger.info(
                         "Gitops push had landed; took the remote head past it",
                         commit=sha,
@@ -2167,10 +2235,12 @@ class GitopsRepo:
                     )
                     return None
                 self._take_back(sha, remote_head)
+                self._forget_unfinished()
             if unanswered or remote_head is None:
                 exc.unconfirmed = not isinstance(exc, GitopsRefusedError)
                 raise
             return exc
+        self._forget_unfinished()
         return None
 
     def _take_back(self, sha: str, remote_head: bytes | None) -> None:
@@ -2275,8 +2345,10 @@ class GitopsRepo:
         artifacts: Mapping[str, str | bytes],
         deletions: list[str] | None,
         message: str,
+        *,
+        unpushed: bool,
     ) -> tuple[str | None, list[str]]:
-        """Write and stage the artifacts. Commit when anything changed.
+        """Write and stage the artifacts. Commit when anything changed, as :meth:`_commit` does.
 
         Returns the commit SHA (None when nothing was staged) and the paths touched.
         """
@@ -2284,18 +2356,37 @@ class GitopsRepo:
             written = self._stage(artifacts, deletions)
             if not self._has_staged():
                 return None, written
-            return self._commit(message), written
+            return self._commit(message, unpushed=unpushed), written
 
-    def _commit(self, message: str) -> str:
-        """Commit the index as it stands and return the new commit's SHA."""
+    def _commit(self, message: str, *, unpushed: bool) -> str:
+        """Commit the index as it stands and return the new commit's SHA.
+
+        An ``unpushed`` commit may not stay on the tracked branch if the process is killed,
+        so it is on record before the branch moves to it.
+        """
+        from dulwich.objects import ObjectID
+        from dulwich.refs import HEADREF
+        from dulwich.repo import Repo
+
         self._pack_loose_objects()
-        sha = porcelain.commit(
-            str(self._path),
-            message=message.encode(),
-            author=self._author,
-            committer=self._author,
-        )
-        return sha.decode() if isinstance(sha, bytes) else str(sha)
+        head = self.head_revision()
+        parent = None if head is None else ObjectID(head.encode())
+        author_timezone, commit_timezone = porcelain.get_user_timezones()
+        with Repo(str(self._path)) as repo:
+            sha = repo.get_worktree().commit(
+                message=message.encode(),
+                author=self._author,
+                author_timezone=author_timezone,
+                committer=self._author,
+                commit_timezone=commit_timezone,
+                ref=None,
+                merge_heads=[] if parent is None else [parent],
+            )
+            if unpushed:
+                self._note_unfinished([], commit=sha.decode())
+            if not repo.refs.set_if_equals(HEADREF, parent, sha):
+                raise RuntimeError("the gitops clone's branch moved during a commit")
+        return sha.decode()
 
     def _pack_loose_objects(self) -> None:
         """Pack the clone's loose objects once ``pack.loose_objects`` have built up.
@@ -2448,7 +2539,7 @@ class GitopsRepo:
     def _take_off_tracked_branch(self, base_head: str) -> None:
         """Take the review commit just made off the tracked branch, so main is untouched.
 
-        ``porcelain.commit`` advanced the CURRENT branch (HEAD) to it. We wind the
+        :meth:`_commit` advanced the CURRENT branch (HEAD) to it. We wind the
         tracked branch back to ``base_head`` and hard-reset the work tree. Caller holds
         the tree lock, and points a side branch at the commit.
         """

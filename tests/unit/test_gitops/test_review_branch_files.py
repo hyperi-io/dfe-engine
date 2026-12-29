@@ -266,3 +266,24 @@ def test_names_that_are_not_utf8_are_read(tmp_path):
     [change] = repo.review_branch_files("config/hunts")
 
     assert (change.branch, change.name) == ("dfe/hunt/caf\ufffd/1", "caf\ufffd.yaml")
+
+
+def test_a_listing_leaves_out_a_branch_this_clone_has_not_fetched(tmp_path):
+    remote, branch = seeded_remote(tmp_path)
+    here = _pushing(tmp_path, "here", remote, branch)
+    here.publish({"config/hunts/m.yaml": "m: 1\n"}, "main")
+    there = _pushing(tmp_path, "there", remote, branch)
+    here.publish({"config/hunts/a.yaml": "a: 1\n"}, "r", branch="dfe/hunt/x/1")
+    there.publish({"config/hunts/b.yaml": "b: 1\n"}, "r", branch="dfe/hunt/y/1")
+
+    def listed() -> list[str]:
+        heads = here.listed_branch_heads()
+        files = here.review_branch_files("config/hunts", heads=heads, deletions=True)
+        return [file.branch for file in files]
+
+    assert listed() == ["dfe/hunt/x/1"]
+    here.branch_heads()
+    assert listed() == ["dfe/hunt/x/1", "dfe/hunt/y/1"]
+    for gone, left in (("x", "y"), ("y", None)):
+        porcelain.branch_delete(str(remote), f"dfe/hunt/{gone}/1")
+        assert listed() == ([f"dfe/hunt/{left}/1"] if left else [])

@@ -59,6 +59,18 @@ def write_meanwhile(monkeypatch, crud, method: str, change, *, times: int = 1) -
     monkeypatch.setattr(crud, method, write_after)
 
 
+def edit_branch(remote: Path, branch: str, path: str, text: str) -> None:
+    """Commit *text* at *path* on *branch* of the remote, as a person would."""
+    who = b"t <t@t>"
+    with TemporaryDirectory() as scratch:
+        porcelain.clone(str(remote), scratch, branch=branch.encode()).close()
+        file = Path(scratch) / path
+        file.write_text(text, encoding="utf-8")
+        porcelain.add(scratch, paths=[str(file)])
+        porcelain.commit(scratch, message=b"by hand", author=who, committer=who)
+        porcelain.push(scratch, str(remote), f"refs/heads/{branch}".encode())
+
+
 def merge_branch(remote: Path, branch: str) -> None:
     """Merge *branch* into the remote's default branch, with that branch as the first parent.
 

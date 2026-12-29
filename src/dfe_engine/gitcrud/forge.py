@@ -38,11 +38,12 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class PullRequest:
-    """A freshly opened review PR (or merge request)."""
+    """A review PR (or merge request)."""
 
     number: int
     url: str
     branch: str
+    closed: bool = False
 
 
 # GitHub and Forgejo say "pull request already exists", GitLab "open merge request already exists".
@@ -84,6 +85,16 @@ class ReviewFinder(Protocol):
 
     def find_open_pull_request(self, *, head: str, base: str) -> PullRequest | None:
         """The open review PR from *head* into *base*, None where there is none."""
+
+
+@runtime_checkable
+class ReviewRecords(Protocol):
+    """A forge that can also find a review PR a person closed."""
+
+    def find_pull_request(
+        self, *, head: str, base: str, seconds: float | None = None
+    ) -> PullRequest | None:
+        """The newest review PR from *head* into *base*, open or closed, else None."""
 
 
 @dataclass(frozen=True)
@@ -182,28 +193,54 @@ class _RestForge:
         Raises:
             ForgeError: The forge refused, or did not answer inside the lookup's time.
         """
+        return self._looked_up(head, base, _LOOKUP_TIMEOUT_SECONDS, closed=False)
+
+    def find_pull_request(
+        self, *, head: str, base: str, seconds: float | None = None
+    ) -> PullRequest | None:
+        """The newest review PR from *head* into *base*, open or closed, else None.
+
+        Args:
+            head: The branch the PR is from.
+            base: The branch it is into.
+            seconds: The time the caller has left, where that is less than a lookup's own.
+
+        Raises:
+            ForgeError: The forge refused, or did not answer inside the lookup's time.
+        """
+        most = _LOOKUP_TIMEOUT_SECONDS if seconds is None else min(seconds, _LOOKUP_TIMEOUT_SECONDS)
+        return self._looked_up(head, base, most, closed=True)
+
+    def _looked_up(
+        self, head: str, base: str, seconds: float, *, closed: bool
+    ) -> PullRequest | None:
         # A loop of its own: closing it doesn't wait for a name lookup still running.
         loop = asyncio.new_event_loop()
         try:
             return loop.run_until_complete(
-                asyncio.wait_for(self._lookup(head, base), _LOOKUP_TIMEOUT_SECONDS)
+                asyncio.wait_for(self._lookup(head, base, closed=closed), seconds)
             )
         except TimeoutError as exc:
             raise ForgeError(f"{self.provider} PR lookup timed out") from exc
         finally:
             loop.close()
 
-    async def _lookup(self, head: str, base: str) -> PullRequest | None:
+    async def _lookup(self, head: str, base: str, *, closed: bool) -> PullRequest | None:
         async with AsyncHttpClient(
             timeout=_LOOKUP_TIMEOUT_SECONDS,
             connect_timeout=_LOOKUP_TIMEOUT_SECONDS,
             retries=0,
             **self._tls.http_kwargs(self._base),
         ) as client:
-            return await self._find(client, head, base)
+            return await self._find(client, head, base, closed=closed)
 
-    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
-        """Each provider maps this to its own lookup by source and target branch."""
+    async def _find(
+        self, client: AsyncHttpClient, head: str, base: str, *, closed: bool
+    ) -> PullRequest | None:
+        """Each provider maps this to its own lookup by source and target branch.
+
+        With *closed* the newest is answered whatever its state.
+        """
         raise NotImplementedError
 
     def _post(self, url: str, *, json: dict, headers: dict[str, str]) -> Any:
@@ -280,10 +317,29 @@ class ForgejoForge(_RestForge):
         return {"Authorization": f"token {self._token}"} if self._token else {}
 
     @override
-    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
-        # The list takes no branch filter, and the lookup by branch pair answers the oldest
-        # request for it, closed ones included, so the open list is read a page at a time.
+    async def _find(
+        self, client: AsyncHttpClient, head: str, base: str, *, closed: bool
+    ) -> PullRequest | None:
         url = f"{self._base}/api/v1/repos/{self._owner}/{self._repo}/pulls"
+        shut = None
+        if closed:
+            # Of this repo's own branches, no fork's, but one PR alone whatever its state.
+            pair = f"{url}/{quote(base, safe='')}/{quote(head, safe='')}"
+            try:
+                known = await self._get(client, pair, headers=self._auth())
+            except ForgeError as exc:
+                if exc.status == 404:
+                    return None
+                raise
+            shut = PullRequest(
+                number=int(known.get("number", 0)),
+                url=self._link(known.get("html_url")),
+                branch=head,
+                closed=known["state"] != "open",
+            )
+            if not shut.closed:
+                return shut
+        # The list takes no branch filter, so it is read a page at a time.
         for page in itertools.count(1):
             params = {"state": "open", "sort": "recentupdate", "limit": 50, "page": page}
             found = await self._get(client, url, headers=self._auth(), params=params)
@@ -293,13 +349,15 @@ class ForgejoForge(_RestForge):
                 source, target = pr["head"], pr["base"]
                 # A fork may name its branch the same.
                 named = (source["ref"], target["ref"], source["repo_id"])
-                if named == (head, base, target["repo_id"]):
+                number = int(pr.get("number", 0))
+                newest = shut is None or number > shut.number
+                if newest and named == (head, base, target["repo_id"]):
                     return PullRequest(
-                        number=int(pr.get("number", 0)),
+                        number=number,
                         url=self._link(pr.get("html_url")),
                         branch=head,
                     )
-        return None
+        return shut
 
     @override
     def open_pull_request(self, *, head: str, base: str, title: str, body: str) -> PullRequest:
@@ -327,19 +385,27 @@ class GitHubForge(_RestForge):
         return headers
 
     @override
-    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
+    async def _find(
+        self, client: AsyncHttpClient, head: str, base: str, *, closed: bool
+    ) -> PullRequest | None:
         found = await self._get(
             client,
             f"{self._base}/repos/{self._owner}/{self._repo}/pulls",
             headers=self._headers(),
-            params={"state": "open", "head": f"{self._owner}:{head}", "base": base},
+            params={
+                "state": "all" if closed else "open",
+                "head": f"{self._owner}:{head}",
+                "base": base,
+            },
         )
         if not found:
             return None
+        first = max(found, key=lambda pr: pr.get("number", 0))
         return PullRequest(
-            number=int(found[0].get("number", 0)),
-            url=self._link(found[0].get("html_url")),
+            number=int(first.get("number", 0)),
+            url=self._link(first.get("html_url")),
             branch=head,
+            closed=first["state"] != "open",
         )
 
     @override
@@ -362,6 +428,10 @@ def _not_forked(merge_requests: list[dict]) -> list[dict]:
     return [mr for mr in merge_requests if mr["source_project_id"] == mr["target_project_id"]]
 
 
+# GitLab locks a merge request while it merges, which isn't closed yet.
+_SHUT_MR = ("closed", "merged")
+
+
 class GitLabForge(_RestForge):
     """GitLab: ``POST /api/v4/projects/{id}/merge_requests`` (a merge request)."""
 
@@ -375,9 +445,12 @@ class GitLabForge(_RestForge):
         return {"PRIVATE-TOKEN": self._token} if self._token else {}
 
     @override
-    async def _find(self, client: AsyncHttpClient, head: str, base: str) -> PullRequest | None:
+    async def _find(
+        self, client: AsyncHttpClient, head: str, base: str, *, closed: bool
+    ) -> PullRequest | None:
         url, headers = self._merge_requests(), self._auth()
-        asked = {"state": "opened", "source_branch": head, "target_branch": base}
+        state = "all" if closed else "opened"
+        asked = {"state": state, "source_branch": head, "target_branch": base}
         found = await self._get(client, url, headers=headers, params=asked)
         own = _not_forked(found)
         if found and not own:
@@ -386,10 +459,12 @@ class GitLabForge(_RestForge):
             own = _not_forked(await self._get(client, url, headers=headers, params=asked))
         if not own:
             return None
+        first = max(own, key=lambda mr: mr.get("iid", 0))
         return PullRequest(
-            number=int(own[0].get("iid", 0)),
-            url=self._link(own[0].get("web_url")),
+            number=int(first.get("iid", 0)),
+            url=self._link(first.get("web_url")),
             branch=head,
+            closed=first["state"] in _SHUT_MR,
         )
 
     @override

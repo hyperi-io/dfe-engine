@@ -27,21 +27,22 @@ Usage:
     registry.save_map(FieldMap(...))
 """
 
+import copy
 import hashlib
-import json
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import ValidationError
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
+from dfe_engine.derived_files import DerivedFiles
 from dfe_engine.fieldmap.models import DEFAULT_MAP_NAME, FieldMap, LogSources, Renames, Values
 from dfe_engine.source.models import STANDARD_NAME_PATTERN
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from dfe_engine.yaml_utils import yaml_dump, yaml_load_bytes
 
 
 class FieldMapError(Exception):
@@ -141,6 +142,8 @@ class FieldMapRegistry:
         self._shipped = (
             Path(shipped_directory) if shipped_directory is not None else shipped_maps_directory()
         )
+        # The shipped files' parses, which no caller is handed to change.
+        self._kept = DerivedFiles()
         self._directory = Path(field_maps_directory) if field_maps_directory else None
         self._store: DirectoryConfigStore | None = None
         if self._directory is not None:
@@ -154,6 +157,8 @@ class FieldMapRegistry:
         self._refresh_interval = refresh_interval
         self._listeners: list[Callable[[], None]] = []
         self._loaded = ""
+        # One look at a time, so no write returns while another's listeners still run.
+        self._checking = threading.Lock()
         self._closed = threading.Event()
         self._watcher: threading.Thread | None = None
 
@@ -167,34 +172,53 @@ class FieldMapRegistry:
     # -----------------------------------------------------------------
 
     def on_change(self, listener: Callable[[], None]) -> None:
-        """Call *listener* when the loaded operator maps change, whoever changed them.
+        """Call *listener* when a map file of either layer changes, whoever changed it.
 
         Looked at every ``refresh_interval``, so an edit to a file, a sync and a
-        write on a replica sharing the directory all reach it.
+        write on a replica sharing a directory all reach it.
         """
         self._loaded = self._digest()
+        if self._store is not None:
+            self._store.refresh()
         self._listeners.append(listener)
-        if self._watcher is None and self._store is not None and self._refresh_interval > 0:
+        if self._watcher is None and self._refresh_interval > 0:
             self._watcher = threading.Thread(
                 target=self._watch, name="field-map-watch", daemon=True
             )
             self._watcher.start()
 
     def check_for_change(self) -> bool:
-        """Tell the listeners if the loaded maps differ from the last look."""
-        loaded = self._digest()
-        if loaded == self._loaded:
-            return False
-        self._loaded = loaded
-        for listener in self._listeners:
-            listener()
-        return True
+        """Read the maps again and tell the listeners if a file differs from the last look."""
+        with self._checking:
+            # Taken before the read, so a change in between is seen at the next look.
+            loaded = self._digest()
+            if self._store is not None:
+                self._store.refresh()
+            if loaded == self._loaded:
+                return False
+            for listener in self._listeners:
+                listener()
+            self._loaded = loaded
+            return True
 
     def _digest(self) -> str:
-        if self._store is None:
-            return ""
-        maps = {table: self._store.get(table) for table in sorted(self._store.list_tables())}
-        return hashlib.sha256(json.dumps(maps, sort_keys=True, default=str).encode()).hexdigest()
+        """A hash of the bytes of every map file, so no content of one can stop it."""
+        own: list[tuple[str, Path]] = []
+        if self._directory is not None:
+            # The store reads ``.yml`` too.
+            found = sorted(self._directory.glob("**/*.y*ml"))
+            own = [(path.relative_to(self._directory).as_posix(), path) for path in found]
+        digest = hashlib.sha256()
+        for layer in (list(_map_files(self._shipped).items()), own):
+            for name, path in layer:
+                try:
+                    raw = path.read_bytes()
+                except OSError:
+                    raw = b""
+                entry = f"{name}\0{len(raw)}\0".encode("utf-8", "surrogateescape")
+                digest.update(entry + raw)
+            digest.update(b"\0")
+        return digest.hexdigest()
 
     def _watch(self) -> None:
         while not self._closed.wait(self._refresh_interval):
@@ -235,8 +259,8 @@ class FieldMapRegistry:
         config_data = self.operator_document(standard, source)
         if config_data is not None:
             return config_data
-        shipped = _map_files(self._shipped).get(self._table_name(standard, source))
-        return yaml_load(shipped) if shipped is not None else None
+        table = self._table_name(standard, source)
+        return copy.deepcopy(self._of_shipped("document", table, yaml_load_bytes))
 
     def operator_document(self, standard: str, source: str | None = None) -> dict[str, Any] | None:
         """The operator's own map document, or None when the key has none."""
@@ -258,11 +282,36 @@ class FieldMapRegistry:
             FieldMapNotFoundError: Map not found.
             FieldMapFileError: The stored file has a key or a value a map can't hold.
         """
-        config_data = self.document(standard, source)
-        if config_data is None:
+        return self._in_force(standard, source).model_copy(deep=True)
+
+    def _in_force(self, standard: str, source: str | None = None) -> FieldMap:
+        """:meth:`get_map` without the copy, so nothing may change what it returns."""
+        table = self._table_name(standard, source)
+        own = self.operator_document(standard, source)
+        found = self._shipped_map(table) if own is None else self._parsed(own, table)
+        if found is None:
             desc = f"{standard}/{source}" if source else f"{standard}/_default"
             raise FieldMapNotFoundError(f"Field map not found: '{desc}'")
-        return self._parsed(config_data, self._table_name(standard, source))
+        return found
+
+    def _shipped_map(self, table: str) -> FieldMap | None:
+        def derive(raw: bytes, name: str) -> FieldMap | None:
+            data = yaml_load_bytes(raw, name)
+            return None if data is None else self._parsed(data, table)
+
+        return self._of_shipped("map", table, derive)
+
+    def _of_shipped[T](self, kind: str, table: str, derive: Callable[[bytes, str], T]) -> T | None:
+        """What *derive* makes of the shipped file of *table*, kept while its bytes hold."""
+        path = _map_files(self._shipped).get(table)
+        if path is None:
+            return None
+        found = self._kept.values(
+            (kind, table),
+            [(table, path.read_bytes())],
+            lambda _, raw: derive(raw, str(path)),
+        )
+        return cast("T", found[table])
 
     @staticmethod
     def _parsed(config_data: Any, table: str) -> FieldMap:
@@ -287,11 +336,10 @@ class FieldMapRegistry:
             FieldMapNotFoundError: The standard has no default map.
             FieldMapFileError: A file has a key or a value a map can't hold.
         """
-        if steps := self.get_map(standard).sigma:
-            return steps
-        table = self._table_name(standard)
-        shipped = _map_files(self._shipped).get(table)
-        return self._parsed(yaml_load(shipped), table).sigma if shipped else {}
+        steps = self._in_force(standard).sigma
+        if not steps and (shipped := self._shipped_map(self._table_name(standard))):
+            steps = shipped.sigma
+        return {product: list(held) for product, held in steps.items()}
 
     def save_map(self, field_map: FieldMap | dict[str, Any]) -> FieldMap:
         """Save a field map definition.
@@ -325,8 +373,7 @@ class FieldMapRegistry:
         yaml_path = subdir / f"{name}.yaml"
         yaml_dump(config_data, yaml_path)
 
-        if self._store is not None:
-            self._store.refresh()
+        self._refresh()
 
         logger.info(f"Saved field map '{table}' -> {yaml_path}")
         return field_map
@@ -350,10 +397,16 @@ class FieldMapRegistry:
 
         yaml_path.unlink()
 
-        if self._store is not None:
-            self._store.refresh()
+        self._refresh()
 
         logger.info(f"Deleted field map '{table}'")
+
+    def _refresh(self) -> None:
+        """Read a write back and tell the listeners, whose kept answers it makes stale."""
+        try:
+            self.check_for_change()
+        except Exception as exc:  # the file is written, so the write has succeeded
+            logger.warning("field map change not checked", error=str(exc))
 
     def list_maps(self, standard: str | None = None) -> list[dict[str, Any]]:
         """List all field maps, optionally filtered by standard.

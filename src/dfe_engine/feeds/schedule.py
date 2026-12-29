@@ -108,8 +108,7 @@ class FeedFetcher:
     def due(self, *, now: datetime) -> list[str]:
         """The feeds whose fetch has fallen due at *now*."""
         crud = self._deps().crud
-        with crud.reading():
-            feeds = read_feed_files(crud).feeds
+        feeds = read_feed_files(crud).feeds
         with self._lock:
             # What was tried goes with its feed, and with the upstream it named.
             for name, tried in list(self._tried.items()):

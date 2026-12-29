@@ -7,9 +7,12 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Sigma rules as feed items, over the shipped field maps."""
 
+from typing import override
+
 import pytest
 
 from dfe_engine.feeds.types import Bound, Rejected, SourceView, UnreadableFileError, Waiting
+from dfe_engine.fieldmap.models import LogSources, Renames, Values
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.sigma import feed_type
 from dfe_engine.sigma.feed_type import SigmaFeedType
@@ -38,7 +41,7 @@ def sigma() -> SigmaFeedType:
     return SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
 
 
-def _view(taxonomy: str | None, columns: str = "_json _org_id") -> SourceView:
+def _view(taxonomy: str | None, columns: str = "_json _org_id", name: str = "events") -> SourceView:
     write = SourceWriteRequest.model_validate(
         {
             "display_name": "Events",
@@ -48,8 +51,8 @@ def _view(taxonomy: str | None, columns: str = "_json _org_id") -> SourceView:
         }
     )
     types = {name: "JSON" if name == "_json" else "String" for name in columns.split()}
-    definition = source_from_write(write, source_name="events").to_yaml_dict()
-    return SourceView("events", "db", "events", frozenset(types), definition, types)
+    definition = source_from_write(write, source_name=name).to_yaml_dict()
+    return SourceView(name, "db", name, frozenset(types), definition, types)
 
 
 @pytest.mark.parametrize(
@@ -316,3 +319,32 @@ def test_a_rule_a_source_cannot_run_says_why(
 
     assert isinstance(binding, outcome), binding
     assert says in binding.reason
+
+
+class _Counted(FieldMapRegistry):
+    """The shipped maps, counting each time a source's fields are resolved."""
+
+    resolved = 0
+
+    @override
+    def rule_steps(self, standard: str) -> dict[str, list[str | Renames | Values | LogSources]]:
+        self.resolved += 1
+        return super().rule_steps(standard)
+
+
+def test_a_copy_for_one_pass_resolves_each_source_once(sigma):
+    maps = _Counted(field_maps_directory="")
+    held = SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
+    view = _view("windows")
+    other = _view("windows", "_org_id winlog.event_data.EventKind", name="audit")
+    asks = [(_rule(), view), (_rule(level="low"), view), (_rule(), other)]
+
+    one_pass = held.for_pass()
+    bound = [one_pass.bind(*ask) for ask in asks]
+
+    assert maps.resolved == 2
+    assert bound == [sigma.bind(*ask) for ask in asks]
+    assert bound[0] != bound[2]
+    held.for_pass().bind(_rule(), view)
+    held.bind(_rule(), view)
+    assert maps.resolved == 4

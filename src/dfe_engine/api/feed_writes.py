@@ -21,7 +21,7 @@ from dfe_engine.api.review import ReviewFields, name_taken, set_review_headers
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.feeds.models import RuleGroup
 from dfe_engine.feeds.rule_pass import PassStoppedError
-from dfe_engine.feeds.store import BrokenFileError
+from dfe_engine.feeds.store import BrokenFileError, FeedFiles
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import GitCrud, ResourceExistsError, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
@@ -62,8 +62,9 @@ class Listed[T](Page[T]):
     unreachable: list[str] = Field(
         default_factory=list,
         description=(
-            "Stored files that can't be read, so the list may be short. Empty for a caller "
-            "bound to orgs"
+            "Stored files that can't be read or whose name can't be used, and on the feed "
+            "list each review branch whose name isn't UTF-8, so a list may be short. Empty "
+            "for a caller bound to orgs"
         ),
     )
 
@@ -71,12 +72,13 @@ class Listed[T](Page[T]):
 def listed_page[T](
     rows: Sequence[T],
     query: ListQuery,
-    broken: Sequence[BrokenFileError],
+    files: FeedFiles,
     *under: str,
     orgs: frozenset[str] | None = None,
 ) -> Listed[T]:
-    """A page of *rows*, naming the *broken* files *under* these prefixes."""
-    named = [] if orgs is not None else [e.path for e in broken if e.path.startswith(under)]
+    """A page of *rows*, naming what of *files* was left out *under* these prefixes."""
+    left = [*(e.path for e in files.broken), *files.skipped]
+    named = [] if orgs is not None else [path for path in left if path.startswith(under)]
     return Listed[T](**dict(paginate(rows, query)), unreachable=sorted(named))
 
 

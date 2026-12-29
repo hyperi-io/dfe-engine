@@ -102,14 +102,16 @@ Everything is a file in the deploy repo. People and packs write the inputs, whic
 
 | File | Holds | Written by |
 |---|---|---|
-| `feeds/<name>.yaml` | `type`, `from` (`git`, `files`, `valhalla`), `location`, `branch`, `subdir`, `secret_path`, `every`, `enabled`, `trial` | a person or a pack |
-| `rule_groups/<name>.yaml` | `feed`, `match`, `include`, `exclude`, `orgs` | a person or a pack |
-| `rule_choices/<feed>/<id>.yaml` | where a person overrules the engine | a person |
-| `catalogue/<feed>/<id>.yaml` | one item as fetched | the fetch |
-| `rules/<source>_<id>_<hash>.yaml` | one generated rule | the pass |
-| `hunts/feeds_<source>.yaml` | the source's generated hunt | the pass |
+| `config/feeds/<name>.yaml` | `type`, `from` (`git`, `files`, `valhalla`), `location`, `branch`, `subdir`, `secret_path`, `every`, `enabled`, `trial` | a person or a pack |
+| `config/rule_groups/<name>.yaml` | `feed`, `match`, `include`, `exclude`, `orgs` | a person or a pack |
+| `config/rule_choices/<feed>/<id>.yaml` | where a person overrules the engine | a person |
+| `config/catalogue/<feed>/<id>.yaml` | one item as fetched | the fetch |
+| `config/rules/<source>_<id>_<hash>.yaml` | one generated rule | the pass |
+| `config/hunts/feeds_<source>.yaml` | the source's generated hunt | the pass |
 
 The pass writes rules and hunts to main, also where writes are reviewed, because it works them out from what a merged review changed.
+
+A file of these whose name holds more than ASCII letters, digits, `.`, `_` and `-` is skipped, and the list pages name it in `unreachable`. `GET /api/v1/feeds` also names a catalogue review branch whose name isn't UTF-8.
 
 ## Set one up
 
@@ -133,9 +135,11 @@ If-None-Match: *
 
 `POST /api/v1/rule-groups/preview` lists the items a group asks for and writes nothing. `POST /api/v1/feeds/sigmahq/sync` fetches a feed before it is due.
 
+Where writes are reviewed, merge the feed's pull request before you write a group that names it. Until then the group gets 422 `unknown_feed`.
+
 `match` names labels and the values that will do. A Sigma item has `product`, `category`, `service`, `level` and `status`. An empty `match` takes every item, and none takes only what `include` names.
 
-A `files` feed reads a directory under the engine's config directory. A `git` or `valhalla` location is http or https, never a loopback or link-local host, and in `feeds.allowed_hosts` where that is set. A token or API key is named by `secret_path`, under `feeds/` in the secret store. A location holds no user or password. A redirect is followed to the same host alone.
+A `files` feed reads a directory under the engine's config directory. A `git` or `valhalla` location is http or https, never a loopback or link-local host, and in `feeds.allowed_hosts` where that is set. A token or API key is named by `secret_path`, under `feeds/` in the secret store. A location holds no user or password. A redirect is followed to the same host and port, or from http to https on their default ports.
 
 `every` is how often a feed is fetched, which is at least every 366 days.
 
@@ -143,13 +147,13 @@ A `files` feed reads a directory under the engine's config directory. A `git` or
 
 A fetch reads the whole feed or nothing, and commits the difference from the catalogue as one change.
 
-- Where writes are reviewed, that change is one pull request. The next fetch waits until its branch is merged or deleted, and the feed shows the branch. To turn a fetch down, close its pull request and delete its branch.
+- Where writes are reviewed, that change is one pull request. While it is open, the next fetch waits and the feed shows its branch. Closing the pull request turns down that change alone, and a fetch that differs opens a new one. Keep the closed pull request's branch, because once it is deleted the next fetch proposes the same change again. Where the forge can't be asked, the branch counts as open until it is merged or deleted. A review another engine replica opened shows after this one's next pass.
 - An item goes when its id has left the feed or upstream has retired it (`deprecated` or `unsupported`). An item with a person's edit stays.
 - A file that doesn't parse is named in the feed's `problems`, and its items stay.
 - A file skipped for its size or encoding is named there too. While there is one, only what upstream retired is removed.
 - After a change of location, branch or directory, an item the new place doesn't show goes, whatever couldn't be read there.
 - Two files that give one id different texts are both named, and the item stays as it was.
-- A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. Sync again with the `stops_hash` you were shown.
+- A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. Sync again and send the `stops_hash` you were shown as `confirm`. Where writes are reviewed nothing is held, and merging the pull request is the confirmation.
 - A feed with `enabled: false` isn't fetched, and its rules run on.
 
 Each fetch is bounded:
@@ -198,7 +202,7 @@ rules:
   - {rule_name: wef_0f3a_1b2c3d, orgs: a, held: {beta: {matches: 4210}}}
 ```
 
-`orgs` names the orgs the rule was tried for, and `held` those that don't run it. The hunt's cron, destinations and `enabled` are yours, and the hunt API takes changes to those alone. A hand-written hunt can't name a generated rule, so copy the rule first. The runner reads many rules [in one statement](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches).
+`orgs` names the orgs the rule was tried for, and `held` those that don't run it. The hunt's cron, destinations and `enabled` are yours, and the hunt API takes changes to those alone. A hand-written hunt can't name a generated rule, so copy the rule without its `origin` block first. The runner reads many rules [in one statement](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches).
 
 Each detection carries the rule's author and tags as `rule_author` and `rule_tags`.
 
@@ -216,6 +220,8 @@ Each detection carries the rule's author and tags as `rule_author` and `rule_tag
 | `name_taken` | a file the engine didn't write has the rule's name |
 
 Each has the item's title and level. One about an org has the `limit` it accepts.
+
+After a restart the rules take a while to load. A request that waits `feeds.read_wait_seconds` (20) for them answers 503 `feeds_loading` with `Retry-After: 30`. The load carries on, so a later request gets them. If it fails after every request has stopped waiting, the next request gets the error, such as 409 `file_unreadable`.
 
 A rule group's `counts` say how many of its items run, are held or are idle. An item's `runs` give its state for each source and org it was tried for.
 

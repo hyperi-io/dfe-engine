@@ -9,11 +9,10 @@
 
 import json
 import time
-from collections import Counter
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -48,13 +47,15 @@ level: high
 """
 
 
-def _land(client, db: str, kind: str, *, org: str, at: float) -> None:
+def _land(client, db: str, kind: str, *, org: str, at: float) -> UUID:
     when = datetime.fromtimestamp(at, UTC)
+    event = uuid4()
     client.insert(
         f"{db}.main",
-        [[when, when, org, uuid4(), json.dumps({"winlog": {"event_data": {"EventKind": kind}}})]],
+        [[when, when, org, event, json.dumps({"winlog": {"event_data": {"EventKind": kind}}})]],
         column_names=["_timestamp", "_timestamp_load", "_org_id", "_uuid", "_json"],
     )
+    return event
 
 
 def _view(client, db: str) -> SourceView:
@@ -173,8 +174,10 @@ def test_an_org_over_the_limit_is_held_and_gets_no_detection(
 
     seconds = 900
     fire = current_fire("feeds_main", seconds, int(time.time()))
-    for org, kind in (("acme", "hit"), ("beta", "hit"), ("acme", "miss")):
+    landed = [
         _land(ch_client, dfe_db, kind, org=org, at=fire - 120)
+        for org, kind in (("acme", "hit"), ("beta", "hit"), ("acme", "miss"))
+    ]
     config = Path(lab.crud.repo.path) / "config"
     specs = load_specs(
         config / "hunts",
@@ -189,6 +192,6 @@ def test_an_org_over_the_limit_is_held_and_gets_no_detection(
     assert runner.tick(fire + 1) == 1
 
     rows = ch_client.query(
-        f"SELECT _org_id FROM `{dfe_db}`.detection WHERE hunt_name = 'feeds_main'"
+        f"SELECT hunt_name, _org_id, matched_uuid FROM `{dfe_db}`.detection"
     ).result_rows
-    assert Counter(row[0] for row in rows) == Counter({"acme": 1})
+    assert [tuple(row) for row in rows] == [("feeds_main", "acme", landed[0])]

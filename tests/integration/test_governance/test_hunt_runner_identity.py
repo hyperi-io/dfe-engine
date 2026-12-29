@@ -623,7 +623,7 @@ def test_the_admin_reaches_url_so_the_refusal_is_the_grant(runner_world, ch_clie
     """The control: the same url() as the admin gets past the grant and fails on the network."""
     # max_execution_time doesn't stop url()'s retries of the refused port, which run for minutes.
     message = _refusal(ch_client, f"SELECT * FROM {_URL} SETTINGS http_max_tries = 1")
-    assert "ACCESS_DENIED" not in message, message
+    assert "Connection refused" in message, message
 
 
 @pytest.mark.parametrize(

@@ -43,10 +43,10 @@ class MadeUpType(FeedType):
         try:
             doc = yaml_load_string(text)
             entries = doc["items"]
-        except (*STORED_YAML_ERRORS, KeyError) as exc:
+            refuse_deep(doc)
+            return [self.describe(yaml_dump_string(dict(entry))) for entry in entries]
+        except (*STORED_YAML_ERRORS, KeyError, TypeError, ValueError) as exc:
             raise UnreadableFileError(f"not a made-up file: {exc}") from exc
-        refuse_deep(doc)
-        return [self.describe(yaml_dump_string(dict(entry))) for entry in entries]
 
     @override
     def describe(self, body: str) -> Item:
@@ -78,6 +78,32 @@ class MadeUpType(FeedType):
             columns=frozenset(reads),
             missing=tuple(entry.get("missing", ())),
         )
+
+
+class TallyingType(MadeUpType):
+    """The made-up type, counting its binds and saying everything one could depend on.
+
+    An item that wants ``bound`` binds as the made-up type does. Any other waits, and
+    its reason is what was read.
+    """
+
+    def __init__(self) -> None:
+        self.binds = 0
+        # Stands for what a type reads besides the source, such as a map or a setting.
+        self.field_map: dict[str, str] = {}
+        self.default_standard = "sigma"
+        self.setting = 1
+
+    @override
+    def bind(self, body: str, source: SourceView) -> Binding:
+        self.binds += 1
+        if yaml_load_string(body).get("wants") == "bound":
+            return super().bind(body, source)
+        read: list[object] = [source.name, body, source.database, source.table]
+        read.append(sorted(source.columns))
+        read.append(dict(source.column_types))
+        read += [source.definition, self.field_map, self.default_standard, self.setting]
+        return Waiting(repr(read))
 
 
 def runs_as(condition: Condition) -> str:

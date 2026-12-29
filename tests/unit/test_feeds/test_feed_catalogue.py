@@ -29,11 +29,11 @@ def tree(files: dict[str, Any], skipped: dict[str, str] | None = None) -> Upstre
     return Upstream("rev", found, skipped or {})
 
 
-def change(before: dict, after: dict, *, edited=(), skipped=None):
+def change(before: dict, after: dict, *, edited=(), skipped=None, broken=()):
     """The change from the catalogue *before* gives to the one *after* gives."""
     old = catalogue_change(parse_tree(tree(before), MadeUpType()), {}, edited=()).catalogue
     parsed = parse_tree(tree(after, skipped), MadeUpType())
-    return catalogue_change(parsed, old, edited=set(edited))
+    return catalogue_change(parsed, old, edited=set(edited), broken=broken)
 
 
 @pytest.mark.parametrize(
@@ -116,6 +116,15 @@ def test_a_tree_changes_the_catalogue(before, after, edited, holds, written, gon
             id="unreadable_keeps_its_paths_items",
         ),
         pytest.param(
+            {"a.yaml": [ONE]},
+            {"a.yaml": "items: [null]"},
+            None,
+            "one",
+            "",
+            "a.yaml:",
+            id="an_entry_that_is_no_item",
+        ),
+        pytest.param(
             {"a.yaml": [ONE], "b.yaml": [TWO]},
             {"b.yaml": []},
             {"a.yaml": "it is too large"},
@@ -162,11 +171,28 @@ def test_what_cannot_be_taken_is_named(before, after, skipped, holds, gone, says
 
 
 @pytest.mark.parametrize(
-    ("before", "after", "holds", "left_out"),
+    ("before", "broken", "after", "holds", "left_out"),
     [
-        pytest.param({}, {"a.yaml": [ONE], "b.yaml": [TWO]}, "one", "two", id="by_path"),
+        pytest.param({}, "", {"a.yaml": [ONE], "b.yaml": [TWO]}, "one", "two", id="by_path"),
+        pytest.param(
+            {},
+            "two",
+            {"a.yaml": [ONE], "b.yaml": [TWO]},
+            "two",
+            "one",
+            id="a_broken_item_read_again_keeps_its_place",
+        ),
+        pytest.param(
+            {},
+            "two",
+            {"a.yaml": [ONE], "b.yaml": "nonsense"},
+            "",
+            "one",
+            id="a_broken_item_kept_unread_takes_a_place",
+        ),
         pytest.param(
             {"b.yaml": [TWO]},
+            "",
             {"a.yaml": [ONE], "b.yaml": [TWO]},
             "two",
             "one",
@@ -174,6 +200,7 @@ def test_what_cannot_be_taken_is_named(before, after, skipped, holds, gone, says
         ),
         pytest.param(
             {"b.yaml": [TWO]},
+            "",
             {"a.yaml": [ONE], "b.yaml": "nonsense"},
             "two",
             "one",
@@ -181,12 +208,15 @@ def test_what_cannot_be_taken_is_named(before, after, skipped, holds, gone, says
         ),
     ],
 )
-def test_items_past_the_most_a_feed_holds_are_left_out(monkeypatch, before, after, holds, left_out):
+def test_items_past_the_most_a_feed_holds_are_left_out(
+    monkeypatch, before, broken, after, holds, left_out
+):
     monkeypatch.setattr(catalogue, "MAX_ITEMS", 1)
 
-    found = change(before, after)
+    found = change(before, after, broken=broken.split())
 
     assert sorted(found.catalogue) == holds.split()
+    assert found.deletions == ()
     assert f"'{left_out}' is past 1 items" in " ".join(found.problems)
 
 
@@ -198,6 +228,41 @@ def test_nothing_of_another_upstream_is_kept_as_unread():
 
     assert sorted(found.catalogue) == []
     assert list(found.deletions) == ["one", "two"]
+
+
+@pytest.mark.parametrize(
+    ("files", "moved", "edited", "gone"),
+    [
+        pytest.param({"a.yaml": [ONE]}, False, (), "two", id="tree_read_whole"),
+        pytest.param({"a.yaml": [ONE], "b.yaml": "x: ["}, False, (), "", id="a_file_unread"),
+        pytest.param({"a.yaml": [ONE], "b.yaml": "x: ["}, True, (), "two", id="moved"),
+        pytest.param(
+            {"a.yaml": [ONE, TWO], "b.yaml": [{**TWO, "title": "other"}]},
+            False,
+            (),
+            "",
+            id="two_texts",
+        ),
+        pytest.param(
+            {"a.yaml": [ONE, {**TWO, "retired": True}], "b.yaml": "x: ["},
+            False,
+            (),
+            "two",
+            id="retired",
+        ),
+        pytest.param({"a.yaml": [ONE, TWO], "b.yaml": "x: ["}, False, (), "", id="read_again"),
+        pytest.param({"a.yaml": [ONE]}, False, ("two",), "", id="edited"),
+        pytest.param({"a.yaml": [ONE]}, True, ("two",), "", id="edited_moved"),
+    ],
+)
+def test_a_broken_item_goes_only_where_its_upstream_is_known(files, moved, edited, gone):
+    old = change({}, {"a.yaml": [ONE]}).catalogue
+    parsed = parse_tree(tree(files), MadeUpType())
+
+    found = catalogue_change(parsed, old, edited=edited, moved=moved, broken=("two",))
+
+    assert list(found.deletions) == gone.split()
+    assert any("'two' is kept" in problem for problem in found.problems) is bool(edited)
 
 
 def test_the_rules_a_change_stops_are_those_no_longer_asked_for():

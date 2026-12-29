@@ -15,16 +15,21 @@ import os
 import threading
 import time
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BufferedIOBase
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 import pytest
 import yaml
 from dulwich import porcelain
+from dulwich.objects import Commit, ObjectID
+from dulwich.refs import Ref
 from dulwich.repo import Repo
 from dulwich.server import DictBackend
 from dulwich.web import make_wsgi_chain
@@ -41,6 +46,7 @@ from dfe_engine.feeds.upstream import (
     Bounds,
     Deadline,
     UpstreamError,
+    _same_place,
     read_directory,
     read_git,
     read_valhalla,
@@ -51,7 +57,7 @@ from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.settings import DFESettings
-from tests.support.deploy_remote import remote_files, seeded_remote
+from tests.support.deploy_remote import edit_branch, remote_files, seeded_remote
 from tests.support.feed_types import NAME, MadeUpType, item_file
 from tests.support.git_https import https_git_server
 
@@ -118,6 +124,11 @@ class Lab:
 
     def fetch(self, **kwargs: Any):
         return fetch_feed(self.deps(), "core", actor="tester", **kwargs)
+
+    def waiting(self, *, seconds: float = 3) -> tuple[str, int] | None:
+        """The review the feed's page shows."""
+        heads = self.crud.repo.listed_branch_heads()
+        return review_waiting(self.crud, "core", heads, self.posture.forge, Deadline(seconds))
 
     def items(self) -> list[str]:
         return [name for name in self.crud.list("catalogue") if not name.endswith("/_fetch")]
@@ -321,17 +332,45 @@ def test_a_fetch_puts_a_broken_catalogue_file_right(lab, name: str):
     assert lab.fetch().state is FetchState.UNCHANGED
 
 
-def test_a_broken_item_that_runs_counts_as_stopped_when_it_is_removed(lab):
+@pytest.mark.parametrize(
+    ("upstream", "state", "stops", "holds"),
+    [
+        pytest.param(
+            item_file({"id": "i0"}), FetchState.HELD, ("wef_1",), "i0 i1", id="upstream_dropped_it"
+        ),
+        pytest.param("not: [", FetchState.FETCHED, (), "i0 i1", id="upstream_file_unread"),
+    ],
+)
+def test_a_broken_item_that_runs_is_stopped_only_by_a_tree_read_whole(
+    lab, upstream: str, state: FetchState, stops: tuple[str, ...], holds: str
+):
     lab.settings.feeds.large_removal_rules = 0
     lab.upstream("a.yaml", {"id": "i0"}, {"id": "i1"})
     lab.fetch()
     lab.running(2)
     _break(lab, "core/i1")
-    lab.upstream("a.yaml", {"id": "i0"})
+    (lab.source / "a.yaml").write_text(upstream, encoding="utf-8")
 
-    held = lab.fetch()
+    result = lab.fetch()
 
-    assert (held.state, held.stops) == (FetchState.HELD, ("wef_1",)), held.detail
+    assert (result.state, result.stops) == (state, stops), result.detail
+    assert lab.items() == [f"core/{item}" for item in holds.split()]
+
+
+def test_a_fetch_that_writes_nothing_new_is_unchanged(lab):
+    lab.upstream("a.yaml", {"id": "one"})
+    lab.upstream("b.yaml", {"id": "two"})
+    lab.fetch()
+    _break(lab, "core/two")
+    (lab.source / "b.yaml").write_text("not: [", encoding="utf-8")
+
+    first = lab.fetch()
+    before = lab.commits()
+    again = lab.fetch()
+
+    assert first.state is FetchState.FETCHED, first.detail
+    assert (again.state, again.revision) == (FetchState.UNCHANGED, first.revision), again.detail
+    assert lab.commits() == before
 
 
 def test_a_feed_switched_off_during_a_fetch_commits_nothing(lab):
@@ -348,44 +387,178 @@ def test_a_feed_switched_off_during_a_fetch_commits_nothing(lab):
     assert lab.items() == []
 
 
-@pytest.mark.parametrize("opened", [False, True], ids=["none_open", "one_open"])
-def test_a_waiting_branch_with_no_pull_request_gets_one(lab, opened: bool):
+def _forgejo(url: str) -> WritePosture:
+    forge = ForgejoForge(api_base=url, owner="acme", repo="deploy")
+    return WritePosture(environment="production", mode="team", forge=forge)
+
+
+def _pull(number: int, state: str, head: str, base: str) -> dict[str, Any]:
+    return {
+        "number": number,
+        "state": state,
+        "html_url": f"http://forge.example/pulls/{number}",
+        "head": {"ref": head, "repo_id": 1},
+        "base": {"ref": base, "repo_id": 1},
+    }
+
+
+def _reviewing(pulls: list[dict[str, Any]]) -> Callable[[BaseHTTPRequestHandler], None]:
+    """A forge that answers lookups from *pulls* and adds each review opened to them."""
+
+    def forge(handler: BaseHTTPRequestHandler) -> None:
+        if handler.command == "GET":
+            _answer_lookup(handler, pulls)
+            return
+        sent = json.loads(vars(handler)["body"])
+        pulls.append(_pull(len(pulls) + 1, "open", sent["head"], sent["base"]))
+        _reply(handler, 201, json.dumps(pulls[-1]).encode())
+
+    return forge
+
+
+def _answer_lookup(handler: BaseHTTPRequestHandler, pulls: list[dict[str, Any]]) -> None:
+    """Answer as Forgejo does: the open list by page, or one of a branch pair in any state."""
+    parts = urlsplit(handler.path)
+    pair = unquote(parts.path).partition("/pulls/")[2]
+    if not pair:
+        asked = [pr for pr in pulls if pr["state"] == "open"]
+        page = asked if "page=1" in parts.query else []
+        _reply(handler, 200, json.dumps(page).encode())
+        return
+    held = [pr for pr in pulls if f"{pr['base']['ref']}/{pr['head']['ref']}" == pair]
+    _reply(handler, 200 if held else 404, json.dumps(held[0] if held else {}).encode())
+
+
+@pytest.mark.parametrize(
+    ("state", "number"),
+    [
+        pytest.param(None, 1, id="none_open"),
+        pytest.param("open", 7, id="one_open"),
+        pytest.param("closed", 7, id="one_closed"),
+    ],
+)
+def test_a_waiting_branch_gets_a_pull_request_only_where_it_never_had_one(
+    lab, state: str | None, number: int | None
+):
     pulls: list[dict[str, Any]] = []
     down = [True]
 
     def forge(handler: BaseHTTPRequestHandler) -> None:
         if handler.command == "GET":
-            page = pulls if "page=1" in handler.path else []
-            _reply(handler, 200, json.dumps(page).encode())
+            _answer_lookup(handler, pulls)
         elif down[0]:
             _reply(handler, 500, b'{"message": "down"}')
         else:
-            sides = {"ref": branch, "repo_id": 1}
-            url = "http://forge.example/pulls/1"
-            pulls.append({"number": 1, "html_url": url, "head": sides, "base": sides})
-            pulls[-1]["base"] = {"ref": "main", "repo_id": 1}
+            pulls.append(_pull(1, "open", branch, "main"))
             _reply(handler, 201, json.dumps(pulls[-1]).encode())
 
     lab.upstream("a.yaml", {"id": "one"})
     with _serving(forge) as url:
-        lab.posture = WritePosture(
-            environment="production",
-            mode="team",
-            forge=ForgejoForge(api_base=url, owner="acme", repo="deploy"),
-        )
+        lab.posture = _forgejo(url)
         first = lab.fetch()
         branch = lab.fetch(dry_run=True).branch
         down[0] = False
-        if opened:
-            sides = {"ref": branch, "repo_id": 1}
-            pulls.append({"number": 7, "html_url": "http://forge.example/pulls/7", "head": sides})
-            pulls[-1]["base"] = {"ref": lab.crud.repo.branch, "repo_id": 1}
+        if state:
+            pulls.append(_pull(7, state, branch, lab.crud.repo.branch))
         again = lab.fetch()
 
     assert first.state is FetchState.FAILED, first.detail
     assert (again.state, again.branch) == (FetchState.WAITING, branch)
-    assert again.pr_url == f"http://forge.example/pulls/{7 if opened else 1}"
+    assert again.pr_url == (number and f"http://forge.example/pulls/{number}")
     assert len(pulls) == 1
+
+
+@pytest.mark.parametrize(
+    ("closed", "title", "unread", "opened"),
+    [
+        pytest.param(True, "One", False, False, id="closed_same_change"),
+        pytest.param(True, "One", True, False, id="closed_same_change_more_problems"),
+        pytest.param(True, "Two", False, True, id="closed_another_change"),
+        pytest.param(False, "Two", False, False, id="still_open"),
+    ],
+)
+def test_a_closed_review_holds_up_only_the_change_it_carried(
+    lab, closed: bool, title: str, unread: bool, opened: bool
+):
+    pulls: list[dict[str, Any]] = []
+    lab.upstream("a.yaml", {"id": "one", "title": "One"})
+    with _serving(_reviewing(pulls)) as url:
+        lab.posture = _forgejo(url)
+        first = lab.fetch()
+        if closed:
+            pulls[0]["state"] = "closed"
+        # A comment moves the upstream revision and no item.
+        (lab.source / "a.yaml").write_text(
+            item_file({"id": "one", "title": title}) + "\n# again\n", encoding="utf-8"
+        )
+        if unread:
+            (lab.source / "b.yaml").write_text("not: [", encoding="utf-8")
+        again = lab.fetch()
+        after = lab.fetch()
+
+    assert first.state is FetchState.REVIEW, first.detail
+    expected = FetchState.REVIEW if opened else FetchState.WAITING
+    assert again.state is expected, again.detail
+    assert (again.branch != first.branch) is opened
+    assert len(pulls) == 1 + opened
+    assert (after.state, after.branch) == (FetchState.WAITING, again.branch), after.detail
+
+
+@pytest.mark.parametrize(
+    ("file", "text"),
+    [
+        pytest.param("one", "not: [", id="item_not_yaml"),
+        pytest.param("two", "", id="removed_item_put_back_empty"),
+        pytest.param("_fetch", "- a list\n", id="record_no_mapping"),
+    ],
+)
+def test_a_closed_review_whose_file_cannot_be_read_holds_nothing_up(lab, file: str, text: str):
+    pulls: list[dict[str, Any]] = []
+    lab.upstream("a.yaml", {"id": "one"}, {"id": "two"})
+    lab.fetch()
+    lab.upstream("a.yaml", {"id": "one", "title": "New name"})
+    with _serving(_reviewing(pulls)) as url:
+        lab.posture = _forgejo(url)
+        first = lab.fetch()
+        edit_branch(lab.remote, first.branch, f"config/catalogue/core/{file}.yaml", text)
+        pulls[0]["state"] = "closed"
+        # A comment moves the upstream revision, which names the next branch, and no item.
+        with (lab.source / "a.yaml").open("a", encoding="utf-8") as upstream:
+            upstream.write("\n# again\n")
+        again = lab.fetch()
+
+    assert first.state is FetchState.REVIEW, first.detail
+    assert again.state is FetchState.REVIEW, again.detail
+    assert again.branch != first.branch
+
+
+@pytest.mark.parametrize("silent", [False, True], ids=["refused", "silent"])
+def test_a_forge_that_fails_the_lookup_is_asked_for_no_second_review(lab, silent: bool):
+    asked: list[str] = []
+    lab.settings.feeds.fetch_seconds = 1
+    lab.upstream("a.yaml", {"id": "one"})
+    lab.posture = REVIEWED
+    branch = lab.fetch().branch
+
+    stalled = _Stalled()
+
+    def forge(handler: BaseHTTPRequestHandler) -> None:
+        asked.append(handler.command)
+        if silent:
+            stalled(handler)
+        else:
+            _reply(handler, 500, b'{"message": "down"}')
+
+    with _serving(forge) as url:
+        lab.posture = _forgejo(url)
+        again = lab.fetch()
+        outlasted = stalled.outlasted
+        stalled.let_go.set()
+
+    assert (again.state, again.branch) == (FetchState.WAITING, branch), again.detail
+    assert again.pr_url is None
+    assert set(asked) == {"GET"}
+    assert not outlasted
 
 
 def test_a_reviewed_fetch_waits_on_its_branch(lab):
@@ -403,8 +576,112 @@ def test_a_reviewed_fetch_waits_on_its_branch(lab):
 
     porcelain.branch_delete(str(lab.remote), first.branch)
 
-    assert review_waiting(lab.crud, "core") is None
+    assert lab.waiting() is None
     assert lab.fetch().state is FetchState.REVIEW
+
+
+@pytest.mark.parametrize("reached", [True, False], ids=["remote_reached", "remote_gone"])
+def test_the_page_of_a_feed_shows_its_review_while_another_write_runs(lab, reached: bool):
+    lab.upstream("a.yaml", {"id": "one"})
+    lab.posture = REVIEWED
+    branch = lab.fetch().branch
+    if not reached:
+        lab.remote.rename(lab.remote.with_name("gone.git"))
+
+    with ThreadPoolExecutor(1) as pool, lab.crud.repo._write_lock:
+        found = pool.submit(lab.waiting).result(timeout=60)
+
+    assert found is not None
+    assert found[0] == branch
+
+
+@pytest.mark.parametrize(
+    ("state", "shown"),
+    [
+        pytest.param("open", True, id="open"),
+        pytest.param("closed", False, id="closed"),
+        pytest.param(None, True, id="forge_silent"),
+    ],
+)
+def test_the_page_of_a_feed_leaves_out_a_review_known_to_be_closed(
+    lab, state: str | None, shown: bool
+):
+    pulls: list[dict[str, Any]] = []
+    lab.upstream("a.yaml", {"id": "one"})
+    lab.posture = REVIEWED
+    branch = lab.fetch().branch
+    if state is not None:
+        pulls.append(_pull(1, state, branch, lab.crud.repo.branch))
+
+    stalled = _Stalled()
+
+    def forge(handler: BaseHTTPRequestHandler) -> None:
+        if state is None:
+            stalled(handler)
+        else:
+            _answer_lookup(handler, pulls)
+
+    with _serving(forge) as url:
+        lab.posture = _forgejo(url)
+        found = lab.waiting(seconds=1)
+        outlasted = stalled.outlasted
+        stalled.let_go.set()
+
+    assert (found and found[0]) == (branch if shown else None)
+    assert not outlasted
+
+
+def _merge_an_older_line(remote: Path, branch: str, start: ObjectID) -> None:
+    """Merge into *branch* a line cut at *start*, leaving the branch's files as they are."""
+    ref = Ref(f"refs/heads/{branch}".encode())
+    with Repo(str(remote)) as repo:
+        old, main = repo[start], repo[repo.refs[ref]]
+        assert isinstance(old, Commit)
+        assert isinstance(main, Commit)
+        side = _commit_of(repo, old.tree, [start])
+        repo.refs[ref] = _commit_of(repo, main.tree, [main.id, side])
+
+
+def _commit_of(repo: Repo, tree: ObjectID, parents: list[ObjectID]) -> ObjectID:
+    commit = Commit()
+    commit.tree = tree
+    commit.parents = parents
+    commit.author = commit.committer = b"t <t@t>"
+    commit.author_time = commit.commit_time = int(time.time())
+    commit.author_timezone = commit.commit_timezone = 0
+    commit.message = b"older line"
+    repo.object_store.add_object(commit)
+    return commit.id
+
+
+def test_a_review_that_only_removes_is_waited_on_until_main_takes_it(lab):
+    with Repo(str(lab.remote)) as repo:
+        start = repo.head()
+    lab.upstream("a.yaml", {"id": "one"}, {"id": "two"})
+    lab.fetch()
+    lab.put("rule_choices", "core/two", {"edit": "reads: []"})
+    lab.upstream("a.yaml", {"id": "one"})
+    lab.fetch()
+    kept = lab.crud.get("catalogue", "core/two")
+    lab.delete("rule_choices", "core/two")
+    lab.posture = REVIEWED
+
+    first = lab.fetch()
+    again = lab.fetch()
+
+    assert first.state is FetchState.REVIEW, first.detail
+    assert (again.state, again.branch) == (FetchState.WAITING, first.branch), again.detail
+
+    # A line that never had the file has not removed it.
+    _merge_an_older_line(lab.remote, lab.crud.repo.branch, start)
+    lab.crud.repo.refresh()
+    assert lab.waiting() is not None
+
+    lab.posture = DIRECT
+    lab.fetch()
+    lab.put("catalogue", "core/two", kept)
+
+    assert lab.waiting() is None
 
 
 def test_a_review_waits_though_a_later_named_branch_is_merged(lab):
@@ -775,7 +1052,7 @@ def _serving(answer: Callable[[BaseHTTPRequestHandler], None]) -> Generator[str]
 
     class Answer(BaseHTTPRequestHandler):
         def _answer(self) -> None:
-            self.rfile.read(int(self.headers.get("content-length", 0)))
+            self.body = self.rfile.read(int(self.headers.get("content-length", 0)))
             with contextlib.suppress(ConnectionError):
                 answer(self)
 
@@ -808,26 +1085,37 @@ def _valhalla(body: bytes, encoding: str | None = None):
     return _serving(lambda handler: _reply(handler, 200, body, **extra))
 
 
-def _silent(handler: BaseHTTPRequestHandler) -> None:
-    time.sleep(4)
+class _Stalled:
+    """An answer that never completes until let go, saying nothing or a byte at a time."""
+
+    def __init__(self, *, trickles: bool = False) -> None:
+        self.trickles = trickles
+        self.let_go = threading.Event()
+        # Set where the client waited the whole hang guard out.
+        self.outlasted = False
+
+    def __call__(self, handler: BaseHTTPRequestHandler) -> None:
+        if self.trickles:
+            handler.send_response(200)
+            handler.send_header("content-type", "application/x-git-upload-pack-advertisement")
+            handler.send_header("content-length", "1000")
+            handler.end_headers()
+        for _ in range(300):
+            if self.let_go.wait(0.2):
+                return
+            if self.trickles:
+                handler.wfile.write(b"f")
+                handler.wfile.flush()
+        self.outlasted = True
 
 
-def _trickle(handler: BaseHTTPRequestHandler) -> None:
-    handler.send_response(200)
-    handler.send_header("content-type", "application/x-git-upload-pack-advertisement")
-    handler.send_header("content-length", "1000")
-    handler.end_headers()
-    for _ in range(20):
-        handler.wfile.write(b"f")
-        handler.wfile.flush()
-        time.sleep(0.2)
-
-
-@pytest.mark.parametrize("answer", [_silent, _trickle])
+@pytest.mark.parametrize("trickles", [False, True], ids=["silent", "trickle"])
 @pytest.mark.parametrize("reader", ["git", "valhalla"])
-async def test_a_stalled_server_ends_the_fetch_at_its_deadline(tmp_path: Path, answer, reader: str):
-    with _serving(answer) as url:
-        began = time.monotonic()
+async def test_a_stalled_server_ends_the_fetch_at_its_deadline(
+    tmp_path: Path, trickles: bool, reader: str
+):
+    stalled = _Stalled(trickles=trickles)
+    with _serving(stalled) as url:
         with pytest.raises(UpstreamError, match="took over 1 seconds"):
             if reader == "valhalla":
                 await read_valhalla(url, ".yaml", known=None, bounds=ROOMY, deadline=Deadline(1))
@@ -843,18 +1131,22 @@ async def test_a_stalled_server_ends_the_fetch_at_its_deadline(tmp_path: Path, a
                     bounds=ROOMY,
                     deadline=Deadline(1),
                 )
+        outlasted = stalled.outlasted
+        stalled.let_go.set()
 
-    assert time.monotonic() - began < 3.5
+    assert not outlasted
 
 
 def test_a_stalled_feed_fails_and_the_next_one_is_fetched(lab):
     lab.settings.feeds.fetch_seconds = 1
     lab.settings.feeds.allowed_hosts = []
     lab.upstream("a.yaml", {"id": "one"})
-    with _serving(_silent) as url:
+    silent = _Stalled()
+    with _serving(silent) as url:
         lab.put("feeds", "aaa", {"type": NAME, "from": "git", "location": f"{url}/r.git"})
         fetcher = FeedFetcher(lab.deps, retry_seconds=60)
         stalled = fetch_feed(lab.deps(), "aaa", actor="tester")
+        silent.let_go.set()
     after = fetcher.fetch("core")
 
     assert stalled.state is FetchState.FAILED
@@ -874,17 +1166,41 @@ def _redirecting(to: str, then: Callable[[BaseHTTPRequestHandler], None]):
 
 
 @pytest.mark.parametrize(
+    ("asked", "target", "taken"),
+    [
+        pytest.param("http://a.example/r", "https://a.example/r", True, id="up_to_https"),
+        pytest.param("http://a.example:80/r", "https://a.example:443/r", True, id="ports_written"),
+        pytest.param("https://a.example/r", "https://a.example:443/s", True, id="default_written"),
+        pytest.param("http://a.example/r", "https://b.example/r", False, id="up_on_another_host"),
+        pytest.param("https://a.example/r", "http://a.example/r", False, id="down_from_https"),
+        pytest.param("http://a.example/r", "https://a.example:8443/r", False, id="up_to_a_port"),
+        pytest.param("http://a.example:8080/r", "https://a.example/r", False, id="up_from_a_port"),
+        pytest.param("https://a.example/r", "https://a.example:8443/r", False, id="another_port"),
+        pytest.param("https://a.example/r", "https://a.example:0/r", False, id="port_zero"),
+        pytest.param("https://a.example/r", "https://a.example:x/r", False, id="no_port_at_all"),
+    ],
+)
+def test_a_feed_s_redirect_stays_on_its_own_address(asked: str, target: str, taken: bool):
+    if taken:
+        _same_place(asked, target)
+        return
+    with pytest.raises(UpstreamError, match="isn't followed"):
+        _same_place(asked, target)
+
+
+@pytest.mark.parametrize(
     ("location", "taken"),
     [
         pytest.param("/moved{path}", True, id="same_host"),
         pytest.param("http://127.0.0.2:9/moved{path}", False, id="another_host"),
+        pytest.param("http://127.0.0.1:9/moved{path}", False, id="another_port"),
         pytest.param("file:///etc/passwd", False, id="another_scheme"),
     ],
 )
-async def test_valhalla_follows_a_redirect_to_the_same_host_only(location: str, taken: bool):
+async def test_a_valhalla_feed_s_redirect_stays_on_its_own_address(location: str, taken: bool):
     with _redirecting(location, lambda handler: _reply(handler, 200, _RULES)) as url:
         if not taken:
-            with pytest.raises(UpstreamError, match=r"redirects to .*(127\.0\.0\.2|file)"):
+            with pytest.raises(UpstreamError, match=r"redirects to .*(127\.0\.0\.2|:9/|file)"):
                 await read_valhalla(url, ".yaml", known=None, bounds=ROOMY)
             return
         found = await read_valhalla(url, ".yaml", known=None, bounds=ROOMY)
@@ -901,9 +1217,10 @@ async def test_valhalla_follows_a_redirect_to_the_same_host_only(location: str, 
         pytest.param("http", "{server}/moved{path}", True, id="same_host"),
         pytest.param("http", "http://127.0.0.2:9{path}", False, id="another_host"),
         pytest.param("HTTP", "http://127.0.0.2:9{path}", False, id="another_host_upper_case"),
+        pytest.param("http", "http://127.0.0.1:9{path}", False, id="another_port"),
     ],
 )
-def test_git_follows_a_redirect_to_the_same_host_only(
+def test_a_git_feed_s_redirect_stays_on_its_own_address(
     origin,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -944,7 +1261,7 @@ def test_git_follows_a_redirect_to_the_same_host_only(
 
     try:
         if not taken:
-            with pytest.raises(UpstreamError, match=r"redirects to http://127\.0\.0\.2:9"):
+            with pytest.raises(UpstreamError, match=r"redirects to http://127\.0\.0\.[12]:9"):
                 read()
             return
         found = read()
@@ -1045,6 +1362,81 @@ def test_a_directory_is_read_without_following_links(origin):
         read_directory(origin, "..", (".yaml",), known=None, bounds=ROOMY)
 
 
+def _client_hello(stream: BufferedIOBase) -> bytes:
+    """A whole ClientHello, from however many TLS records and packets it comes in."""
+    hello = b""
+    while len(hello) < 4 or len(hello) < 4 + int.from_bytes(hello[1:4]):
+        header = stream.read(5)
+        if len(header) < 5:
+            break
+        hello += stream.read(int.from_bytes(header[3:5]))
+    return hello
+
+
+def _offered_suites(hello: bytes) -> set[int]:
+    """The cipher suites a TLS ClientHello offers."""
+    # The handshake header, version and random come before the session id.
+    at = 4 + 2 + 32
+    at += 1 + hello[at]
+    size = int.from_bytes(hello[at : at + 2])
+    return {int.from_bytes(hello[at + 2 + i : at + 4 + i]) for i in range(0, size, 2)}
+
+
+@pytest.mark.parametrize("scheme", ["https", "http"], ids=["https", "http_sent_to_https"])
+@pytest.mark.parametrize("source", ["git", "valhalla"])
+@pytest.mark.parametrize(
+    ("profile", "aes_128"),
+    [pytest.param("public-web", True, id="public"), pytest.param("cnsa2", False, id="cnsa2")],
+)
+def test_a_fetch_handshakes_on_the_engine_s_tls_profile(
+    lab, monkeypatch: pytest.MonkeyPatch, scheme: str, source: str, profile: str, aes_128: bool
+):
+    hellos: list[bytes] = []
+
+    class Proxy(BaseHTTPRequestHandler):
+        def do_CONNECT(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            hellos.append(_client_hello(self.rfile))
+            self.close_connection = True
+
+        def _send_on(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", 0)))
+            _reply(self, 302, location=self.path.replace("http:", "https:", 1))
+
+        do_GET = do_POST = _send_on  # noqa: N815 - the names http.server calls
+
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    for name in ("all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        monkeypatch.setenv(name, f"http://127.0.0.1:{server.server_port}")
+    # A proxy in the host's git config would take the place of this one.
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+        monkeypatch.setenv(name, os.devnull)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    lab.settings = DFESettings(
+        env="dev", config_dir=lab.settings.config_dir, crypto_profile=profile
+    )
+    # A name that never resolves passes the reach check, and the proxy takes the connection.
+    lab.feed(**{"from": source, "location": f"{scheme}://feeds.invalid/rules"})
+    try:
+        result = lab.fetch()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    assert result.state is FetchState.FAILED, result.detail
+    assert hellos, result.detail
+    assert (0x1301 in _offered_suites(hellos[0])) is aes_128
+
+
 def _committed(source: Path, *items: dict[str, Any]) -> None:
     rules = source / "a.yaml"
     rules.write_text(item_file(*items), encoding="utf-8")
@@ -1090,7 +1482,7 @@ def test_a_git_feed_is_read_over_https_on_the_engine_s_tls_profile(
     assert moved.revision != first.revision
 
 
-@pytest.mark.parametrize("cron", ["", "every day", "99 * * * *"])
+@pytest.mark.parametrize("cron", ["", "every day", "99 * * * *", "0", "0s", "-5"])
 def test_a_generated_hunt_s_schedule_is_one_the_runner_reads(cron: str):
     with pytest.raises(ValidationError, match="hunt_cron"):
         DFESettings(env="dev", feeds={"hunt_cron": cron})

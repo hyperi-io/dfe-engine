@@ -38397,7 +38397,7 @@
             }
           },
           "503": {
-            "description": "No deploy repo, or this engine runs no feeds pass (code not_configured), or ClickHouse can't be reached to count (code clickhouse_unreachable)",
+            "description": "No deploy repo, or this engine runs no feeds pass (code not_configured), or ClickHouse can't be reached to count (code clickhouse_unreachable), or the rules are still loading after a restart (code feeds_loading, with Retry-After)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -49722,7 +49722,7 @@
             },
             "type": "array",
             "title": "Unreachable",
-            "description": "Stored files that can't be read, so the list may be short. Empty for a caller bound to orgs"
+            "description": "Stored files that can't be read or whose name can't be used, and on the feed list each review branch whose name isn't UTF-8, so a list may be short. Empty for a caller bound to orgs"
           }
         },
         "type": "object",
@@ -49768,7 +49768,7 @@
             },
             "type": "array",
             "title": "Unreachable",
-            "description": "Stored files that can't be read, so the list may be short. Empty for a caller bound to orgs"
+            "description": "Stored files that can't be read or whose name can't be used, and on the feed list each review branch whose name isn't UTF-8, so a list may be short. Empty for a caller bound to orgs"
           }
         },
         "type": "object",
@@ -49814,7 +49814,7 @@
             },
             "type": "array",
             "title": "Unreachable",
-            "description": "Stored files that can't be read, so the list may be short. Empty for a caller bound to orgs"
+            "description": "Stored files that can't be read or whose name can't be used, and on the feed list each review branch whose name isn't UTF-8, so a list may be short. Empty for a caller bound to orgs"
           }
         },
         "type": "object",

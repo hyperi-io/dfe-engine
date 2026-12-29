@@ -17,15 +17,17 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Hashable, Mapping, Sequence
+from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from enum import StrEnum
-from typing import Any
+from typing import Any, override
 
 from scalo.logger import logger
 
+from dfe_engine.derived_files import Unreadable
 from dfe_engine.feeds.change import (
     Change,
     Count,
@@ -49,15 +51,15 @@ from dfe_engine.feeds.store import (
     HUNTS,
     RULES,
     listed,
-    read_feed_files,
+    take_feed_files,
 )
 from dfe_engine.feeds.trial import Trials, TrialUnavailableError
-from dfe_engine.feeds.types import FeedType, SourceView
+from dfe_engine.feeds.types import Binding, FeedType, Item, SourceView
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud, ResourceNotFoundError
+from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud
 from dfe_engine.gitcrud.routing import WritePosture, route_write
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.hunts.rule_names import GENERATED_HUNT_PREFIX, is_feed_rule, is_generated_hunt
-from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 _ACTOR = "feeds"
 _ROLE = "feeds:write"
@@ -97,6 +99,19 @@ class PassStoppedError(Exception):
     """Something the pass reads can't be read, so it writes nothing."""
 
 
+class FeedsLoadingError(Exception):
+    """A read gave up waiting for a work-out.
+
+    Attributes:
+        retry_after_seconds: When to ask again.
+    """
+
+    retry_after_seconds = 30
+
+    def __init__(self) -> None:
+        super().__init__("The rules are still loading after a restart")
+
+
 @dataclass(frozen=True, slots=True)
 class Sources:
     """The sources a rule can bind to.
@@ -122,6 +137,7 @@ class PassDeps:
         follow: Brings the schedule and results tables into step with the named hunts.
         cron: The schedule a new hunt starts with.
         today: The day a count is taken and retried by.
+        read_wait_seconds: The longest a read waits for a work-out.
     """
 
     crud: GitCrud
@@ -134,11 +150,13 @@ class PassDeps:
     lease: Lease
     cron: str
     today: Callable[[], date]
+    read_wait_seconds: float = 20
 
 
 @dataclass(frozen=True, slots=True)
 class _Snapshot:
     head: str | None
+    generation: int
     # What was read, taken with it so a change that lands later is never in it.
     signature: str
     sources: Sources
@@ -156,6 +174,69 @@ class _Finished:
     waiting: tuple[tuple[str, frozenset[str]], ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _Read:
+    """What a read of what waits gave, with everything it was worked out from."""
+
+    signature: str
+    day: str
+    ready: tuple[tuple[str, frozenset[str]], ...]
+    decisions: tuple[Decision, ...]
+
+
+class _Answers:
+    """What the feed types said in one work-out, taken from the last while their inputs hold."""
+
+    def __init__(self, kept: Mapping[Hashable, Any], generation: int) -> None:
+        self._kept = kept
+        self._generation = generation
+        self._views: dict[str, str] = {}
+        # Only what this work-out asked for, so what is kept can't grow.
+        self.used: dict[Hashable, Any] = {}
+
+    def view(self, source: SourceView) -> str:
+        """A hash of all of *source* that a binding can depend on."""
+        if (found := self._views.get(source.name)) is None:
+            found = self._views[source.name] = _hashed([source.name, _seen(source)])
+        return found
+
+    def of[T](self, key: tuple[Hashable, ...], ask: Callable[[], T]) -> T:
+        """The answer kept for *key*, else what *ask* gives, which is never None."""
+        at = (self._generation, *key)
+        if (found := self.used.get(at, self._kept.get(at))) is None:
+            found = ask()
+        self.used[at] = found
+        return found
+
+
+class _Remembering(FeedType):
+    """A feed type that asks its own only what the last work-out didn't."""
+
+    def __init__(self, name: str, feed_type: FeedType, answers: _Answers) -> None:
+        self._name = name
+        self._type = feed_type
+        self._answers = answers
+
+    @property
+    @override
+    def suffixes(self) -> tuple[str, ...]:
+        return self._type.suffixes
+
+    @override
+    def parse(self, path: str, text: str) -> Sequence[Item]:
+        return self._type.parse(path, text)
+
+    @override
+    def describe(self, body: str) -> Item:
+        key = (self._name, "describe", body)
+        return self._answers.of(key, lambda: self._type.describe(body))
+
+    @override
+    def bind(self, body: str, source: SourceView) -> Binding:
+        key = (self._name, "bind", self._answers.view(source), body)
+        return self._answers.of(key, lambda: self._type.bind(body, source))
+
+
 class RulePass:
     """The passes of one engine."""
 
@@ -163,6 +244,16 @@ class RulePass:
         self._deps = deps
         self._follow_seconds = follow_seconds
         self._finished: _Finished | None = None
+        # Held from reading main to keeping what was bound, by a read and a pass alike.
+        self._working = threading.Lock()
+        # The last work-out a read started.
+        self._running: Future[_Read] | None = None
+        # The last one a read was told had failed.
+        self._told: Future[_Read] | None = None
+        self._starting = threading.Lock()
+        # Each is replaced whole and never changed, so it is read with no lock.
+        self._read_last: _Read | None = None
+        self._answers: Mapping[Hashable, Any] = {}
         # How many times something besides main has changed.
         self._generation = 0
         # The hunts last followed, and when.
@@ -176,6 +267,8 @@ class RulePass:
     def run(self) -> PassResult:
         """Run one pass under its lease. It blocks."""
         deps = self._deps()
+        # Ahead of the lease, as each replica's feed pages list reviews from its own clone.
+        self._fetch_reviews(deps)
         try:
             with deps.lease("feeds_pass") as held:
                 if held is None:
@@ -188,16 +281,102 @@ class RulePass:
             self._follow(deps)
         return result
 
+    def _fetch_reviews(self, deps: PassDeps) -> None:
+        """Bring the remote's review branches into this clone, where writes are reviewed."""
+        if not deps.posture.holds_for_review:
+            return
+        try:
+            with _stops_if_unreadable(deps.crud):
+                if not listed(deps.crud, FEEDS):
+                    return
+            deps.crud.repo.branch_heads(bound="read")
+        except (GitopsRemoteError, PassStoppedError) as exc:
+            logger.warning("The feeds' review branches were not fetched", reason=str(exc))
+
     def decisions(self) -> tuple[Decision, ...]:
         """What waits, worked out from main as it is. It blocks.
 
+        The last answer is given again while nothing it was worked out from has changed.
+        A field map file changed on disk, as by a sync, shows within 30 s.
+
         Raises:
+            FeedsLoadingError: The work-out ran longer than a read waits.
             PassStoppedError: Something it reads can't be read.
             TrialUnavailableError: The sources can't be read at present.
         """
         deps = self._deps()
-        snapshot = self._read(deps)
-        return tuple(self._work_out(deps, snapshot, {}).decisions)
+        if (kept := self._kept_decisions(deps)) is not None:
+            return kept
+        until = time.monotonic() + deps.read_wait_seconds
+        while True:
+            work, started = self._work_in_hand(deps)
+            if not wait([work], timeout=max(0, until - time.monotonic())).done:
+                raise FeedsLoadingError
+            if work.exception() is not None:
+                self._told = work
+            found = work.result()
+            # One already running may have read main before this read came.
+            if started or self._holds(deps, found):
+                return found.decisions
+
+    def _work_in_hand(self, deps: PassDeps) -> tuple[Future[_Read], bool]:
+        """The work-out in hand, else one started now, and whether it was.
+
+        One in hand is running, or failed with no read told of it yet.
+        """
+        with self._starting:
+            running = self._running
+            if running is not None and (
+                not running.done()
+                or (running is not self._told and running.exception() is not None)
+            ):
+                return running, False
+            work: Future[_Read] = Future()
+            # A daemon, so a shutdown doesn't wait for it.
+            threading.Thread(
+                target=self._work_for_reads,
+                args=(deps, work),
+                name="feeds-read",
+                daemon=True,
+            ).start()
+            self._running = work
+        return work, True
+
+    def _work_for_reads(self, deps: PassDeps, work: Future[_Read]) -> None:
+        try:
+            with self._working:
+                last = self._read_last
+                if last is None or not self._holds(deps, last):
+                    snapshot = self._read(deps)
+                    found = tuple(self._work_out(deps, snapshot, {}).decisions)
+                    ready = tuple(
+                        (name, held.ready) for name, held in snapshot.inputs.sources.items()
+                    )
+                    day = snapshot.inputs.today
+                    last = _Read(snapshot.signature, day, ready, found)
+                    self._read_last = last
+        except BaseException as exc:  # unresolved, every later read would wait on it
+            logger.warning("The rules were not worked out for a read", reason=str(exc))
+            work.set_exception(exc)
+        else:
+            work.set_result(last)
+
+    def _kept_decisions(self, deps: PassDeps) -> tuple[Decision, ...] | None:
+        last = self._read_last
+        return last.decisions if last is not None and self._holds(deps, last) else None
+
+    def _holds(self, deps: PassDeps, last: _Read) -> bool:
+        """Whether everything *last* was worked out from is as it was."""
+        generation, sources, orgs = self._generation, deps.sources(), deps.orgs()
+        with _stops_if_unreadable(deps.crud):
+            if _signature(deps.crud, generation, sources, orgs) != last.signature:
+                return False
+        if deps.today().isoformat() != last.day:
+            return False
+        tenants = _tenants(orgs)
+        return not tenants or all(
+            deps.trials.ready(sources.views[name], tenants) == ready for name, ready in last.ready
+        )
 
     def forget(self) -> None:
         """Work everything out again on the next run, as something besides main changed."""
@@ -211,12 +390,12 @@ class RulePass:
         """
         deps = self._deps()
         sources = deps.sources()
-        with _stops_if_unreadable(deps.crud), deps.crud.reading():
-            _, blocked = _read_hunts(deps.crud, sources.views)
+        with _stops_if_unreadable(deps.crud):
+            blocked = _blocked_sources(deps.crud, sources.views)
         return {**blocked, **sources.blocked, **sources.left_out}
 
     def _run(self, deps: PassDeps, held: Held) -> PassResult:
-        with _stops_if_unreadable(deps.crud), deps.crud.reading():
+        with _stops_if_unreadable(deps.crud):
             if not listed(deps.crud, FEEDS) and not _generated_hunts(deps.crud):
                 return PassResult(PassState.SKIPPED)
         if self._nothing_new(deps):
@@ -230,8 +409,9 @@ class RulePass:
         results: dict[ResultKey, Count] = {}
         commits = 0
         for _ in range(_MOST_ROUNDS):
-            snapshot = self._read(deps)
-            change = self._work_out(deps, snapshot, results)
+            with self._pass_turn():
+                snapshot = self._read(deps)
+                change = self._work_out(deps, snapshot, results)
             if change.writes:
                 if deps.orgs() != snapshot.inputs.orgs:
                     continue
@@ -250,27 +430,47 @@ class RulePass:
             return PassResult(PassState.DONE, commits=commits, decisions=tuple(change.decisions))
         raise PassStoppedError("the change never settled")
 
+    @contextmanager
+    def _pass_turn(self) -> Generator[None]:
+        """Hold the work-out lock for a pass, unless the engine stops first."""
+        # A read's work-out can hold it for long, and a shutdown doesn't wait for that.
+        while not self._working.acquire(timeout=1):
+            if self._stopping.is_set():
+                raise PassStoppedError("the engine is shutting down")
+        try:
+            yield
+        finally:
+            self._working.release()
+
     def _work_out(
         self, deps: PassDeps, snapshot: _Snapshot, results: Mapping[ResultKey, Count]
     ) -> Change:
-        return work_out(
-            snapshot.inputs, snapshot.outputs, results, types=deps.types, cron=deps.cron
-        )
+        answers = _Answers(self._answers, snapshot.generation)
+        types = {
+            name: _Remembering(name, held.for_pass(), answers) for name, held in deps.types.items()
+        }
+        change = work_out(snapshot.inputs, snapshot.outputs, results, types=types, cron=deps.cron)
+        self._answers = answers.used
+        return change
 
     def _read(self, deps: PassDeps) -> _Snapshot:
         crud = deps.crud
         generation, sources, orgs = self._generation, deps.sources(), deps.orgs()
-        tenants = sorted({tenant for held in orgs.values() for tenant in held})
+        tenants = _tenants(orgs)
         with _stops_if_unreadable(crud), crud.reading():
             head = crud.head_revision()
             signature = _signature(crud, generation, sources, orgs)
-            files = read_feed_files(crud)
+            feed_files = take_feed_files(crud)
+            rule_files = _take_rules(crud)
+            hunt_files = _take_hunts(crud, sources.views)
+        with _stops_if_unreadable(crud):
+            files = feed_files()
             if files.broken:
                 raise PassStoppedError(
                     f"fix {', '.join(sorted(error.path for error in files.broken))} first"
                 )
-            rules, unreadable = _read_rules(crud)
-            hunts, blocked = _read_hunts(crud, sources.views)
+            rules, unreadable = rule_files()
+            hunts, blocked = hunt_files()
         blocked |= sources.blocked
         for source, why in blocked.items():
             logger.warning("A source's generated rules can't be written", source=source, why=why)
@@ -290,7 +490,7 @@ class RulePass:
             today=deps.today().isoformat(),
         )
         outputs = Outputs(rules=rules, hunts=hunts, blocked=blocked, unreadable=unreadable)
-        return _Snapshot(head, signature, sources, inputs, outputs)
+        return _Snapshot(head, generation, signature, sources, inputs, outputs)
 
     def _count(
         self,
@@ -423,11 +623,11 @@ class RulePass:
         try:
             with crud.reading():
                 [tree] = crud.repo.tree_ids([crud.resource_class(HUNTS).directory])
-                if self._followed is not None:
-                    seen, at = self._followed
-                    if seen == tree and time.monotonic() - at < self._follow_seconds:
-                        return
-                names = _generated_hunts(crud)
+            if self._followed is not None:
+                seen, at = self._followed
+                if seen == tree and time.monotonic() - at < self._follow_seconds:
+                    return
+            names = _generated_hunts(crud)
             if names or self._followed is not None:
                 deps.follow(names)
                 self._followed = (tree, time.monotonic())
@@ -456,74 +656,124 @@ def _signature(
     classes = (FEEDS, GROUPS, CHOICES, CATALOGUE, RULES, HUNTS)
     with crud.reading():
         trees = crud.repo.tree_ids([crud.resource_class(c).directory for c in classes])
-    seen = {
-        name: [view.database, view.table, sorted(view.columns), view.definition]
-        + [dict(view.column_types)]
-        for name, view in sources.views.items()
-    }
-    read = [trees, generation, seen, dict(sources.blocked), dict(orgs)]
-    text = json.dumps(read, sort_keys=True, default=str)
+    seen = {name: _seen(view) for name, view in sources.views.items()}
+    return _hashed([trees, generation, seen, dict(sources.blocked), dict(orgs)])
+
+
+def _seen(view: SourceView) -> list[Any]:
+    """What of a source's view a rule's binding can depend on, besides its name."""
+    columns, types = sorted(view.columns), dict(view.column_types)
+    return [view.database, view.table, columns, view.definition, types]
+
+
+def _hashed(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _read_rules(crud: GitCrud) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
-    """Every rule file that parses, and the names of the others.
+def _tenants(orgs: Mapping[str, tuple[str, ...]]) -> list[str]:
+    return sorted({tenant for held in orgs.values() for tenant in held})
 
-    One that says it is the engine's and lacks what the engine writes is written again.
+
+def _rule_file(name: str, doc: dict[str, Any]) -> dict[str, Any] | None:
+    """A rule file as a pass reads it, or None for one of the engine's to be written again."""
+    if is_feed_rule(doc):
+        if not is_rule_whole(doc):
+            return None
+        if "next" in doc and not is_version_whole(doc["next"]):
+            return {key: value for key, value in doc.items() if key != "next"}
+    return doc
+
+
+def _take_rules(
+    crud: GitCrud,
+) -> Callable[[], tuple[dict[str, dict[str, Any]], frozenset[str]]]:
+    """Copy the rule files now, and return what gives each that parses and the others' names.
+
+    The docs are kept for the next read, so nothing may change one in place.
     """
-    found: dict[str, dict[str, Any]] = {}
-    unreadable = set()
-    for name in listed(crud, RULES):
-        try:
-            doc = crud.get(RULES, name)
-        except (*STORED_YAML_ERRORS, ResourceNotFoundError):
-            unreadable.add(name)
-            continue
-        if is_feed_rule(doc):
-            if not is_rule_whole(doc):
-                continue
-            if "next" in doc and not is_version_whole(doc["next"]):
-                doc = {key: value for key, value in doc.items() if key != "next"}
-        found[name] = doc
-    return found, frozenset(unreadable)
+    with crud.reading():
+        taken = crud.taken(RULES, listed(crud, RULES), _rule_file)
+
+    def parse() -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
+        found: dict[str, dict[str, Any]] = {}
+        unreadable = set()
+        for name, doc in taken().items():
+            if isinstance(doc, Unreadable):
+                unreadable.add(name)
+            elif doc is not None:
+                found[name] = doc
+        return found, frozenset(unreadable)
+
+    return parse
+
+
+def _engine_hunt_names(crud: GitCrud) -> list[str]:
+    """The names a hunt of the engine's can have."""
+    return [name for name in listed(crud, HUNTS) if name.startswith(GENERATED_HUNT_PREFIX)]
 
 
 def _generated_hunts(crud: GitCrud) -> list[str]:
     """The names of the hunts the engine wrote, less any that doesn't parse."""
-    found = []
-    for name in listed(crud, HUNTS):
-        if not name.startswith(GENERATED_HUNT_PREFIX):
-            continue
-        try:
-            if is_generated_hunt(name, crud.get(HUNTS, name)):
-                found.append(name)
-        except (*STORED_YAML_ERRORS, ResourceNotFoundError):
-            continue
-    return found
+    with crud.reading():
+        taken = crud.taken(HUNTS, _engine_hunt_names(crud), is_generated_hunt)
+    return [name for name, generated in taken().items() if generated is True]
 
 
-def _read_hunts(
+def _hunt_file(name: str, doc: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    return doc, _hunt_problem(name, doc)
+
+
+def _take_hunts(
     crud: GitCrud, sources: Mapping[str, SourceView]
-) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """The generated hunts by source, and the sources whose hunt can't be written."""
-    hunts: dict[str, dict[str, Any]] = {}
-    blocked: dict[str, str] = {}
-    for name in listed(crud, HUNTS):
-        source = name.removeprefix(GENERATED_HUNT_PREFIX)
-        if source == name:
-            continue
-        try:
-            doc = crud.get(HUNTS, name)
-        except (*STORED_YAML_ERRORS, ResourceNotFoundError):
-            why = "can't be read, so fix it there"
-        else:
-            if not is_generated_hunt(name, doc):
-                why = "is a person's hunt, so make it again under another name"
-            elif not is_hunt_whole(doc):
-                why = "has an entry the engine doesn't write, so fix it there"
+) -> Callable[[], tuple[dict[str, dict[str, Any]], dict[str, str]]]:
+    """The generated hunts by source, and the sources whose hunt can't be written.
+
+    The docs are kept for the next read, so nothing may change one in place.
+    """
+    with crud.reading():
+        taken = crud.taken(HUNTS, _engine_hunt_names(crud), _hunt_file)
+
+    def parse() -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+        hunts: dict[str, dict[str, Any]] = {}
+        blocked: dict[str, str] = {}
+        for name, held in taken().items():
+            source = name.removeprefix(GENERATED_HUNT_PREFIX)
+            if isinstance(held, Unreadable):
+                why = _UNREAD_HUNT
             else:
-                hunts[source] = doc
-                continue
-        if source in sources:
+                doc, why = held
+                if why is None:
+                    hunts[source] = doc
+                    continue
+            if source in sources:
+                blocked[source] = f"hunts/{name} {why}"
+        return hunts, blocked
+
+    return parse
+
+
+_UNREAD_HUNT = "can't be read, so fix it there"
+
+
+def _hunt_problem(name: str, doc: dict[str, Any]) -> str | None:
+    """Why the engine can't write the hunt stored as *name*, or None."""
+    if not is_generated_hunt(name, doc):
+        return "is a person's hunt, so make it again under another name"
+    if not is_hunt_whole(doc):
+        return "has an entry the engine doesn't write, so fix it there"
+    return None
+
+
+def _blocked_sources(crud: GitCrud, sources: Mapping[str, SourceView]) -> dict[str, str]:
+    """The blocked sources of :func:`_take_hunts`."""
+    with crud.reading():
+        taken = crud.taken(HUNTS, _engine_hunt_names(crud), _hunt_problem)
+    blocked: dict[str, str] = {}
+    for name, why in taken().items():
+        if isinstance(why, Unreadable):
+            why = _UNREAD_HUNT
+        source = name.removeprefix(GENERATED_HUNT_PREFIX)
+        if why is not None and source in sources:
             blocked[source] = f"hunts/{name} {why}"
-    return hunts, blocked
+    return blocked
