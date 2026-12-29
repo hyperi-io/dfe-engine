@@ -1,0 +1,17 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/rules/compliance-version-limit.yaml
+# Purpose:   No setting of the installed version passes the check
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+name: compliance-version-limit
+display_name: "The installed version can't meet the TLS profile"
+description: No setting of the installed version passes the check
+severity: low
+source: compliance
+source_type: raw
+where_clause: >-
+  NOT endsWith(compliance_control, '.summary') AND
+  compliance_status_code = 'version_limit'
