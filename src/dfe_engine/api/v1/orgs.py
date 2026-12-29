@@ -43,6 +43,7 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     sort_by_order,
@@ -51,7 +52,6 @@ from scalo.concurrency import run_blocking
 from scalo.logger import logger
 from scalo.secrets import SecretsError
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     ClickHouseClient,
     CurrentUser,
@@ -393,7 +393,7 @@ def list_orgs(
             )
         ]
     rows = [_org_response(o).model_dump() for o in visible]
-    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
+    rows = filter_by_search(rows, query)
     rows = sort_by_order(rows, query.order_by)
     summaries = [OrgResponse.model_validate(row) for row in rows]
     return paginate(summaries, query)

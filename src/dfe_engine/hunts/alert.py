@@ -194,7 +194,7 @@ class AlertDestinationRegistry:
             self._memory[destination.name] = destination
             return
         if self._store is not None:
-            yaml_path = contained_yaml_file(self._store._directory, destination.name)
+            yaml_path = contained_yaml_file(self._store.directory, destination.name)
             if yaml_path is None:
                 raise AlertDestinationNameError(
                     f"alert destination name {destination.name!r} resolves outside the "
@@ -204,7 +204,7 @@ class AlertDestinationRegistry:
                 include={"description", "hunt_name"}, exclude_none=True
             )
             yaml_dump(metadata, yaml_path)
-            self._store._refresh_all()
+            self._store.refresh()
         self._secrets.put(destination_secret_path(destination.name), _secret_value(destination))
         self.sync_mirror()
 
@@ -268,13 +268,11 @@ class AlertDestinationRegistry:
         self._secrets.delete(path)
         self.sync_mirror()
         if self._store is not None:
-            yaml_path = contained_yaml_file(self._store._directory, name)
+            yaml_path = contained_yaml_file(self._store.directory, name)
             if yaml_path is not None and yaml_path.exists():
                 yaml_path.unlink()
                 existed = True
-            # _refresh_all only picks up new or changed files, so drop the cached entry.
-            with self._store._lock:
-                self._store._cache.pop(name, None)
+            self._store.refresh()
         return existed
 
     def sync_mirror(self) -> builtins.list[str]:

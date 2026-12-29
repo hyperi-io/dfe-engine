@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BufferedIOBase
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
@@ -37,7 +37,7 @@ from pydantic import ValidationError
 from scalo.outbound import BlockedUrlError
 
 from dfe_engine.feeds.fetch import FetchDeps, FetchState, fetch_feed, review_waiting
-from dfe_engine.feeds.lease import Held, LeaseLostError
+from dfe_engine.feeds.lease import Held, LeaseLostError, _renew
 from dfe_engine.feeds.models import Feed
 from dfe_engine.feeds.reach import check_reach
 from dfe_engine.feeds.schedule import FeedFetcher
@@ -56,6 +56,7 @@ from dfe_engine.gitcrud.forge import ForgejoForge
 from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.schema.lock import SchemaLock, SchemaLockError
 from dfe_engine.settings import DFESettings
 from tests.support.deploy_remote import edit_branch, remote_files, seeded_remote
 from tests.support.feed_types import NAME, MadeUpType, item_file
@@ -865,6 +866,43 @@ def test_a_lease_not_renewed_within_its_length_stops_the_write(seconds, lost, he
         return
     with pytest.raises(LeaseLostError):
         lease.check()
+
+
+class _Renewals:
+    """A lock whose renewals answer in turn, ending the renewing loop after the last."""
+
+    def __init__(self, stop: threading.Event, answers: list[bool | Exception]) -> None:
+        self.stop, self.answers = stop, list(answers)
+
+    def renew(self) -> bool:
+        answer = self.answers.pop(0)
+        if not self.answers:
+            self.stop.set()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+_BLIP = SchemaLockError("could not write the schema lock")
+
+
+@pytest.mark.parametrize(
+    ("age", "answers", "lost", "unasked"),
+    [
+        pytest.param(0, [_BLIP, True], False, 0, id="a_failure_is_tried_again"),
+        pytest.param(0, [False, True], True, 1, id="taken_by_another"),
+        pytest.param(61, [_BLIP, True], True, 1, id="failing_past_its_length"),
+        pytest.param(61, [True, True], True, 1, id="renewed_after_it_ran_out"),
+    ],
+)
+def test_a_lease_is_renewed_again_while_it_has_time_left(age, answers, lost, unasked):
+    lease, stop = Held(60), threading.Event()
+    lease.renewed_at -= age
+    lock = _Renewals(stop, answers)
+
+    _renew(cast(SchemaLock, lock), lease, 0.001, stop)
+
+    assert (lease.lost.is_set(), len(lock.answers)) == (lost, unasked)
 
 
 def test_a_fetcher_turns_an_unexpected_failure_into_a_failed_fetch():

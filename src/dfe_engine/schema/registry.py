@@ -473,7 +473,7 @@ class SchemaRegistry:
         yaml_dump(data=config_data, dest=yaml_path)
 
         # Refresh cache
-        self._store._refresh_all()
+        self._store.refresh()
 
         logger.info(f"Saved schema {table!r} -> {yaml_path!r}")
         return meta_schema
@@ -528,7 +528,7 @@ class SchemaRegistry:
         yaml_path = self._yaml_path(canonical)
         yaml_path.parent.mkdir(parents=True, exist_ok=True)
         yaml_dump(doc, yaml_path)
-        self._store._refresh_all()
+        self._store.refresh()
         logger.info(f"Wrote schema {canonical!r} -> {yaml_path}")
         return saved
 
@@ -659,8 +659,7 @@ class SchemaRegistry:
             return
         yaml_path.unlink(missing_ok=True)
 
-        with self._store._lock:
-            self._store._cache.pop(table, None)
+        self._store.refresh()
 
         logger.info(f"Deleted schema {table!r}")
 

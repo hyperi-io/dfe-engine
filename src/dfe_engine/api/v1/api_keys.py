@@ -30,10 +30,17 @@ from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
-from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.api import (
+    ListQuery,
+    Page,
+    ProblemError,
+    filter_by_search,
+    list_query,
+    paginate,
+    sort_by_order,
+)
 from scalo.concurrency import run_blocking
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
@@ -236,7 +243,7 @@ async def list_api_keys(
     """List API keys, paginated. No key hashes or full keys returned."""
     store: APIKeyStore = request.app.state.api_key_store
     rows = [APIKeyResponse(**_response_fields(k)).model_dump() for k in store.list()]
-    rows = apply_search(rows, query.search, _SEARCH_FIELDS)
+    rows = filter_by_search(rows, query)
     rows = sort_by_order(rows, query.order_by)
     summaries = [APIKeyResponse.model_validate(row) for row in rows]
     return paginate(summaries, query)

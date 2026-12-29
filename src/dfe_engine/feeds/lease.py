@@ -45,9 +45,12 @@ class Held:
             LeaseLostError: The lease was lost.
         """
         # A renewal that is stuck rather than refused says nothing, and the lease has lapsed.
-        lapsed = self.seconds is not None and time.monotonic() - self.renewed_at > self.seconds
-        if self.lost.is_set() or lapsed:
+        if self.lost.is_set() or self.lapsed():
             raise LeaseLostError("the lease was lost, so nothing more is written")
+
+    def lapsed(self) -> bool:
+        """Whether the lease has run past its length since it was last renewed."""
+        return self.seconds is not None and time.monotonic() - self.renewed_at > self.seconds
 
 
 def _renew(lock: SchemaLock, held: Held, every: float, stop: threading.Event) -> None:
@@ -57,11 +60,13 @@ def _renew(lock: SchemaLock, held: Held, every: float, stop: threading.Event) ->
             renewed = lock.renew()
         except SchemaLockError as exc:
             logger.warning("A lease could not be renewed", error=str(exc))
-            renewed = False
-        if not renewed:
+            renewed = None  # the lease still stands, so the next tick asks again
+        # A renewal that lands after the expiry can cross another engine's claim.
+        if renewed is False or held.lapsed():
             held.lost.set()
             return
-        held.renewed_at = asked_at
+        if renewed:
+            held.renewed_at = asked_at
 
 
 @contextmanager

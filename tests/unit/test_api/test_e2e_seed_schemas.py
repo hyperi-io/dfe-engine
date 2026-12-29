@@ -9,8 +9,8 @@
 from pathlib import Path
 
 import pytest
+from scalo.api import ListQuery, filter_by_search
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.auth.bootstrap import bootstrap_auth
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.schema.registry import SchemaError, SchemaRegistry
@@ -43,9 +43,10 @@ def test_searchable_schemas_stay_out_of_the_schema_tree(tmp_path, monkeypatch):
         assert seeder.schemas.seed_searchable_meta_schemas() is False
         assert list(snapshot.rglob("searchable-*.yaml")) == []
         assert len(list(fixtures.rglob("searchable-*.yaml"))) == 50
+        query = ListQuery(page_size=100, search="searchable", search_fields=("path",))
         rows = [
             row
-            for row in apply_search(registry.list_schemas(), "searchable", ["path"])
+            for row in filter_by_search(registry.list_schemas(), query)
             if str(row.get("path", "")).strip("/").split("/")[0] == "meta"
         ]
         assert len(rows) == 50

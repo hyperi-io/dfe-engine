@@ -260,6 +260,42 @@ def test_a_unit_test_app_never_reconciles_against_a_listening_clickhouse(api_set
     assert clickhouse.connections == 0
 
 
+def _broken() -> None:
+    raise ConnectionError("down")
+
+
+def test_every_background_reconcile_reports_under_its_own_name(api_settings, tmp_path):
+    from fastapi.testclient import TestClient
+    from scalo.metrics import create_metrics
+
+    from dfe_engine.api.app import create_app
+    from dfe_engine.api.deps import _registries
+    from dfe_engine.settings import GitopsSettings
+
+    api_settings.gitops = GitopsSettings(
+        enabled=True, mode="solo", local_path=str(tmp_path / "deploy"), push=False
+    )
+    manager = create_metrics("test", backend="prometheus", enable_auto_update=False)
+    application = create_app(settings=api_settings, metrics_manager=manager)
+    try:
+        with TestClient(application, raise_server_exceptions=False):
+            for attribute in (
+                "retention_converge",
+                "source_view_converge",
+                "merged_deploy_converge",
+                "mirror_retry",
+            ):
+                trigger = getattr(application.state, attribute)
+                trigger._run = _broken
+                trigger._run_once(failures=0)
+            exposed = manager.metrics_text
+    finally:
+        _registries.clear()
+
+    for name in ("retention", "source_views", "merged_deploys", "secret_mirrors"):
+        assert f'ch_rbac_reconcile_unconverged{{reconcile="{name}"}}' in exposed
+
+
 def test_tenant_isolation_off_wires_no_change_trigger(api_settings, monkeypatch):
     """With tenant isolation off an org or group change reconciles nothing."""
     from fastapi.testclient import TestClient

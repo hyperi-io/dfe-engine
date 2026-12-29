@@ -25,7 +25,7 @@ from scalo.concurrency import run_blocking
 from scalo.secrets import SecretsError
 
 from dfe_engine.api.write_turn import background_write_turn
-from dfe_engine.governance.ch.trigger import ReconcileTrigger
+from dfe_engine.governance.ch.trigger import ReconcileMetrics, ReconcileTrigger
 from dfe_engine.kube_health import KubeUse, kube_health
 from dfe_engine.orgs.ingest_tokens import sync_bearer_tokens
 
@@ -87,6 +87,7 @@ def start_mirror_retry(app: Any) -> ReconcileTrigger:
 
     trigger = ReconcileTrigger(
         run,
+        metrics=ReconcileMetrics(app.state.metrics_manager),
         reconcile="secret_mirrors",
         retry_initial_seconds=RETRY_INITIAL_SECONDS,
         retry_max_seconds=RETRY_MAX_SECONDS,

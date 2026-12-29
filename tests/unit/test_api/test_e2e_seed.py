@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import pytest
+from scalo.api import ListQuery, filter_by_search
 from scalo.secrets import SecretsError
 
 from dfe_engine.appmgmt import instances
@@ -46,6 +47,12 @@ def _stores(
 
 def _nothing_saved(_scope: str, _scope_id: str) -> None:
     """Clears saved objects where no test saves any."""
+
+
+def _searched[T](rows: list[T], *fields: str) -> list[T]:
+    """What a list's search for "searchable" keeps of ``rows``."""
+    query = ListQuery(page_size=len(rows), search="searchable", search_fields=fields)
+    return filter_by_search(rows, query)
 
 
 def _crud(tmp_path: Path) -> GitCrud:
@@ -655,7 +662,6 @@ class _ListedAccount(TypedDict):
 
 def test_searchable_accounts_stay_in_the_account_store(tmp_path, monkeypatch):
     """Fifty ordinary accounts and fifty blocked ones, searchable, and not published anywhere else."""
-    from dfe_engine.api.conventions import apply_search
     from dfe_engine.api.e2e.seed import Seed
 
     monkeypatch.setenv("DFE_ENGINE_ENV", "test")
@@ -676,7 +682,7 @@ def test_searchable_accounts_stay_in_the_account_store(tmp_path, monkeypatch):
         }
         for account in accounts.list()
     ]
-    found = apply_search(rows, "searchable", ["username", "name", "email"])
+    found = _searched(rows, "username", "name", "email")
     assert len(found) == 100
     assert sum(1 for row in found if row["blocked"]) == 50
     blocked = [row for row in found if row["username"].startswith("searchable-blocked-")]
@@ -696,7 +702,6 @@ def test_searchable_accounts_stay_in_the_account_store(tmp_path, monkeypatch):
 
 def test_searchable_api_keys_stay_in_the_key_store(tmp_path, monkeypatch):
     """Fifty keys the list can search, kept in the key store and removed by name."""
-    from dfe_engine.api.conventions import apply_search
     from dfe_engine.api.e2e.seed import Seed
     from dfe_engine.auth.bootstrap import bootstrap_auth
 
@@ -714,7 +719,7 @@ def test_searchable_api_keys_stay_in_the_key_store(tmp_path, monkeypatch):
     assert seeder.accounts.seed_searchable_api_keys() is True
     assert seeder.accounts.seed_searchable_api_keys() is False
     rows = [{"name": key.name, "description": key.description} for key in api_key_store.list()]
-    found = apply_search(rows, "searchable", ["name", "description"])
+    found = _searched(rows, "name", "description")
     assert len(found) == 50
     assert all(key.key_hash.startswith("sha384:") for key in api_key_store.list())
     assert all(not key.is_expired() for key in api_key_store.list())
@@ -735,7 +740,6 @@ def test_searchable_api_keys_refuse_without_a_store(tmp_path, monkeypatch):
 
 def test_searchable_groups_and_roles_stay_beside_the_builtins(tmp_path, monkeypatch):
     """Fifty groups and fifty custom roles, searchable, without touching the built-ins."""
-    from dfe_engine.api.conventions import apply_search
     from dfe_engine.api.e2e.seed import Seed
     from dfe_engine.auth.bootstrap import bootstrap_auth
 
@@ -756,15 +760,15 @@ def test_searchable_groups_and_roles_stay_beside_the_builtins(tmp_path, monkeypa
     assert seeder.accounts.seed_searchable_roles() is True
     assert seeder.accounts.seed_searchable_roles() is False
 
-    groups = apply_search(
+    groups = _searched(
         [{"name": group.name, "description": group.description} for group in group_store.list()],
-        "searchable",
-        ["name", "description"],
+        "name",
+        "description",
     )
-    roles = apply_search(
+    roles = _searched(
         [{"name": role.name, "description": role.description} for role in role_store.list()],
-        "searchable",
-        ["name", "description"],
+        "name",
+        "description",
     )
     assert len(groups) == 50
     assert len(roles) == 50
@@ -791,7 +795,6 @@ def test_searchable_roles_refuse_without_a_store(tmp_path, monkeypatch):
 
 def test_searchable_oidc_providers_stay_disabled_in_the_registry(tmp_path, monkeypatch):
     """Fifty disabled providers the list can search, with no issuer and no secret."""
-    from dfe_engine.api.conventions import apply_search
     from dfe_engine.api.e2e.seed import Seed
     from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
 
@@ -810,7 +813,7 @@ def test_searchable_oidc_providers_stay_disabled_in_the_registry(tmp_path, monke
     rows = [
         {"name": name, "display_name": provider.display_name} for name, provider in registry.list()
     ]
-    found = apply_search(rows, "searchable", ["name", "display_name"])
+    found = _searched(rows, "name", "display_name")
     assert len(found) == 50
     providers = [provider for _, provider in registry.list()]
     assert all(not provider.enabled for provider in providers)

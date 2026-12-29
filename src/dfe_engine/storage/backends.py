@@ -3,15 +3,30 @@
 Supports local filesystem, HTTP, and S3 storage backends with auto-sensing.
 """
 
+import secrets
 import shutil
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 
 import httpx2
+from scalo.backoff import Backoff, parse_retry_after
 from scalo.http import HttpClient
 from scalo.logger import logger
 
 from dfe_engine.outbound_tls import OutboundTls
+
+_RETRIES = 3
+_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+"""The statuses scalo's ``HttpClient`` retries."""
+
+
+def _worth_retrying(error: httpx2.HTTPError) -> bool:
+    if isinstance(error, httpx2.HTTPStatusError):
+        return error.response.status_code in _RETRY_STATUSES
+    # httpx2 turns down the send itself for these, so every attempt ends the same way.
+    unsendable = (httpx2.LocalProtocolError, httpx2.UnsupportedProtocol)
+    return isinstance(error, httpx2.TransportError) and not isinstance(error, unsendable)
 
 
 class StorageError(Exception):
@@ -160,7 +175,7 @@ class HTTPStorageBackend(StorageBackend):
         self._client = HttpClient(
             base_url=self.base_url,
             timeout=timeout,
-            retries=3,
+            retries=_RETRIES,
             auth=self.auth,
             follow_redirects=True,
             **tls.http_kwargs(self.base_url),
@@ -177,17 +192,12 @@ class HTTPStorageBackend(StorageBackend):
         """Download a file from the HTTP server."""
         url = self._build_url(remote_path)
         dest = Path(local_path)
+        part = dest.with_name(f".{dest.name}.{secrets.token_hex(8)}.part")
 
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-
-            with self._client._client.stream("GET", url) as response:
-                response.raise_for_status()
-
-                with open(dest, "wb") as f:
-                    for chunk in response.iter_bytes():
-                        f.write(chunk)
-
+            self._stream_to(url, part)
+            part.replace(dest)
             logger.info(f"Downloaded {url} to {dest}")
 
         except httpx2.HTTPStatusError as e:
@@ -199,6 +209,28 @@ class HTTPStorageBackend(StorageBackend):
             raise StorageError(f"Request error downloading {url}: {e}", cause=e)
         except Exception as e:
             raise StorageError(f"Failed to download {url}: {e}", cause=e) from e
+        finally:
+            part.unlink(missing_ok=True)
+
+    def _stream_to(self, url: str, part: Path) -> None:
+        """Write the body of ``url`` to ``part`` a chunk at a time, retrying a failed attempt."""
+        # HttpClient retries only a body it holds whole in memory, so a stream brings its own.
+        waits = Backoff(0.1, 30.0)
+        for failures in range(1, _RETRIES + 2):
+            try:
+                with self._client._client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    with open(part, "wb") as f:
+                        for chunk in response.iter_bytes():
+                            f.write(chunk)
+                return
+            except httpx2.HTTPError as e:
+                if failures > _RETRIES or not _worth_retrying(e):
+                    raise
+                hint = None
+                if isinstance(e, httpx2.HTTPStatusError):
+                    hint = parse_retry_after(e.response.headers.get("retry-after", ""))
+                time.sleep(waits.next_delay(failures, retry_after=hint))
 
     def list_files(self, prefix: str = "") -> list[str]:
         """List files is not typically supported for HTTP backends.

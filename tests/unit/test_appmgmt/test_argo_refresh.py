@@ -247,6 +247,20 @@ def test_an_overlay_no_application_reads_has_no_status(cluster):
     )
 
 
+@pytest.mark.parametrize("host", ["10.0.0.1", "fd00:10::1"])
+def test_the_api_is_dialled_at_the_pods_own_address(cluster, monkeypatch, host):
+    account, seen, transport = cluster
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", host)
+    monkeypatch.setenv("KUBERNETES_SERVICE_PORT_HTTPS", "6443")
+
+    failed = argo_refresh.refresh_applications(
+        ["dfe-receiver-default-values"], transport=transport, service_account=account
+    )
+
+    assert failed == []
+    assert (seen[0].url.host, seen[0].url.port) == (host, 6443)
+
+
 def test_with_no_service_account_nothing_is_sent(tmp_path, cluster):
     _account, seen, transport = cluster
 

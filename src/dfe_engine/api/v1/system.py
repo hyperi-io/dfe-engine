@@ -16,6 +16,7 @@ GET /api/v1/system/defaults/drift  -> Sources and tables off the defaults, searc
 
 import functools
 import sys
+from dataclasses import replace
 from typing import Any, Literal
 
 from dfe_schemas import __version__ as schemas_version
@@ -28,6 +29,7 @@ from scalo.api import (
     PreconditionHeaders,
     ProblemError,
     etag_of,
+    filter_by_search,
     paginate,
     scalo_extra,
 )
@@ -35,7 +37,6 @@ from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
 from dfe_engine import __version__
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     ReauthGrant,
@@ -1374,10 +1375,9 @@ def get_default_drift(
         if report is not None:
             found.append(_drift_body(report))
     found.sort(key=lambda item: item.source)
-    rows = apply_search(
+    rows = filter_by_search(
         [_drift_search_row(item) for item in found],
-        search,
-        ["source", "drifted", "stored"],
+        replace(query, search=search, search_fields=("source", "drifted", "stored")),
     )
     return paginate([row["item"] for row in rows], query, bound={"search": search})
 

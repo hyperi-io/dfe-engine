@@ -33,6 +33,7 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     sort_by_order,
@@ -43,7 +44,6 @@ from scalo.logger import logger
 from sqlglot import exp
 from sqlglot.errors import ParseError, SqlglotError
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     HuntConfigReg,
@@ -627,7 +627,7 @@ def list_rules(
         row["description"] = row.get("description") or ""
         row["associated_hunt_count"] = hunt_counts.get(row.get("name") or "", 0)
 
-    raw = apply_search(raw, query.search, _SEARCH_FIELDS)
+    raw = filter_by_search(raw, query)
     raw = sort_by_order(raw, query.order_by)
 
     summaries = [RuleV2Summary.model_validate(row) for row in raw]

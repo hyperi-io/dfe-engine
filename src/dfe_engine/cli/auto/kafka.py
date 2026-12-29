@@ -50,9 +50,12 @@ from scalo.kafka.toolconfig import Connection, emit_kafbat_cluster, emit_kcat
 
 def _write_600(body: str, path: str) -> str:
     """Write ``body`` to ``path`` with 0600 perms (creds must not be world-readable)."""
-    with open(path, "w", encoding="utf-8") as fh:
+    mode = stat.S_IRUSR | stat.S_IWUSR
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with open(fd, "w", encoding="utf-8") as fh:
+        # A file that was already there keeps its own mode through os.open.
+        os.fchmod(fd, mode)
         fh.write(body)
-    os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
     return path
 
 
