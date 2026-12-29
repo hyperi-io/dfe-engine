@@ -12,14 +12,18 @@ import shutil
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
 from dfe_engine.api.v1.packs import shipped_packs_directory
+from dfe_engine.feeds.catalogue import catalogue_change, parse_tree
+from dfe_engine.feeds.models import Feed
 from dfe_engine.feeds.rule_pass import PassState
+from dfe_engine.feeds.upstream import Upstream, UpstreamFile
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitops.repo import PublishResult
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load
 from tests.support.feed_pass import pass_now
 from tests.support.feed_types import NAME, MadeUpType, NoTrials
 from tests.support.held_callers import caller_in_group
@@ -751,3 +755,59 @@ def test_what_a_feed_wrote_holds_no_pack_back(bench: Bench) -> None:
     [rule] = bench.crud.list("rules")
     assert rule in rules
     assert bench.crud.get("rules", rule)["origin"]["source"] == "mine"
+
+
+def _sigma_id(name: str) -> str:
+    return str(uuid5(NAMESPACE_URL, name))
+
+
+def _sigma(name: str, product: str, **said: str) -> str:
+    """A Sigma rule on one program started, high and tested unless *said* differs."""
+    rule = {
+        "title": name,
+        "id": _sigma_id(name),
+        "status": "test",
+        "level": "high",
+        "author": "A. Baker",
+        "logsource": {"product": product, "category": "process_creation"},
+        "detection": {"selection": {"CommandLine|contains": name}, "condition": "selection"},
+    }
+    return yaml_dump_string({**rule, **said})
+
+
+def test_the_xdr_pack_runs_core_rules_on_its_own_sources(bench: Bench) -> None:
+    assert bench.app.state.rule_feeds_pass.close(30)
+    bench.app.state.rule_trials = NoTrials()
+    shutil.copytree(shipped_packs_directory() / "xdr", bench.packs / "xdr")
+    bench.install("xdr")
+    core = {name: _sigma(f"{name}-proof", name) for name in ("linux", "macos", "windows")}
+    left_out = [
+        _sigma("medium-proof", "windows", level="medium"),
+        _sigma("new-proof", "windows", status="experimental"),
+        _sigma("cloud-proof", "aws"),
+    ]
+    files = [UpstreamFile(f"{n}.yml", body) for n, body in enumerate([*core.values(), *left_out])]
+    parsed = parse_tree(Upstream("1", tuple(files)), bench.app.state.feed_types["sigma"])
+    items = catalogue_change(parsed, {}, edited=()).writes
+    assert len(items) == len(files)
+    feed = bench.crud.get("feeds", "sigmahq")
+    fetched = {**Feed.model_validate(feed).origin, "revision": "1"}
+    bench.crud.put_many(
+        [
+            ("feeds", "sigmahq", {**feed, "trial": {"days": 0, "max_a_day": 100}}),
+            ("catalogue", "sigmahq/_fetch", fetched),
+            *(("catalogue", f"sigmahq/{name}", item.to_doc()) for name, item in items.items()),
+        ],
+        "admin",
+        "cfg: fetched",
+    )
+
+    made = pass_now(bench.app)
+
+    assert made.state is PassState.DONE, made.detail
+    assert set(bench.crud.list("hunts")) == {f"feeds_{name}" for name in core}
+    ran = {
+        (rule["origin"]["source"], rule["origin"]["item"])
+        for rule in (bench.crud.get("rules", name) for name in bench.crud.list("rules"))
+    }
+    assert ran == {(name, _sigma_id(f"{name}-proof")) for name in core}

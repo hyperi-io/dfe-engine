@@ -1,0 +1,13 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/feeds/sigmahq.yaml
+# Purpose:   SigmaHQ's detection rules
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+type: sigma
+from: git
+location: https://github.com/SigmaHQ/sigma
+branch: master
+subdir: rules

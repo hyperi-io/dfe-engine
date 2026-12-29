@@ -26,7 +26,14 @@ Each command calls one route, and a change is planned the same way whether it is
 
 ## The `xdr` pack
 
-`xdr` holds three sources, `windows`, `linux` and `macos`, for endpoint events. Each needs `dfe-transform-elastic` and has a dashboard of its hosts, rare programs, and services or launch items. The Windows and Linux ones show sign-ins and account changes too. It holds no rules, hunts or saved searches yet.
+`xdr` holds three sources, `windows`, `linux` and `macos`, for endpoint events. Each needs `dfe-transform-elastic` and has a dashboard of its hosts, rare programs, and services or launch items. The Windows and Linux ones show sign-ins and account changes too.
+
+Its rules come from the [SigmaHQ repository](https://github.com/SigmaHQ/sigma) once a day, through the rule feed `sigmahq`. The rule group `xdr-core` runs SigmaHQ's Core package for the three systems: rules of status `stable` or `test` and level `high` or `critical`. The engine tries each rule on the last 7 days of events first and turns it on for an org when it matched at most 100 times on every one of them. A noisier rule waits for a person.
+
+- The engine writes one hunt a source: `feeds_windows`, `feeds_linux` and `feeds_macos`. Each needs an alert destination of your own.
+- To run more, such as medium rules, add a rule group on the same feed. An update of the pack keeps your group.
+- Without internet access, point the feed's `location` at a git mirror of the repository.
+- The rules are under SigmaHQ's own [Detection Rule License](https://github.com/SigmaHQ/Detection-Rule-License). Each stored rule keeps its author and link.
 
 ```sh
 dfe packs plan xdr --orgs <org>

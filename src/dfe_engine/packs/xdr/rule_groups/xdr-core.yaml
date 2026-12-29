@@ -1,0 +1,13 @@
+# Project:   dfe-engine
+# File:      src/dfe_engine/packs/xdr/rule_groups/xdr-core.yaml
+# Purpose:   The rules of SigmaHQ's Core package for endpoints
+# Language:  YAML
+#
+# License:   BUSL-1.1
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+feed: sigmahq
+match:
+  product: [linux, macos, windows]
+  status: [stable, test]
+  level: [critical, high]
