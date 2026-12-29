@@ -126,7 +126,10 @@ def test_sequential_writes_inside_one_millisecond_still_get_distinct_etags(
         manager.close()
 
 
-def test_a_delete_on_a_slow_clock_removes_the_object(ch_params, repository_db, monkeypatch):
+@pytest.mark.parametrize("remove", ["delete", "clear"])
+def test_a_removal_on_a_slow_clock_holds_until_the_next_put(
+    ch_params, repository_db, monkeypatch, remove
+):
     ahead = store_module._now_ms() + timedelta(minutes=5)
     manager = _manager(ch_params)
     try:
@@ -134,7 +137,17 @@ def test_a_delete_on_a_slow_clock_removes_the_object(ch_params, repository_db, m
         with monkeypatch.context() as fast:
             fast.setattr(store_module, "_now_ms", lambda: ahead)
             store.put(*_KEY, b"kept", "text/plain", "seed")
-        assert store.delete(*_KEY) is True
+        if remove == "delete":
+            assert store.delete(*_KEY) is True
+        else:
+            assert store.clear("org", "acme", "seed") == 1
         assert store.get(*_KEY) is None
+
+        written = store.put(*_KEY, b"again", "text/plain", "seed")
+        stored = store.get(*_KEY)
+        assert stored is not None
+        assert stored["value"] == b"again"
+        assert stored["etag"] == written["etag"]
+        assert [row["key"] for row in store.list("org", "acme", "ui")] == ["layout"]
     finally:
         manager.close()
