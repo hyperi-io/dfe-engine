@@ -74,14 +74,21 @@ MAX_TEXT = 4 * 1024**2
 """The most characters of values and keys a file's data may hold, counted the same way."""
 
 
-def refuse_deep(data: Any) -> None:
+def refuse_deep(data: Any, seen: int = 0, text: int = 0) -> tuple[int, int]:
     """Refuse parsed data past :data:`MAX_NESTING`, :data:`MAX_NODES` or :data:`MAX_TEXT`.
+
+    Args:
+        data: What was parsed.
+        seen: The values counted before it.
+        text: The characters counted before it.
+
+    Returns:
+        Both counts with *data* added.
 
     Raises:
         UnreadableFileError: It is.
     """
     stack = [(data, 1)]
-    seen = text = 0
     while stack:
         node, depth = stack.pop()
         seen += 1
@@ -102,6 +109,7 @@ def refuse_deep(data: Any) -> None:
         if children and depth > MAX_NESTING:
             raise UnreadableFileError(f"it nests deeper than {MAX_NESTING}")
         stack.extend((child, depth + 1) for child in children)
+    return seen, text
 
 
 @dataclass(frozen=True, slots=True)

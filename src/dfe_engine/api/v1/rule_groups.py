@@ -16,7 +16,7 @@ GET    /api/v1/rule-decisions        -> What isn't running, and why
 """
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import (
     DryRun,
     ListParams,
@@ -54,13 +54,16 @@ from dfe_engine.api.review import ReviewFields, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.feeds.change import Decision
 from dfe_engine.feeds.models import Feed, FeedName, OrgName, RuleGroup
 from dfe_engine.feeds.rule_pass import PassStoppedError
+from dfe_engine.feeds.states import HuntEntries, group_counts, hunt_entries, limit_of
 from dfe_engine.feeds.store import (
     CATALOGUE,
     FEEDS,
     GROUPS,
     BrokenFileError,
+    FeedFiles,
     read,
     read_feed_files,
 )
@@ -82,11 +85,23 @@ class RuleGroupWrite(RuleGroup):
     orgs: list[OrgName] = Field(min_length=1, description="The orgs they run for")
 
 
+class RuleGroupCounts(BaseModel):
+    """How many of a group's items run, as main has them."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    items: int = Field(description="The items it asks for")
+    running: int = Field(description="Those that run for one of its orgs or more")
+    held: int = Field(description="Those tried, that none of its orgs runs")
+    idle: int = Field(description="Those no source takes, or not tried yet")
+
+
 class RuleGroupResponse(ReviewFields):
     """One rule group."""
 
     name: str
     group: RuleGroup
+    counts: RuleGroupCounts | None = Field(default=None, description="Given on a read alone")
     dry_run: bool = False
 
 
@@ -135,6 +150,14 @@ def _shown(group: RuleGroup, orgs: frozenset[str] | None) -> RuleGroup:
     return group.model_copy(update={"orgs": [org for org in group.orgs if org in orgs]})
 
 
+def _counted(
+    name: str, group: RuleGroup, files: FeedFiles, entries: HuntEntries
+) -> RuleGroupResponse:
+    """The group as a read gives it, counted for the orgs it still names."""
+    counts = RuleGroupCounts.model_validate(group_counts(files, entries, group, group.orgs))
+    return RuleGroupResponse(name=name, group=group, counts=counts)
+
+
 @router.get(
     "",
     response_model=Listed[RuleGroupResponse],
@@ -148,10 +171,10 @@ def list_groups(
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _READ)
     found = read_feed_files(gc)
-    groups = visible_groups(found.groups, orgs)
+    entries = hunt_entries(gc)
     rows = [
-        RuleGroupResponse(name=name, group=_shown(group, orgs))
-        for name, group in sorted(groups.items())
+        _counted(name, _shown(group, orgs), found, entries)
+        for name, group in sorted(visible_groups(found.groups, orgs).items())
     ]
     return listed_page(rows, query, found.broken, f"{GROUPS}/", orgs=orgs)
 
@@ -178,11 +201,12 @@ def get_group(
     with gc.reading():
         group = _group(gc, name, orgs)
         etag = doc_etag(gc.get(GROUPS, name))
+        files, entries = read_feed_files(gc), hunt_entries(gc)
     if orgs is not None and not orgs & set(group.orgs):
         raise ProblemError(404, f"There is no rule group {name!r}", code="not_found")
     if orgs is None:
         response.headers["ETag"] = f'"{etag}"'
-    return RuleGroupResponse(name=name, group=_shown(group, orgs))
+    return _counted(name, _shown(group, orgs), files, entries)
 
 
 @router.put(
@@ -342,10 +366,25 @@ class RuleDecision(BaseModel):
     )
     feed: str
     item: str
+    title: str = Field(default="", description="The item's title")
+    level: str = Field(default="", description="The item's severity")
     source: str = ""
     org: str = ""
     matches: int | None = Field(default=None, description="The most it matched in a day")
+    limit: int | None = Field(
+        default=None, description="The most matches a day the org accepts from it"
+    )
     detail: str = ""
+
+
+def _described(decision: Decision, files: FeedFiles) -> RuleDecision:
+    """*decision* with what a person judges it by."""
+    row = RuleDecision.model_validate(decision, from_attributes=True)
+    if (item := files.items.get(row.feed, {}).get(row.item)) is not None:
+        row.title, row.level = item.title, item.level
+    if row.source and row.org:
+        row.limit = limit_of(files, row.feed, row.item, row.source, row.org)
+    return row
 
 
 @decisions_router.get(
@@ -376,10 +415,10 @@ def list_rule_decisions(
     except PassStoppedError as exc:
         raise unreadable(exc, orgs) from exc
     except TrialUnavailableError as exc:
-        raise ProblemError(503, str(exc), code="clickhouse_unreachable") from exc
+        why = str(exc) if orgs is None else "The events can't be read at present"
+        raise ProblemError(503, why, code="clickhouse_unreachable") from exc
+    files = read_feed_files(gc)
     if orgs is not None:
-        with gc.reading():
-            files = read_feed_files(gc)
         groups = visible_groups(files.groups, orgs).values()
 
         def asked(feed: str, item: str) -> bool:
@@ -389,5 +428,4 @@ def list_rule_decisions(
             )
 
         found = [d for d in found if (d.org in orgs if d.org else asked(d.feed, d.item))]
-    rows = [RuleDecision.model_validate(d, from_attributes=True) for d in found]
-    return paginate(rows, query)
+    return paginate([_described(decision, files) for decision in found], query)

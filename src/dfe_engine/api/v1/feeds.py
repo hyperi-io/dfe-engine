@@ -26,7 +26,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
-from scalo.api import DryRun, ListParams, PreconditionHeaders, ProblemError
+from scalo.api import ACCEPTED_RESPONSES, DryRun, ListParams, PreconditionHeaders, ProblemError
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
@@ -74,6 +74,7 @@ from dfe_engine.feeds.models import (
 from dfe_engine.feeds.reach import check_reach
 from dfe_engine.feeds.rule_pass import PassStoppedError
 from dfe_engine.feeds.schedule import FeedFetcher
+from dfe_engine.feeds.states import hunt_entries, item_runs
 from dfe_engine.feeds.store import (
     CATALOGUE,
     CHOICES,
@@ -176,6 +177,19 @@ class ItemSummary(BaseModel):
     edited: bool = Field(description="A person's text runs in place of upstream's")
 
 
+class ItemRun(BaseModel):
+    """What one org does with an item on one source, as main has it."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    source: str
+    org: str
+    state: str = Field(description="running, noisy, unmeasured or stopped")
+    matches: int | None = Field(description="The most it matched in a day, over the feed's limit")
+    limit: int = Field(description="The most matches a day the org accepts from it")
+    detail: str = Field(description="Why it couldn't be measured")
+
+
 class ItemDetail(ItemSummary):
     """One item with its text."""
 
@@ -183,6 +197,9 @@ class ItemDetail(ItemSummary):
     body: str
     path: str
     link: str
+    runs: list[ItemRun] = Field(
+        description="Each source and org it was tried for. One not here has no trial yet"
+    )
 
 
 class ChoiceResponse(ReviewFields):
@@ -453,6 +470,7 @@ async def _sync(
     status_code=202,
     response_model=TaskOperation,
     responses={
+        **ACCEPTED_RESPONSES,
         404: {"description": "No such feed"},
         409: {"description": f"The feed is switched off (code feed_off), or {UNREADABLE}"},
         503: {
@@ -579,9 +597,16 @@ def get_item(name: FeedName, item: _ItemId, user: CurrentUser, request: Request)
     """Read one item, its text included."""
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _GROUPS_READ)
-    held, summary = _seen_item(gc, name, item, orgs)
+    with gc.reading():
+        held, summary = _seen_item(gc, name, item, orgs)
+        runs = item_runs(read_feed_files(gc), hunt_entries(gc), name, item, orgs)
     return ItemDetail(
-        **summary.model_dump(), author=held.author, body=held.body, path=held.path, link=held.link
+        **summary.model_dump(),
+        author=held.author,
+        body=held.body,
+        path=held.path,
+        link=held.link,
+        runs=[ItemRun.model_validate(run) for run in runs],
     )
 
 

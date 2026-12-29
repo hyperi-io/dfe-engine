@@ -1,0 +1,141 @@
+#  Project:      dfe-engine
+#  File:         feeds/states.py
+#  Purpose:      Where each generated rule runs, as the hunts on main say it
+#  Language:     Python
+#
+#  License:      BUSL-1.1
+#  Copyright:    (c) 2026 HYPERI PTY LIMITED
+"""Read from the generated hunts alone, so nothing is bound or counted."""
+
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from dfe_engine.feeds.change import is_hunt_whole, rule_name
+from dfe_engine.feeds.models import RuleGroup
+from dfe_engine.feeds.store import HUNTS, FeedFiles, listed
+from dfe_engine.gitcrud.engine import GitCrud
+from dfe_engine.hunts.customers import ORG_LISTS
+from dfe_engine.hunts.rule_names import GENERATED_HUNT_PREFIX, is_generated_hunt
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
+
+RUNNING = "running"
+
+type HuntEntries = Mapping[str, Mapping[str, Mapping[str, Any]]]
+
+
+@dataclass(frozen=True, slots=True)
+class OrgRun:
+    """What one org does with a rule on one source.
+
+    Attributes:
+        source: The source.
+        org: The org.
+        state: running, noisy, unmeasured or stopped.
+        matches: The most it matched in a day, where that is over the feed's limit.
+        limit: The most matches a day the org accepts from it.
+        detail: Why it couldn't be measured.
+    """
+
+    source: str
+    org: str
+    state: str
+    matches: int | None
+    limit: int
+    detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GroupCounts:
+    """How many of a group's items run.
+
+    Attributes:
+        items: The items it asks for.
+        running: Those that run for one of its orgs or more.
+        held: Those tried, that none of its orgs runs.
+        idle: The rest, which no source takes or that haven't been tried yet.
+    """
+
+    items: int
+    running: int
+    held: int
+    idle: int
+
+
+def hunt_entries(crud: GitCrud) -> dict[str, dict[str, dict[str, Any]]]:
+    """Return each source's hunted rules by name, with the orgs of each written out.
+
+    A hunt that can't be read is left out.
+    """
+    found: dict[str, dict[str, dict[str, Any]]] = {}
+    with crud.reading():
+        for name in listed(crud, HUNTS):
+            if not name.startswith(GENERATED_HUNT_PREFIX):
+                continue
+            try:
+                hunt = crud.get(HUNTS, name)
+            except STORED_YAML_ERRORS:
+                continue
+            if is_generated_hunt(name, hunt) and is_hunt_whole(hunt):
+                found[name.removeprefix(GENERATED_HUNT_PREFIX)] = {
+                    entry["rule_name"]: entry | {"orgs": hunt[ORG_LISTS][entry["orgs"]]}
+                    for entry in hunt["rules"]
+                }
+    return found
+
+
+def limit_of(files: FeedFiles, feed: str, item: str, source: str, org: str) -> int:
+    """Return the most matches a day *org* accepts from an item on *source*."""
+    choice = files.choices.get((feed, item))
+    held = choice.sources.get(source, {}).get(org) if choice is not None else None
+    if held is not None and held.limit is not None:
+        return held.limit
+    return files.feeds[feed].trial.max_a_day if feed in files.feeds else 0
+
+
+def item_runs(
+    files: FeedFiles,
+    entries: HuntEntries,
+    feed: str,
+    item: str,
+    orgs: Collection[str] | None = None,
+) -> list[OrgRun]:
+    """Return what each org does with one item, by source, for *orgs* alone where given."""
+    found = []
+    for source, rules in sorted(entries.items()):
+        entry = rules.get(rule_name(source, feed, item))
+        if entry is None:
+            continue
+        held, over = entry.get("held") or {}, entry.get("over") or {}
+        for org in sorted(entry["orgs"]):
+            if orgs is not None and org not in orgs:
+                continue
+            limit = limit_of(files, feed, item, source, org)
+            if (why := held.get(org)) is None:
+                found.append(OrgRun(source, org, RUNNING, over.get(org), limit))
+                continue
+            detail = str(why.get("unmeasured", ""))
+            state = "unmeasured" if detail else "noisy"
+            if why.get("stopped"):
+                state = "stopped"
+            found.append(OrgRun(source, org, state, why.get("matches"), limit, detail))
+    return found
+
+
+def group_counts(
+    files: FeedFiles, entries: HuntEntries, group: RuleGroup, orgs: Collection[str]
+) -> GroupCounts:
+    """Return how many of the items *group* asks for run for *orgs*."""
+    asked = [
+        item.id
+        for item in files.items.get(group.feed, {}).values()
+        if group.asks_for(item.id, item.labels)
+    ]
+    running = held = 0
+    for item in asked:
+        states = {run.state for run in item_runs(files, entries, group.feed, item, orgs)}
+        if RUNNING in states:
+            running += 1
+        elif states:
+            held += 1
+    return GroupCounts(len(asked), running, held, len(asked) - running - held)

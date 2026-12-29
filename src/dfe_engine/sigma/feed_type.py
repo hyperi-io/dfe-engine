@@ -153,15 +153,20 @@ def _rules(text: str) -> list[Item]:
         raise UnreadableFileError("Sigma filters aren't supported")
     collected = any("action" in doc for doc in mappings)
     if collected:
+        # A shared document is written out again with every rule it is merged into, so each
+        # is counted before the next is made.
+        merged: list[Any] = []
+        seen = held = 0
+        for doc in _merged(mappings):
+            seen, held = refuse_deep(doc, seen, held)
+            merged.append(doc)
         # pySigma merges into the documents it is given.
         collection = SigmaCollection.from_dicts(
             deepcopy(docs), collect_errors=True, resolve_references=False
         )
         if collection.errors:
             raise UnreadableFileError(str(collection.errors[0])[:200])
-        docs = list(_merged(mappings))
-        # A shared document is written out again with every rule it is merged into.
-        refuse_deep(docs)
+        docs = merged
     elif any(_is_cut_short(doc) for doc in mappings):
         raise UnreadableFileError("a rule in it has no detection, so it may be cut short")
     rules = [

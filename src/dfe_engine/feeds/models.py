@@ -112,6 +112,16 @@ class Feed(_Doc):
     )
     trial: Trial = Field(default_factory=Trial)
 
+    @field_validator("location")
+    @classmethod
+    def _one_spelling(cls, value: str) -> str:
+        # What is fetched is decided by scheme, which a URL may write in any case.
+        value = value.strip()
+        scheme, separator, rest = value.partition("://")
+        if not value:
+            raise ValueError("location is empty")
+        return f"{scheme.lower()}{separator}{rest}" if separator else value
+
     @field_validator("every")
     @classmethod
     def _a_duration(cls, value: str) -> str:
