@@ -25,10 +25,10 @@ from dfe_engine.hunts.hunt_config_registry import (
 )
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import RuleNameError, rule_file
-from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
+from dfe_engine.yaml_utils import yaml_dump
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from dfe_engine.gitcrud.routing import WriteOutcome
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
@@ -61,6 +61,25 @@ def _readable(name: str, config: dict[str, Any] | None) -> Rule | None:
         return _rule_from_stored(name, config) if config else None
     except ValueError:
         return None
+
+
+def _listing_row(name: str, config: dict[str, Any]) -> dict[str, Any] | None:
+    """What a listing says of a stored doc, or None where it is no rule."""
+    try:
+        rule = _rule_from_stored(name, dict(config))
+    except Exception:
+        return None
+    return {
+        "name": name,
+        "display_name": rule.name,
+        "description": rule.description,
+        "severity": rule.severity,
+        "source": rule.source,
+        "source_db": rule.source_db,
+        "source_table": rule.source_table,
+        "hunt_name": rule.hunt_name,
+        "created_at": rule.created_at,
+    }
 
 
 # A condition stored as plain text, not one in double quotes, which escapes characters, or
@@ -398,30 +417,21 @@ class RuleRegistry:
     def list_rules(self) -> list[dict[str, Any]]:
         """Return metadata dicts for all stored rules."""
         results: list[dict[str, Any]] = []
-        for table in self.names():
-            try:
-                config_data = self._get_raw(table)
-            except STORED_YAML_ERRORS:
-                logger.warning(f"Failed to parse rule '{table}', skipping")
+        for name, row in self._listing_rows():
+            # Anything but a row is why the file gave none.
+            if not isinstance(row, dict):
+                logger.warning(f"Failed to parse rule '{name}', skipping")
                 continue
-            if config_data is None:
-                continue
-            try:
-                rule = _rule_from_stored(table, dict(config_data))
-            except Exception:
-                logger.warning(f"Failed to parse rule '{table}', skipping")
-                continue
-            results.append(
-                {
-                    "name": table,
-                    "display_name": rule.name,
-                    "description": rule.description,
-                    "severity": rule.severity,
-                    "source": rule.source,
-                    "source_db": rule.source_db,
-                    "source_table": rule.source_table,
-                    "hunt_name": rule.hunt_name,
-                    "created_at": rule.created_at,
-                }
-            )
+            results.append(dict(row))
         return results
+
+    def _listing_rows(self) -> Iterator[tuple[str, object]]:
+        """Each stored name with its listing row, the deploy repo's parsed once per content."""
+        if self._deploy is not None:
+            yield from self._deploy.derived(_listing_row).items()
+            return
+        store = self._require_store()
+        for name in store.list_tables():
+            config = store.get(name)
+            if config is not None:
+                yield name, _listing_row(name, config)

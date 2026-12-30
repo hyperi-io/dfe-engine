@@ -221,9 +221,27 @@ def take_feed_files(crud: GitCrud) -> Callable[[], FeedFiles]:
 RULES = "rules"
 
 
-def _rule_origin(_name: str, doc: dict) -> tuple[str, str] | None:
+@dataclass(frozen=True, slots=True)
+class FeedRule:
+    """A stored rule the engine wrote from a feed.
+
+    Attributes:
+        feed: The feed.
+        item: The id of the item it was written from.
+        title: What a person knows it by.
+    """
+
+    feed: str
+    item: str
+    title: str
+
+
+def _feed_rule(_name: str, doc: dict) -> FeedRule | None:
     origin = feed_origin(doc)
-    return None if origin is None else (origin["feed"], str(origin["item"]))
+    if origin is None:
+        return None
+    item = str(origin["item"])
+    return FeedRule(origin["feed"], item, str(doc.get("name") or item))
 
 
 def _run_by(name: str, hunt: dict) -> frozenset[str]:
@@ -241,24 +259,24 @@ def _run_by(name: str, hunt: dict) -> frozenset[str]:
     return frozenset(running)
 
 
-def take_running_rules(crud: GitCrud, feed: str) -> Callable[[], dict[str, str]]:
+def take_running_rules(crud: GitCrud, feed: str) -> Callable[[], dict[str, FeedRule]]:
     """Copy the rules and hunts now, and return what works out which of *feed*'s run.
 
-    It gives each rule that a generated hunt runs for at least one org, with its item.
+    It gives, by name, each rule that a generated hunt runs for at least one org.
     """
     with crud.reading():
-        rules = crud.taken(RULES, listed(crud, RULES), _rule_origin)
+        rules = crud.taken(RULES, listed(crud, RULES), _feed_rule)
         hunts = crud.taken(HUNTS, listed(crud, HUNTS), _run_by)
 
-    def work_out() -> dict[str, str]:
+    def work_out() -> dict[str, FeedRule]:
         running: set[str] = set()
         for held in hunts().values():
             if not isinstance(held, Unreadable):
                 running |= held
         return {
-            name: origin[1]
-            for name, origin in rules().items()
-            if isinstance(origin, tuple) and origin[0] == feed and name in running
+            name: rule
+            for name, rule in rules().items()
+            if isinstance(rule, FeedRule) and rule.feed == feed and name in running
         }
 
     return work_out

@@ -148,7 +148,12 @@ class Lab:
             (
                 "rules",
                 f"wef_{at}",
-                {"rule_id": at, "origin": {"feed": "core", "item": f"i{at}", "source": "wef"}},
+                {
+                    "rule_id": at,
+                    "origin": {"feed": "core", "item": f"i{at}", "source": "wef"},
+                    # The last has no title of its own.
+                    **({"name": f"Rule {at}"} if at < count - 1 else {}),
+                },
             )
             for at in range(count)
         ]
@@ -296,6 +301,8 @@ def test_a_large_removal_waits_for_the_hash_of_its_list(lab):
     preview = lab.fetch(dry_run=True)
     assert (preview.state, preview.stops_hash) == (FetchState.PREVIEW, held.stops_hash)
     assert held.stops == ("wef_1", "wef_2", "wef_3", "wef_4")
+    titles = {"wef_1": "Rule 1", "wef_2": "Rule 2", "wef_3": "Rule 3", "wef_4": "i4"}
+    assert held.stops_titles == preview.stops_titles == titles
     assert lab.fetch(confirm="0" * 32).state is FetchState.HELD
     assert lab.commits() == before
     assert lab.fetch(confirm=held.stops_hash).state is FetchState.FETCHED

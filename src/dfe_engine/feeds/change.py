@@ -13,7 +13,7 @@ same change, and the trials it still needs.
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 
@@ -290,7 +290,7 @@ class _Trials:
 
 
 @dataclass(frozen=True, slots=True)
-class _Limits:
+class Limits:
     """What one rule of one source may match a day, per org."""
 
     choice: RuleChoice | None
@@ -298,10 +298,12 @@ class _Limits:
     usual: int
 
     def of(self, org: str) -> int:
+        """Return the matches a day the org accepts for this rule."""
         held = self.choice.for_org(self.source, org) if self.choice else None
         return held.limit if held and held.limit is not None else self.usual
 
     def stopped(self, org: str) -> bool:
+        """Return whether the org stopped this rule."""
         held = self.choice.for_org(self.source, org) if self.choice else None
         return held is not None and held.stop
 
@@ -326,7 +328,7 @@ def _by_rule(hunt: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
 
 
 def _apply_limits(
-    tried: dict[str, _Org], asked: Mapping[str, tuple[str, ...]], limits: _Limits, today: str
+    tried: dict[str, _Org], asked: Mapping[str, tuple[str, ...]], limits: Limits, today: str
 ) -> None:
     """Drop the orgs no longer asked for, and set each other by its count and the choices."""
     for org in [org for org in tried if org not in asked]:
@@ -355,7 +357,7 @@ def _apply_limits(
             del tried[org]
 
 
-def _over(counts: Mapping[str, int], was: Mapping[str, int], limits: _Limits) -> dict[str, int]:
+def _over(counts: Mapping[str, int], was: Mapping[str, int], limits: Limits) -> dict[str, int]:
     """The orgs a version is too noisy for, each with its own count."""
     return {
         org: n
@@ -364,13 +366,36 @@ def _over(counts: Mapping[str, int], was: Mapping[str, int], limits: _Limits) ->
     }
 
 
+def version_waits_for(
+    waiting: Mapping[str, Any], running: Collection[str], limits: Limits
+) -> dict[str, int | None]:
+    """The orgs of *running* that a waiting version needs a person for, each with its count.
+
+    A version that couldn't be counted waits for all of them, with no count.
+    """
+    if waiting.get("uncounted"):
+        return dict.fromkeys(running)
+    over = _over(waiting.get("counts", {}), waiting.get("was", {}), limits)
+    return {org: matches for org, matches in over.items() if org in running}
+
+
+def is_wanted(item: CatalogueItem, choice: RuleChoice | None) -> bool:
+    """Whether a group that asks for *item* can run it.
+
+    One that upstream retired is asked for only as a person's edit of it.
+    """
+    if choice is None:
+        return not item.dropped
+    return not choice.off and (not item.dropped or choice.edit is not None)
+
+
 @dataclass(slots=True)
 class _Rule:
     """A rule as it will be: the file, the orgs it was tried for and what each accepts."""
 
     doc: dict[str, Any]
     tried: dict[str, _Org]
-    limits: _Limits
+    limits: Limits
 
 
 class _Work:
@@ -406,16 +431,8 @@ class _Work:
         self.change.decisions.append(Decision(state, feed, item, **about))
 
     def asked(self, feed: str, item: CatalogueItem | None) -> dict[str, tuple[str, ...]]:
-        """The registered orgs a group asks *item* for, with their tenant ids.
-
-        One that upstream retired is asked for only as a person's edit of it.
-        """
-        if item is None:
-            return {}
-        choice = self.inputs.choices.get((feed, item.id))
-        if choice is not None and choice.off:
-            return {}
-        if item.dropped and (choice is None or choice.edit is None):
+        """The registered orgs a group asks *item* for, with their tenant ids."""
+        if item is None or not is_wanted(item, self.inputs.choices.get((feed, item.id))):
             return {}
         return {
             org: self.inputs.orgs[org]
@@ -456,10 +473,10 @@ class _Work:
         except Exception as exc:  # one item's text never stops the others
             return Rejected(f"the feed type can't read it: {type(exc).__name__}")
 
-    def limits(self, source: str, feed: str, item: CatalogueItem) -> _Limits:
+    def limits(self, source: str, feed: str, item: CatalogueItem) -> Limits:
         """What *item* may match on *source*."""
         usual = self.inputs.feeds[feed].trial.max_a_day
-        return _Limits(self.inputs.choices.get((feed, item.id)), source, usual)
+        return Limits(self.inputs.choices.get((feed, item.id)), source, usual)
 
     def standing(
         self, name: str, source: str, feed: str, item: CatalogueItem, doc: dict[str, Any]
@@ -528,7 +545,7 @@ class _Work:
         binding: Bound,
         doc: dict[str, Any],
         tried: dict[str, _Org],
-        limits: _Limits,
+        limits: Limits,
     ) -> tuple[dict[str, Any], dict[str, _Org]]:
         """Let another version in where no org gets noisier than it accepts, else keep it waiting."""
         version = version_of(binding.block)
@@ -827,11 +844,7 @@ def _report(work: _Work, name: str, source: str, feed: str, item: str, rule: _Ru
         elif not held.get("stopped"):
             work.decide("noisy", feed, item, source=source, org=org, matches=held["matches"])
     waiting = rule.doc.get("next") or {}
-    if why := waiting.get("uncounted"):
-        for org, state in sorted(rule.tried.items()):
-            if state.held is None:
-                work.decide("version_waiting", feed, item, source=source, org=org, detail=why)
-    over = _over(waiting.get("counts", {}), waiting.get("was", {}), rule.limits)
-    for org, matches in sorted(over.items()):
-        if org in rule.tried and rule.tried[org].held is None:
-            work.decide("version_waiting", feed, item, source=source, org=org, matches=matches)
+    running = [org for org, state in rule.tried.items() if state.held is None]
+    about = {"source": source, "detail": waiting.get("uncounted", "")}
+    for org, matches in sorted(version_waits_for(waiting, running, rule.limits).items()):
+        work.decide("version_waiting", feed, item, org=org, matches=matches, **about)

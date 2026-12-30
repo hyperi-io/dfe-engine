@@ -153,7 +153,7 @@ A fetch reads the whole feed or nothing, and commits the difference from the cat
 - A file skipped for its size or encoding is named there too. While there is one, only what upstream retired is removed.
 - After a change of location, branch or directory, an item the new place doesn't show goes, whatever couldn't be read there.
 - Two files that give one id different texts are both named, and the item stays as it was.
-- A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. Sync again and send the `stops_hash` you were shown as `confirm`. Where writes are reviewed nothing is held, and merging the pull request is the confirmation.
+- A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. The feed's `last_fetch` lists them in `stops`, with each one's title in `stops_titles`. Sync again and send the `stops_hash` you were shown as `confirm`. Where writes are reviewed nothing is held, and merging the pull request is the confirmation.
 - A feed with `enabled: false` isn't fetched, and its rules run on.
 
 Each fetch is bounded:
@@ -221,9 +221,11 @@ Each detection carries the rule's author and tags as `rule_author` and `rule_tag
 
 Each has the item's title and level. One about an org has the `limit` it accepts.
 
+A person decides on `noisy`, `unmeasured`, `version_waiting` and `name_taken`. `waiting` and `rejected` need no decision, and `total_size` counts them too. The list takes no `filter`.
+
 After a restart the rules take a while to load. A request that waits `feeds.read_wait_seconds` (20) for them answers 503 `feeds_loading` with `Retry-After: 30`. The load carries on, so a later request gets them. If it fails after every request has stopped waiting, the next request gets the error, such as 409 `file_unreadable`.
 
-A rule group's `counts` say how many of its items run, are held or are idle. An item's `runs` give its state for each source and org it was tried for.
+A rule group's `counts` say how many of its items are `running`, `held` or `idle`. `to_decide` is how many a person has to decide on for one of its orgs or more, whichever of those three each is in. A caller bound to orgs gets the counts for theirs. An item's `runs` give its state for each source and org it was tried for.
 
 A choice, at `PUT /api/v1/feeds/{feed}/items/{item}/choice`, changes that:
 

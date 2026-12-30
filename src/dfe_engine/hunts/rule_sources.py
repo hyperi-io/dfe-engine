@@ -12,6 +12,7 @@ is read as that source, since a source's table carries its label. The rest name 
 registered source and are listed, never dropped, so an author can re-save each one.
 """
 
+import functools
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
@@ -63,6 +64,7 @@ def unsourced_rules(
         rows: The registry's listing, each row carrying ``name``, ``source`` and ``source_table``.
         is_source: Whether a label names a registered source.
     """
+    is_source = functools.cache(is_source)
     return sorted(
         str(row["name"])
         for row in rows
