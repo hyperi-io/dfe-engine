@@ -23,6 +23,7 @@ The table lists the failed-fire and cap metrics.
 | `dfe_hunt_fires_held_total` | `hunt_id` | fires held after a failure |
 | `dfe_hunt_detections_capped_total` | `hunt_id`, `rule_id` | runs that hit the detection cap |
 | `dfe_hunt_detections_dropped_total` | `hunt_id`, `rule_id` | matches the cap left unwritten |
+| `dfe_hunt_alerts_total` | `hunt_id`, `outcome` | tries at an alert, by what the run then shows: `waiting`, `sent` or `failed` |
 
 ## Sigma rules run in batches
 
@@ -68,7 +69,7 @@ A hunt that is behind, as after an outage, reads one interval a fire and fires a
 - A rule that is the only one of its hunt and passes a statement's limit holds the hunt, because no other read shows that the server was well.
 - An alert that fails to send is tried again for `hunts.alert_retry_seconds` (a day by default), and a destination can get it twice. Where one doesn't answer, or answers 429 or a 5xx, its other waiting alerts are put off. A hunt's run list shows each alert as `waiting`, `sent` or `failed`, with why and when it is next tried.
 - An alert ends unsent when its hunt is deleted, and for a destination that is disabled or taken off the hunt.
-- A fire that runs again adds its new matches to the message still waiting. That message holds the first ten and counts the rest, and always says when the runner stopped the hunt.
+- A fire that runs again adds its new matches to the message still waiting. That message holds the first ten and counts the rest, and always says when the runner stopped the hunt. The day counts from the first message.
 - For a rule that runs by itself, a runner killed after its detections are stored and before the run is recorded sends no alert ([#1506](https://github.com/hyperi-io/dfe-engine/issues/1506)). The detections are there.
 - An org added to a hunt is read from the hunt's watermark on, so its earlier events aren't.
 
