@@ -219,10 +219,10 @@ A raw query needs `raw_query:execute`, which only `admin` holds.
 | `/feeds/{feed}/items` | GET | The catalogue a feed brought |
 | `/feeds/{feed}/items/{item}` | GET | One item, with its text and where it runs |
 | `/feeds/{feed}/items/{item}/choice` | GET, PUT, DELETE | Overrule the engine for one item |
-| `/rule-groups` | GET | Which items run for which orgs, and how many do |
+| `/rule-groups` | GET | Which items run for which orgs, how many do and how many wait on a person |
 | `/rule-groups/{name}` | GET, PUT, DELETE | One group |
 | `/rule-groups/preview` | POST | The items a group would ask for, writing nothing |
-| `/rule-decisions` | GET | What waits on a person |
+| `/rule-decisions` | GET | What isn't running as asked, and why |
 
 [Rule feeds and rule groups](../data-plane/sigma.md) says how they work.
 

@@ -5,7 +5,7 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""Read from the generated hunts alone, so nothing is bound or counted."""
+"""Read from the generated hunts and rules as stored, so nothing is bound or counted."""
 
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -13,15 +13,29 @@ from types import MappingProxyType
 from typing import Any
 
 from dfe_engine.derived_files import Unreadable
-from dfe_engine.feeds.change import is_hunt_whole, rule_name
-from dfe_engine.feeds.models import RuleGroup
-from dfe_engine.feeds.store import HUNTS, FeedFiles, listed
+from dfe_engine.feeds.change import (
+    Limits,
+    is_hunt_whole,
+    is_version_whole,
+    is_wanted,
+    rule_name,
+    version_waits_for,
+)
+from dfe_engine.feeds.models import CatalogueItem, RuleGroup
+from dfe_engine.feeds.store import HUNTS, RULES, FeedFiles, listed
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.hunts.customers import ORG_LISTS, hunt_tenant_ids
-from dfe_engine.hunts.rule_names import GENERATED_HUNT_PREFIX, is_generated_hunt
+from dfe_engine.hunts.rule_names import (
+    GENERATED_HUNT_PREFIX,
+    is_feed_rule,
+    is_generated_hunt,
+)
 
 RUNNING = "running"
 PAUSED = "paused"
+NOISY = "noisy"
+UNMEASURED = "unmeasured"
+STOPPED = "stopped"
 
 type HuntEntries = Mapping[str, Mapping[str, Mapping[str, Any]]]
 
@@ -56,12 +70,27 @@ class GroupCounts:
         running: Those that run for one of its orgs or more.
         held: Those tried, that none of its orgs runs.
         idle: The rest: turned off, not tried yet or taken by no source.
+        to_decide: Those of any other count that a person has to decide on for an org.
     """
 
     items: int
     running: int
     held: int
     idle: int
+    to_decide: int
+
+
+@dataclass(frozen=True, slots=True)
+class RuleFiles:
+    """What the stored rules say of a feed's items that no hunt does.
+
+    Attributes:
+        waiting: The counts of the newer version a rule keeps waiting, by the rule's name.
+        taken: The names no feed's rule can be written under, by the source each starts with.
+    """
+
+    waiting: Mapping[str, Mapping[str, Any]]
+    taken: Mapping[str, frozenset[str]]
 
 
 def _why_paused(hunt: dict[str, Any]) -> str:
@@ -108,6 +137,41 @@ def take_hunt_entries(crud: GitCrud) -> Callable[[], HuntEntries]:
     }
 
 
+def _version_waiting(_name: str, doc: dict) -> Mapping[str, Any] | None:
+    """The counts of the version a feed's rule keeps waiting, or None for a person's rule."""
+    if not is_feed_rule(doc):
+        return None
+    waiting = doc.get("next")
+    held = waiting if is_version_whole(waiting) else {}
+    return _frozen({key: held[key] for key in ("uncounted", "counts", "was") if key in held})
+
+
+def take_rule_files(crud: GitCrud, sources: Collection[str]) -> Callable[[], RuleFiles]:
+    """Copy the rule files now, and return what parses them.
+
+    Args:
+        crud: The deploy repo.
+        sources: The sources a feed's rule can be written for.
+    """
+    with crud.reading():
+        rules = crud.taken(RULES, listed(crud, RULES), _version_waiting)
+
+    def parse() -> RuleFiles:
+        waiting, unusable = {}, []
+        for name, held in rules().items():
+            if held is None or isinstance(held, Unreadable):
+                unusable.append(name)
+            elif held:
+                waiting[name] = held
+        taken = {}
+        for source in sources:
+            if names := frozenset(n for n in unusable if n.startswith(f"{source}_")):
+                taken[source] = names
+        return RuleFiles(waiting, taken)
+
+    return parse
+
+
 def limit_of(files: FeedFiles, feed: str, item: str, source: str, org: str) -> int:
     """Return the most matches a day *org* accepts from an item on *source*."""
     choice = files.choices.get((feed, item))
@@ -141,27 +205,64 @@ def item_runs(
                 found.append(OrgRun(source, org, state, over.get(org), limit, paused))
                 continue
             detail = str(why.get("unmeasured", ""))
-            state = "unmeasured" if "unmeasured" in why else "noisy"
+            state = UNMEASURED if "unmeasured" in why else NOISY
             if why.get("stopped"):
-                state = "stopped"
+                state = STOPPED
             found.append(OrgRun(source, org, state, why.get("matches"), limit, detail))
     return found
 
 
+def _waits_on_a_person(
+    files: FeedFiles, rules: RuleFiles, feed: str, item: CatalogueItem, runs: list[OrgRun]
+) -> bool:
+    """Whether a person has to decide on *item*, which *runs* as given."""
+    choice = files.choices.get((feed, item.id))
+    if feed not in files.feeds or not is_wanted(item, choice):
+        return False
+    if any(rule_name(source, feed, item.id) in names for source, names in rules.taken.items()):
+        return True
+    usual = files.feeds[feed].trial.max_a_day
+    running: dict[str, list[str]] = {}
+    for run in runs:
+        if run.state == STOPPED or Limits(choice, run.source, usual).stopped(run.org):
+            continue
+        # A limit changed since the last pass counts before the hunt is written again.
+        if run.state == UNMEASURED or (run.matches or 0) > run.limit:
+            return True
+        if run.state != NOISY:
+            running.setdefault(run.source, []).append(run.org)
+    return any(
+        version_waits_for(
+            rules.waiting.get(rule_name(source, feed, item.id), {}),
+            orgs,
+            Limits(choice, source, usual),
+        )
+        for source, orgs in running.items()
+    )
+
+
 def group_counts(
-    files: FeedFiles, entries: HuntEntries, group: RuleGroup, orgs: Collection[str]
+    files: FeedFiles,
+    entries: HuntEntries,
+    rules: RuleFiles,
+    group: RuleGroup,
+    orgs: Collection[str],
 ) -> GroupCounts:
     """Return how many of the items *group* asks for run for *orgs*."""
     asked = [
-        item.id
+        item
         for item in files.items.get(group.feed, {}).values()
         if group.asks_for(item.id, item.labels)
     ]
-    running = held = 0
+    running = held = to_decide = 0
     for item in asked:
-        states = {run.state for run in item_runs(files, entries, group.feed, item, orgs)}
+        runs = item_runs(files, entries, group.feed, item.id, orgs)
+        states = {run.state for run in runs}
         if RUNNING in states:
             running += 1
         elif states:
             held += 1
-    return GroupCounts(len(asked), running, held, len(asked) - running - held)
+        if orgs and _waits_on_a_person(files, rules, group.feed, item, runs):
+            to_decide += 1
+    idle = len(asked) - running - held
+    return GroupCounts(len(asked), running, held, idle, to_decide)
