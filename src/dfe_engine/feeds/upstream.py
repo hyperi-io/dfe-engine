@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import socket
+import ssl
 import stat
 import tempfile
 import threading
@@ -30,9 +31,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
 from urllib.parse import SplitResult, urljoin, urlsplit
 
+import httpx2
 from scalo.http import AsyncHttpClient
+from scalo.logger import logger
 
-from dfe_engine.feeds.pack_bounds import check_pack
+from dfe_engine.feeds.pack_bounds import PackTooLargeError, check_pack
 from dfe_engine.gitops.dulwich_auth import authed_https_url, redact_credentials
 from dfe_engine.gitops.dulwich_transport import as_path_bytes, pool_manager, tls_context
 from dfe_engine.outbound_tls import OutboundTls
@@ -54,6 +57,16 @@ _MOST_REDIRECTS = 5
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Characters JSON leaves bare that YAML reads as a line break or refuses.
 _YAML_UNSAFE = re.compile("[\x7f-\x9f\u2028\u2029]")
+_NOT_RULES = "Valhalla answered with something that isn't a set of rules"
+# How dulwich words a status it has no class for.
+_GIT_STATUS = re.compile(r"unexpected http resp (\d{3})\b")
+# Why a fetch failed, by the first kind found anywhere behind its error.
+_REASONS: tuple[tuple[type[BaseException], str], ...] = (
+    (socket.gaierror, "its name doesn't resolve"),
+    (ssl.SSLError, "the TLS handshake failed"),
+    (ConnectionRefusedError, "the connection was refused"),
+    (TimeoutError, "it didn't answer in time"),
+)
 
 
 class UpstreamError(Exception):
@@ -124,6 +137,99 @@ class Upstream:
     revision: str
     files: tuple[UpstreamFile, ...] = ()
     skipped: dict[str, str] = field(default_factory=dict)
+
+
+def _behind(exc: BaseException) -> Iterator[BaseException]:
+    """*exc* and everything it was raised from, each group opened."""
+    waiting, seen = [exc], set()
+    while waiting:
+        found = waiting.pop(0)
+        if id(found) in seen:
+            continue
+        seen.add(id(found))
+        yield found
+        if isinstance(found, BaseExceptionGroup):
+            waiting.extend(found.exceptions)
+        if (cause := found.__cause__ or found.__context__) is not None:
+            waiting.append(cause)
+
+
+def _first[E: BaseException](chain: Sequence[BaseException], kind: type[E]) -> E | None:
+    return next((found for found in chain if isinstance(found, kind)), None)
+
+
+def _reason(exc: Exception) -> str | None:
+    """Why a fetch failed, in the engine's words, None where it can't tell."""
+    from dulwich.client import HTTPUnauthorized
+    from dulwich.errors import GitProtocolError, NotGitRepository
+
+    chain = list(_behind(exc))
+    if (refused := _first(chain, ssl.SSLCertVerificationError)) is not None:
+        return f"its certificate isn't trusted ({refused.verify_message})"
+    for kind, words in _REASONS:
+        if _first(chain, kind) is not None:
+            return words
+    if strerror := next((e.strerror for e in chain if isinstance(e, OSError) and e.strerror), None):
+        return strerror
+    closed = _first(chain, ConnectionError) or _first(chain, httpx2.RemoteProtocolError)
+    if closed is not None:
+        return "it closed the connection without a full answer"
+    if _first(chain, HTTPUnauthorized) is not None:
+        return "it asks for credentials, or refuses these"
+    if _first(chain, NotGitRepository) is not None:
+        return "there is no git repository at that address"
+    if (answered := _first(chain, httpx2.HTTPStatusError)) is not None:
+        return f"it answered HTTP {answered.response.status_code}"
+    if (said := _first(chain, GitProtocolError)) is not None:
+        if status := _GIT_STATUS.search(str(said)):
+            return f"it answered HTTP {status[1]}"
+    return None
+
+
+def _host(url: str) -> str | None:
+    """The host *url* names, None where part of a credential could be read as one."""
+    try:
+        parts = urlsplit(redact_credentials(url))
+    except ValueError:
+        return None
+    # A secret holding a slash leaves its "@" past the host.
+    if "@" in parts.path + parts.query + parts.fragment:
+        return None
+    return parts.hostname
+
+
+def _failure(exc: Exception, url: str, token: str = "") -> UpstreamError:
+    """What a fetch of *url* that ended in *exc* fails with, holding no credential."""
+    from dulwich.errors import GitProtocolError
+
+    def redacted(text: str) -> str:
+        text = redact_credentials(text)
+        return text.replace(token, "[REDACTED]") if token else text
+
+    # A refused pack, or what the git server itself said, is already the reason.
+    own_words = isinstance(exc, PackTooLargeError) or (
+        isinstance(exc, GitProtocolError)
+        and exc.__cause__ is None
+        and exc.__context__ is None
+        and not _GIT_STATUS.search(str(exc))
+    )
+    if own_words:
+        return UpstreamError(redacted(str(exc)))
+    if isinstance(exc, json.JSONDecodeError | UnicodeDecodeError):
+        return UpstreamError(_NOT_RULES)
+    reason = _reason(exc)
+    if reason is None:
+        # A library can quote part of an address's password, which redaction can't know.
+        detail = "" if redact_credentials(url) != url else redacted(str(exc))
+        logger.warning(
+            "A fetch failed with no reason to give",
+            error=type(exc).__name__,
+            detail=detail,
+        )
+        reason = "the fetch failed"
+    return UpstreamError(
+        redacted(f"couldn't fetch from {_host(url) or 'the repository'}: {reason}")
+    )
 
 
 def _within(path: str, suffixes: Sequence[str]) -> bool:
@@ -200,8 +306,7 @@ def read_git(
         # A connection cut at the deadline fails with whatever the read made of it.
         if deadline.expired:
             raise deadline.error() from None
-        message = redact_credentials(str(exc))
-        raise UpstreamError(message.replace(token, "[REDACTED]") if token else message) from None
+        raise _failure(exc, url, token) from None
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -533,7 +638,7 @@ def _valhalla_rules(data: Any) -> list[dict[str, Any]]:
     """
     rules = data.get("rules") if isinstance(data, dict) else None
     if not isinstance(rules, list) or not rules:
-        raise UpstreamError("Valhalla answered with something that isn't a set of rules")
+        raise UpstreamError(_NOT_RULES)
     if not all(isinstance(rule, dict) and rule.keys() & _RULE_KEYS for rule in rules):
         raise UpstreamError("Valhalla's answer holds an entry that isn't a rule")
     return rules
@@ -615,7 +720,7 @@ async def read_valhalla(
     except Exception as exc:
         if deadline.expired:
             raise deadline.error() from None
-        raise UpstreamError(redact_credentials(str(exc)) or type(exc).__name__) from None
+        raise _failure(exc, base_url, api_key) from None
     revision = hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
     if revision == known:
         return None

@@ -12,6 +12,7 @@ import contextlib
 import gzip
 import json
 import os
+import socket
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -34,8 +35,10 @@ from dulwich.repo import Repo
 from dulwich.server import DictBackend
 from dulwich.web import make_wsgi_chain
 from pydantic import ValidationError
+from scalo.logger import logger
 from scalo.outbound import BlockedUrlError
 
+from dfe_engine.feeds import upstream
 from dfe_engine.feeds.fetch import FetchDeps, FetchState, fetch_feed, review_waiting
 from dfe_engine.feeds.lease import Held, LeaseLostError, _renew
 from dfe_engine.feeds.models import Feed
@@ -1365,6 +1368,229 @@ async def test_a_valhalla_rule_keeps_its_strings_and_the_one_file_limit():
     assert list(found.skipped) == ["big.yaml"]
 
 
+@contextmanager
+def _nobody_listens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        yield f"http://127.0.0.1:{taken.getsockname()[1]}"
+
+
+def _at(url: str) -> Callable[..., Any]:
+    return lambda tmp_path, monkeypatch: contextlib.nullcontext(url)
+
+
+def _served(answer: Callable[[BaseHTTPRequestHandler], None]) -> Callable[..., Any]:
+    return lambda tmp_path, monkeypatch: _serving(answer)
+
+
+def _status(status: int, body: bytes = b"", **headers: str) -> Callable[..., Any]:
+    return _served(lambda handler: _reply(handler, status, body, **headers))
+
+
+def _hang_up(handler: BaseHTTPRequestHandler) -> None:
+    handler.close_connection = True
+
+
+@contextmanager
+def _silent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
+    monkeypatch.setattr(upstream, "_IDLE_SECONDS", 1)
+    stalled = _Stalled()
+    with _serving(stalled) as url:
+        try:
+            yield url
+        finally:
+            stalled.let_go.set()
+
+
+@contextmanager
+def _plain_as_tls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
+    with _serving(_hang_up) as url:
+        yield url.replace("http:", "https:")
+
+
+@contextmanager
+def _untrusted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
+    porcelain.init(str(tmp_path / "source")).close()
+    (tmp_path / "pki").mkdir()
+    with https_git_server(tmp_path / "source", tmp_path / "pki", monkeypatch, p256=False) as url:
+        monkeypatch.delenv("SSL_CERT_FILE")
+        yield url
+
+
+@contextmanager
+def _two_addresses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[str]:
+    look_up = socket.getaddrinfo
+
+    def both(host: Any, *args: Any, **kwargs: Any) -> list[Any]:
+        if host not in ("two.invalid", b"two.invalid"):
+            return look_up(host, *args, **kwargs)
+        return [
+            *look_up("127.0.0.1", *args, **kwargs),
+            *look_up("127.0.0.2", *args, **kwargs),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", both)
+    with socket.socket() as taken:
+        taken.bind(("0.0.0.0", 0))  # noqa: S104 - bound so nothing else listens there
+        yield f"http://two.invalid:{taken.getsockname()[1]}"
+
+
+def _git_says(words: str) -> Callable[..., Any]:
+    """A git server that answers the listing of its refs with an error of its own."""
+
+    def packet(line: str) -> str:
+        return f"{len(line.encode()) + 4:04x}{line}"
+
+    body = packet("# service=git-upload-pack\n") + "0000" + packet(f"ERR {words}\n")
+    kind = "application/x-git-upload-pack-advertisement"
+    return _status(200, body.encode(), content_type=kind)
+
+
+_UNNAMED = "its name doesn't resolve"
+_FROM = "couldn't fetch from 127.0.0.1: "
+_NOT_A_SET = "Valhalla answered with something that isn't a set of rules"
+
+
+@pytest.mark.parametrize(
+    ("reader", "server", "says"),
+    [
+        pytest.param(
+            "git",
+            _at("https://bob:hunter2@git.invalid/r.git"),
+            f"couldn't fetch from git.invalid: {_UNNAMED}",
+            id="password",
+        ),
+        pytest.param(
+            "valhalla",
+            _at("https://bob:hunter2@git.invalid"),
+            f"couldn't fetch from git.invalid: {_UNNAMED}",
+            id="password_valhalla",
+        ),
+        pytest.param(
+            "valhalla",
+            _at("https://bob:pa55/w0rd@git.invalid"),
+            "couldn't fetch from git.invalid: the fetch failed",
+            id="slash_in_password",
+        ),
+        pytest.param(
+            "git",
+            _at("https://hunter.invalid/2@git.invalid/r.git"),
+            f"couldn't fetch from the repository: {_UNNAMED}",
+            id="slash_in_token",
+        ),
+        pytest.param("git", _nobody_listens, f"{_FROM}the connection was refused", id="refused"),
+        pytest.param(
+            "valhalla",
+            _nobody_listens,
+            f"{_FROM}the connection was refused",
+            id="refused_valhalla",
+        ),
+        pytest.param(
+            "valhalla",
+            _two_addresses,
+            "couldn't fetch from two.invalid: the connection was refused",
+            id="refused_at_every_address",
+        ),
+        pytest.param(
+            "git",
+            _served(_hang_up),
+            f"{_FROM}it closed the connection without a full answer",
+            id="dropped",
+        ),
+        pytest.param(
+            "valhalla",
+            _served(_hang_up),
+            f"{_FROM}it closed the connection without a full answer",
+            id="dropped_valhalla",
+        ),
+        pytest.param("git", _silent, f"{_FROM}it didn't answer in time", id="silent"),
+        pytest.param(
+            "valhalla",
+            _silent,
+            f"{_FROM}it didn't answer in time",
+            id="silent_valhalla",
+        ),
+        pytest.param("git", _plain_as_tls, f"{_FROM}the TLS handshake failed", id="not_tls"),
+        pytest.param(
+            "git",
+            _untrusted,
+            f"{_FROM}its certificate isn't trusted (unable to get local issuer certificate)",
+            id="untrusted",
+        ),
+        pytest.param(
+            "git",
+            _status(401),
+            f"{_FROM}it asks for credentials, or refuses these",
+            id="401",
+        ),
+        pytest.param("git", _status(403), f"{_FROM}it answered HTTP 403", id="403"),
+        pytest.param(
+            "git",
+            _status(404),
+            f"{_FROM}there is no git repository at that address",
+            id="404",
+        ),
+        pytest.param("git", _status(500), f"{_FROM}it answered HTTP 500", id="500"),
+        pytest.param(
+            "valhalla",
+            _status(404),
+            f"{_FROM}it answered HTTP 404",
+            id="404_valhalla",
+        ),
+        pytest.param("valhalla", _status(200, b"<html>"), _NOT_A_SET, id="html"),
+        pytest.param("valhalla", _status(200, b'"\xff"'), _NOT_A_SET, id="not_utf8"),
+        pytest.param(
+            "git",
+            _git_says("see https://bob:hunter2@git.invalid/ for t0ken"),
+            "see https://***@git.invalid/ for [REDACTED]",
+            id="server_words",
+        ),
+        pytest.param(
+            "valhalla",
+            _at("http://127.0.0.1:99999"),
+            f"{_FROM}the fetch failed",
+            id="anything_else",
+        ),
+    ],
+)
+def test_a_failed_fetch_says_why_and_quotes_no_secret(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+    server: Callable[..., Any],
+    says: str,
+):
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+
+    logged: list[str] = []
+    sink = logger.add(lambda line: logged.append(f"{line} {line.record['extra']}"), level="INFO")
+    with server(tmp_path, monkeypatch) as url:
+        with pytest.raises(UpstreamError) as failed:
+            if reader == "valhalla":
+                asyncio.run(
+                    read_valhalla(url, ".yaml", known=None, bounds=ROOMY, deadline=Deadline(60))
+                )
+            else:
+                read_git(
+                    url,
+                    "main",
+                    "",
+                    (".yaml",),
+                    work=tmp_path / "work",
+                    known=None,
+                    bounds=ROOMY,
+                    token="t0ken",
+                    deadline=Deadline(60),
+                )
+    logger.remove(sink)
+
+    assert str(failed.value) == says
+    secrets = ("hunter2", "pa55", "t0ken")
+    assert not [line for line in logged for secret in secrets if secret in line]
+
+
 def test_a_directory_that_cannot_be_listed_is_not_read(tmp_path):
     (tmp_path / "a.yaml").write_text("a: 1\n", encoding="utf-8")
     closed = tmp_path / "closed"
@@ -1517,7 +1743,7 @@ def test_a_git_feed_is_read_over_https_on_the_engine_s_tls_profile(
 
     with https_git_server(source, tmp_path / "pki", monkeypatch, p256=p256) as url:
         if not taken:
-            with pytest.raises(UpstreamError, match="SSL"):
+            with pytest.raises(UpstreamError, match="TLS handshake failed"):
                 read()
             return
         with pytest.raises(UpstreamError, match="over 100 bytes"):
