@@ -158,7 +158,7 @@ def _first[E: BaseException](chain: Sequence[BaseException], kind: type[E]) -> E
     return next((found for found in chain if isinstance(found, kind)), None)
 
 
-def _reason(exc: Exception) -> str | None:
+def failure_reason(exc: BaseException) -> str | None:
     """Why a fetch failed, in the engine's words, None where it can't tell."""
     from dulwich.client import HTTPUnauthorized
     from dulwich.errors import GitProtocolError, NotGitRepository
@@ -217,8 +217,8 @@ def _failure(exc: Exception, url: str, token: str = "") -> UpstreamError:
         return UpstreamError(redacted(str(exc)))
     if isinstance(exc, json.JSONDecodeError | UnicodeDecodeError):
         return UpstreamError(_NOT_RULES)
-    reason = _reason(exc)
-    if reason is None:
+    why = failure_reason(exc)
+    if why is None:
         # A library can quote part of an address's password, which redaction can't know.
         detail = "" if redact_credentials(url) != url else redacted(str(exc))
         logger.warning(
@@ -226,10 +226,8 @@ def _failure(exc: Exception, url: str, token: str = "") -> UpstreamError:
             error=type(exc).__name__,
             detail=detail,
         )
-        reason = "the fetch failed"
-    return UpstreamError(
-        redacted(f"couldn't fetch from {_host(url) or 'the repository'}: {reason}")
-    )
+        why = "the fetch failed"
+    return UpstreamError(redacted(f"couldn't fetch from {_host(url) or 'the repository'}: {why}"))
 
 
 def _within(path: str, suffixes: Sequence[str]) -> bool:

@@ -61,6 +61,7 @@ from dfe_engine.feeds.upstream import (
     Deadline,
     Upstream,
     UpstreamError,
+    failure_reason,
     read_directory,
     read_git,
     read_valhalla,
@@ -387,7 +388,9 @@ def _read_upstream(
         try:
             token = deps.secrets.get(feed.secret_path)
         except Exception as exc:  # whatever the backend raises, the feed isn't fetched
-            raise _Refused(f"secret_path can't be read: {type(exc).__name__}") from exc
+            why = failure_reason(exc)
+            said = f": {why}" if why else ""
+            raise _Refused(f"secret_path can't be read{said}") from exc
     tls = OutboundTls(deps.settings.crypto_profile)
     most = deps.settings.feeds
     bounds = Bounds(bytes=most.max_bytes, files=most.max_files)

@@ -42,7 +42,7 @@ from scalo.outbound import BlockedUrlError
 from dfe_engine.feeds import upstream
 from dfe_engine.feeds.fetch import FetchDeps, FetchState, fetch_feed, review_waiting
 from dfe_engine.feeds.lease import Held, LeaseLostError, _renew
-from dfe_engine.feeds.models import Feed
+from dfe_engine.feeds.models import SECRET_PREFIX, Feed
 from dfe_engine.feeds.reach import check_reach
 from dfe_engine.feeds.schedule import FeedFetcher
 from dfe_engine.feeds.upstream import (
@@ -61,7 +61,8 @@ from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.schema.lock import SchemaLock, SchemaLockError
-from dfe_engine.settings import DFESettings
+from dfe_engine.secrets import build_secrets
+from dfe_engine.settings import DFESettings, SecretsSettings
 from tests.support.deploy_remote import edit_branch, remote_files, seeded_remote
 from tests.support.feed_types import NAME, MadeUpType, item_file
 from tests.support.git_https import https_git_server
@@ -96,6 +97,7 @@ class Lab:
         self.source.mkdir(parents=True)
         self.types = {NAME: MadeUpType()}
         self.held: Held | None = Held()
+        self.secrets: Any | None = None
         self.posture = DIRECT
         self.feed()
 
@@ -109,7 +111,7 @@ class Lab:
             posture=self.posture,
             settings=self.settings,
             types=self.types,
-            secrets=None,
+            secrets=self.secrets,
             work_dir=self.source.parent / "cache",
             lease=self.lease,
         )
@@ -123,6 +125,12 @@ class Lab:
     def feed(self, **changes: Any) -> None:
         doc = {"type": NAME, "from": "files", "location": "upstream", **changes}
         self.put("feeds", "core", doc)
+
+    def secret_not_stored(self) -> None:
+        """Name a secret an empty file store does not hold."""
+        root = str(self.source.parent / "secrets")
+        self.secrets = build_secrets(SecretsSettings(provider="file", path=root))
+        self.feed(secret_path=f"{SECRET_PREFIX}/absent")
 
     def upstream(self, path: str, *items: dict[str, Any]) -> None:
         (self.source / path).write_text(item_file(*items), encoding="utf-8")
@@ -242,6 +250,12 @@ def test_a_fetch_commits_the_difference_as_one_change(lab):
             FetchState.FAILED,
             "rule_choices/core/one",
             id="empty_choice",
+        ),
+        pytest.param(
+            Lab.secret_not_stored,
+            FetchState.FAILED,
+            "secret_path can't be read: No such file or directory",
+            id="no_secret_stored",
         ),
         pytest.param(lambda lab: setattr(lab, "held", None), FetchState.BUSY, "", id="leased"),
         pytest.param(lambda lab: lab.held.lost.set(), FetchState.FAILED, "lease", id="lease_lost"),
@@ -926,7 +940,8 @@ def test_a_fetcher_turns_an_unexpected_failure_into_a_failed_fetch():
 
     result = FeedFetcher(broken, retry_seconds=60).fetch("core")
 
-    assert (result.state, result.detail) == (FetchState.FAILED, "the fetch failed: ConnectionError")
+    said = "the fetch failed: it closed the connection without a full answer"
+    assert (result.state, result.detail) == (FetchState.FAILED, said)
 
 
 @pytest.fixture
