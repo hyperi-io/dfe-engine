@@ -25,9 +25,11 @@ from dfe_engine.yaml_utils import (
     yaml_dump_string,
     yaml_fault,
     yaml_load,
+    yaml_load_bytes,
     yaml_load_cached,
     yaml_load_kept,
     yaml_load_scoped,
+    yaml_load_stored,
     yaml_load_string,
     yaml_parse_scope,
 )
@@ -638,6 +640,87 @@ class TestYamlLoadKept:
         yaml_load_kept(path)["k"].append(3)
         yaml_load_kept(path)["k"].append(4)
         assert yaml_load_kept(path) == {"k": [1, 2]}
+
+
+def _outcome(load, raw: bytes) -> str:
+    """What *load* makes of *raw*, types and key order included, or how it refuses it."""
+    try:
+        return repr(load(raw, "f.yaml"))
+    except STORED_YAML_ERRORS as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+class TestYamlLoadStored:
+    """It reads through libyaml only what libyaml and ruamel read the same way."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "k: yes\nl: on\nm: No\n",
+            "k: 010\nl: 0o17\nm: 0x1A\nn: 1_000\no: 1:30\np: 1.5\nq: .inf\n",
+            "k: 2024-01-01\n",
+            "k: 1\nk: 2\n",
+            "1: a\ntrue: b\n",
+            "a: &a [1]\nb: *a\n",
+            "a: &a {x: 1}\nb: {<<: *a}\n",
+            "a: !!int '7'\n",
+            "a: !custom x\n",
+            "a: {b:1}\n",
+            "a: [b?, c]\n",
+            "a: [?:]\n",
+            'a: ["*":]\n',
+            "? [1]\n: x\n",
+            "a: 1\n---\nb: 2\n",
+            "- a\n",
+            "just words\n",
+            "",
+            "a: |\n  \n   b\n",
+            "a: >#c\n  b\n",
+            "a: |-\n...\n",
+            "a:\tb\n",
+            "a: x\x85y\n",
+            "%YAML 1.1\n---\na: yes\n",
+            "a: [1\n",
+            "a: \x01\n",
+            "[" * 5000 + "]" * 5000,
+            "k:\n" + "".join(f"{' ' * n}- \n" for n in range(1, 2000)),
+            "- " * 5000 + "x",
+            "k:\n  " + "- " * 600 + "x",
+            _LAUGHS,
+        ],
+    )
+    def test_it_gives_what_ruamel_gives(self, text):
+        raw = text.encode()
+        assert _outcome(yaml_load_stored, raw) == _outcome(yaml_load_bytes, raw)
+
+    def test_a_version_directive_holds_for_its_own_document_alone(self):
+        assert yaml_load_stored(b"%YAML 1.1\n---\nk: yes\n", "f.yaml") == {"k": True}
+
+        assert yaml_load_string("k: yes\n") == {"k": "yes"}
+        assert yaml_dump_string({"k": "yes"}) == "k: yes\n"
+
+    def test_what_is_not_utf8_is_refused(self):
+        with pytest.raises(UnicodeDecodeError):
+            yaml_load_stored(b"k: \xff\n", "f.yaml")
+
+    def test_what_the_engine_writes_is_read_without_ruamel(self, monkeypatch):
+        doc = {
+            "id": "one",
+            "title": "a: b # c",
+            "on": True,
+            "count": -3,
+            "none": None,
+            "day": "2024-01-01",
+            "body": "detection:\n    cmd: ' -x '\n\n# why\n",
+            "tags": ["attack.t1059.001", "yes"],
+            "empty": [],
+            "nested": {"rules": [{"rule_name": "wef_core_one", "orgs": "a"}]},
+        }
+        raw = yaml_dump_string(doc).encode()
+        parsed = _count_parses(monkeypatch)
+
+        assert yaml_load_stored(raw, "f.yaml") == doc
+        assert parsed == []
 
 
 class TestYamlLoadScoped:

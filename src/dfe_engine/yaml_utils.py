@@ -21,6 +21,7 @@ Usage:
 import copy
 import math
 import os
+import re
 import tempfile
 import threading
 from collections import OrderedDict
@@ -32,7 +33,9 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
+import yaml
 from ruamel.yaml import YAML, MappingNode, YAMLError
+from ruamel.yaml.resolver import implicit_resolvers
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.logger import logger
 
@@ -133,6 +136,10 @@ def _safe_load(text: str, name: str) -> Any:
         data = _safe().load(stream)
     except RecursionError as exc:  # ruamel recurses per nesting level, and 1,000 levels hit it
         raise YamlLimitError(f"{name}: nested deeper than the parser can follow") from exc
+    finally:
+        # ruamel keeps a %YAML directive's version for every later load of the same loader.
+        if "%YAML" in text:
+            _local.safe = None
     return _alias_bounded(data, text, name)
 
 
@@ -227,6 +234,102 @@ def yaml_load_bytes(raw: bytes, name: str) -> Any:
         UnicodeDecodeError: If it isn't UTF-8
     """
     return _safe_load(raw.decode("utf-8"), name)
+
+
+class _NeedsRuamelError(Exception):
+    """A document libyaml might read otherwise than ruamel does."""
+
+
+# The parsers part on tabs, odd line breaks, a BOM, directives, "..." and spaces-only lines, and a block header's "#".
+_PARSERS_DIFFER = re.compile(
+    "[\t\x85\u2028\u2029\ufeff]|\r(?!\n)|^%|^[.]{3}|^ +\r?$|[|>][-+0-9]*#", re.MULTILINE
+)
+
+_MOST_NESTED = 100
+
+# What a YAML 1.2 plain scalar can be besides a string, by ruamel's own patterns.
+_TYPED = tuple(pattern for version, _, pattern, _ in implicit_resolvers if (1, 2) in version)
+_NULLS = frozenset({"", "~", "null", "Null", "NULL"})
+_BOOLS = {
+    "true": True,
+    "True": True,
+    "TRUE": True,
+    "false": False,
+    "False": False,
+    "FALSE": False,
+}
+_DECIMAL = re.compile(r"0|-?[1-9][0-9]*")
+
+
+def _scalar(event: yaml.ScalarEvent) -> Any:
+    if event.anchor or event.tag:
+        raise _NeedsRuamelError
+    value = event.value
+    if not event.implicit[0]:  # quoted or a block, so a string
+        return value
+    if not any(pattern.match(value) for pattern in _TYPED):
+        return value
+    if value in _NULLS:
+        return None
+    if value in _BOOLS:
+        return _BOOLS[value]
+    if _DECIMAL.fullmatch(value):
+        return int(value)
+    raise _NeedsRuamelError
+
+
+def _libyaml_load(text: str) -> Any:
+    """Build *text*'s document from libyaml's events, where only one reading is possible."""
+    if _PARSERS_DIFFER.search(text):
+        raise _NeedsRuamelError
+    documents: list[Any] = []
+    # Each open collection's items, a mapping's as key, value, key, value.
+    nested: list[list[Any]] = [documents]
+    for event in yaml.parse(text, Loader=yaml.CSafeLoader):
+        if isinstance(event, yaml.ScalarEvent):
+            nested[-1].append(_scalar(event))
+        elif isinstance(event, yaml.CollectionStartEvent):
+            if event.anchor or event.tag or len(nested) > _MOST_NESTED:
+                raise _NeedsRuamelError
+            flow = event.flow_style
+            nested.append([])
+        elif isinstance(event, yaml.CollectionEndEvent):
+            items = nested.pop()
+            if flow and items:  # flow context is where the two scanners part
+                raise _NeedsRuamelError
+            flow = False
+            if isinstance(event, yaml.SequenceEndEvent):
+                nested[-1].append(items)
+                continue
+            keys = items[::2]
+            found = dict(zip(keys, items[1::2], strict=True))
+            if len(found) != len(keys):
+                raise _NeedsRuamelError
+            nested[-1].append(found)
+        elif isinstance(event, yaml.AliasEvent):
+            raise _NeedsRuamelError
+    # A scalar or list at the root is rare, and a block scalar there reads two ways.
+    if len(documents) != 1 or not isinstance(documents[0], dict):
+        raise _NeedsRuamelError
+    return documents[0]
+
+
+def yaml_load_stored(raw: bytes, name: str) -> Any:
+    """:func:`yaml_load_bytes`, many times faster for the plain YAML the engine writes.
+
+    libyaml reads a file only where it gives what ruamel would, and ruamel reads the
+    rest, so what is accepted and every error stay ruamel's.
+
+    Raises:
+        YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
+        UnicodeDecodeError: If it isn't UTF-8
+    """
+    if yaml.__with_libyaml__:
+        try:
+            return _libyaml_load(raw.decode("utf-8"))
+        except _NeedsRuamelError, yaml.YAMLError, TypeError, ValueError:
+            pass  # ruamel reads it, and words what is wrong with it
+    return yaml_load_bytes(raw, name)
 
 
 _scoped_parses: ContextVar[dict[bytes, Any] | None] = ContextVar("yaml_scoped_parses", default=None)

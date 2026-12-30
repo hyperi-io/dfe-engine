@@ -40,8 +40,8 @@ from dfe_engine.gitops.repo import (
 from dfe_engine.yaml_utils import (
     STORED_YAML_ERRORS,
     yaml_dump_string,
-    yaml_load_bytes,
     yaml_load_scoped,
+    yaml_load_stored,
     yaml_load_string,
 )
 
@@ -485,7 +485,7 @@ class GitCrud:
         def from_bytes(name: str, raw: bytes) -> T | Unreadable:
             rel = self._rel(cls, name)
             try:
-                doc = yaml_load_bytes(raw, str(self._repo.path / rel)) or {}
+                doc = yaml_load_stored(raw, str(self._repo.path / rel)) or {}
                 if not isinstance(doc, dict):
                     raise UnreadableResourceError(f"{rel} is not a YAML mapping")
                 return derive(name, doc)

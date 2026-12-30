@@ -10,6 +10,7 @@
 import itertools
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
@@ -34,6 +35,7 @@ from dfe_engine.feeds.store import (
     read_feed_files,
     take_running_rules,
 )
+from dfe_engine.gitcrud import engine
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import pr_branch_name
 from dfe_engine.gitops.repo import GitopsRepo
@@ -1402,15 +1404,13 @@ def test_no_read_parses_the_files_that_grow_with_a_feed_while_it_holds_the_tree(
     _write(app, "hunts/feeds_wef", hunt)
     gc = app.state.gitcrud
     held: list[str] = []
-    load = yaml_utils._safe_load
 
-    def noted(text: str, name: str) -> Any:
+    def noted(name: str) -> None:
         scaled = any(folder in name for folder in ("/catalogue/", "/rules/", "/hunts/"))
         if scaled and gc.repo._lock._is_owned():
             held.append(Path(name).stem)
-        return load(text, name)
 
-    monkeypatch.setattr(yaml_utils, "_safe_load", noted)
+    _on_parse(monkeypatch, noted)
     asked = {"feed": "core", "match": {"level": ["high"]}, "orgs": ["org_a"]}
     reads = {
         "feeds": lambda: api.get(FEEDS),
@@ -1478,17 +1478,23 @@ def test_reads_on_two_threads_see_whole_files_while_a_third_writes(api, app):
 _SIGMAHQ = 3163
 
 
+def _on_parse(monkeypatch, note: Callable[[str], None]) -> None:
+    """Call *note* with the name of each YAML text parsed, by either of the two parsers."""
+    for module, attr in ((yaml_utils, "_safe_load"), (engine, "yaml_load_stored")):
+        load = getattr(module, attr)
+
+        def noted(raw: Any, name: str, load: Callable = load) -> Any:
+            note(name)
+            return load(raw, name)
+
+        monkeypatch.setattr(module, attr, noted)
+
+
 @pytest.fixture
 def parsed(monkeypatch) -> list[str]:
     """The name of each YAML text parsed from here on."""
     names: list[str] = []
-    load = yaml_utils._safe_load
-
-    def counted(text: str, name: str) -> Any:
-        names.append(name)
-        return load(text, name)
-
-    monkeypatch.setattr(yaml_utils, "_safe_load", counted)
+    _on_parse(monkeypatch, names.append)
     return names
 
 
