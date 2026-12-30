@@ -298,10 +298,12 @@ class Limits:
     usual: int
 
     def of(self, org: str) -> int:
+        """The most matches a day that *org* lets the rule have."""
         held = self.choice.for_org(self.source, org) if self.choice else None
         return held.limit if held and held.limit is not None else self.usual
 
     def stopped(self, org: str) -> bool:
+        """Whether *org* chose to stop the rule."""
         held = self.choice.for_org(self.source, org) if self.choice else None
         return held is not None and held.stop
 
