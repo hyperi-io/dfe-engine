@@ -22,6 +22,7 @@ import pytest
 from dfe_engine.hunts.ch_coordinator import ChCoordinator, Lease
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.runner import HuntRunner
+from dfe_engine.schema.require import SchemaNotAppliedError
 
 
 def _coord(ch_client, db, worker_id, *, now=None, lease_seconds=300):
@@ -48,6 +49,13 @@ def test_claim_is_exclusive_between_workers(ch_client, dfe_db):
     assert w2.try_claim("h", fire=1000, now=105) is False
     # a re-claim by the SAME owner is idempotently true (still ours)
     assert w1.try_claim("h", fire=1000, now=106) is True
+
+
+def test_ensure_schema_refuses_a_run_table_without_its_alert_columns(ch_client, dfe_db):
+    ch_client.command(f"ALTER TABLE `{dfe_db}`.hunt_run DROP COLUMN alert_owed")
+
+    with pytest.raises(SchemaNotAppliedError, match=r"hunt_run\.alert_owed"):
+        _coord(ch_client, dfe_db, "w1").ensure_schema()
 
 
 def test_lease_expiry_allows_reclaim(ch_client, dfe_db):

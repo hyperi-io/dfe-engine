@@ -118,7 +118,8 @@ def test_due_query_is_stable_sql_for_a_database():
     assert "`dfe`.hunt_schedule" in sql
     assert "`dfe`.hunt_watermark" in sql
     assert "`dfe`.hunt_lease" in sql
-    assert "`dfe`.hunt_run" in sql
+    # KEDA polls this, so the FINAL read of the run table takes only the keys that ever waited
+    assert "`dfe`.hunt_run FINAL WHERE (hunt_id, fire) IN (SELECT hunt_id, fire" in sql
     assert "enabled = 1" in sql  # tombstones excluded before any intDiv (no div-by-zero)
     assert "count() AS due" in sql
     # the fire arithmetic must match spread.latest_fire: this interval's fire once

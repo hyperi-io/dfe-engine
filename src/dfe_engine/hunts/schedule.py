@@ -411,7 +411,10 @@ def due_query(database: str) -> str:
         f"WHERE coalesce(w.wm, 0) < {fire} "
         "AND coalesce(l.lu, 0) <= toInt64(now()) "
         "UNION DISTINCT "
-        f"SELECT hunt_id FROM {db}.hunt_run FINAL WHERE alert_status = 'waiting' "
+        # Keeps the FINAL read to the keys that ever waited.
+        f"SELECT hunt_id FROM {db}.hunt_run FINAL WHERE (hunt_id, fire) IN "
+        f"(SELECT hunt_id, fire FROM {db}.hunt_run WHERE alert_status = 'waiting') "
+        "AND alert_status = 'waiting' "
         "AND JSONExtractInt(alert_owed, 'next_try') <= toInt64(now()))"
     )
 
