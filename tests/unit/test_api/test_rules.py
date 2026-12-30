@@ -2,14 +2,22 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 from common.hunt_files import plant_hunt
 
-from dfe_engine.api.deps import get_hunt_config_registry, get_rule_registry
+from dfe_engine import yaml_utils
+from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
 from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
+from dfe_engine.gitcrud import GitCrud
+from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_creation_service import RuleCreationService
 from dfe_engine.hunts.rule_model import Rule
+from dfe_engine.hunts.rule_registry import RuleRegistry
+from dfe_engine.source.registry import SourceRegistry
 from tests.support.held_callers import caller_in_group, define_role
 
 pytestmark = pytest.mark.usefixtures("rule_sources")
@@ -232,6 +240,68 @@ class TestRulesListAndDetail:
     def test_list_requires_read_permission(self, client, viewer_headers):
         resp = client.get("/api/v1/rules", headers=viewer_headers)
         assert resp.status_code == 200
+
+    @pytest.mark.parametrize("path", ["/api/v1/rules", "/api/v1/rules-v2"])
+    def test_the_deploy_repos_rules_are_parsed_again_only_when_their_bytes_change(
+        self, path, client, admin_headers, tmp_path, monkeypatch
+    ):
+        crud = GitCrud(GitopsRepo(local_path=str(tmp_path / "deploy"), push=False))
+        _registries.pop("rules").close()
+        _registries["rules"] = RuleRegistry(
+            deploy_repo=DeployRepoStore(crud, "rules", environment="dev", mode="team")
+        )
+        _registries["source"] = SourceRegistry(crud=crud)
+        _registries["hunt_configs"] = HuntConfigRegistry(
+            deploy_repo=DeployRepoStore(crud, "hunts", environment="dev", mode="team")
+        )
+        hunts = crud.repo_path / "config" / "hunts"
+        hunts.mkdir(parents=True, exist_ok=True)
+        (hunts / "nightly.yaml").write_text("rules: [{rule_name: one}]", encoding="utf-8")
+        _registries["source"].save_source(
+            {
+                "source": "events",
+                "match": {"field": "tags.collector.type", "value": "events"},
+                "schema": {"engine": "MergeTree"},
+            }
+        )
+        for name in ("one", "three", "two"):
+            get_rule_registry().save(
+                Rule(rule_id=name, name=name, source="events", where_clause="a = 1")
+            )
+        directory = get_rule_registry().directory
+        (directory / "broken.yaml").write_text("severity: [", encoding="utf-8")
+        (directory / "no name.yaml").write_text("severity: low", encoding="utf-8")
+        parsed: list[str] = []
+        load = yaml_utils._safe_load
+        monkeypatch.setattr(
+            yaml_utils, "_safe_load", lambda text, name: parsed.append(name) or load(text, name)
+        )
+
+        def listed() -> tuple[list[tuple[str, str]], list[str], int, int]:
+            parsed.clear()
+            items = client.get(path, headers=admin_headers).json()["items"]
+            files = [Path(name) for name in parsed]
+            return (
+                [(item["name"], item["severity"]) for item in items],
+                sorted(file.stem for file in files if file.parent.name == "rules"),
+                sum(file.parent.name == "sources" for file in files),
+                sum(file.parent.name == "hunts" for file in files),
+            )
+
+        rows = [("one", "medium"), ("three", "medium"), ("two", "medium")]
+        # v1 reads the one source the rules name, once. v2 counts the hunts instead.
+        v1 = path == "/api/v1/rules"
+        sources, hunts_first = (1, 0) if v1 else (0, 1)
+
+        assert listed() == (rows, ["broken", "one", "three", "two"], sources, hunts_first)
+        assert listed() == (rows, [], sources, 0)
+
+        changed = directory / "two.yaml"
+        changed.write_text(
+            changed.read_text(encoding="utf-8").replace("medium", "low"), encoding="utf-8"
+        )
+
+        assert listed() == ([*rows[:2], ("two", "low")], ["two"], sources, 0)
 
     @pytest.mark.parametrize(
         ("stored", "listed_under"),

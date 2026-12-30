@@ -12,6 +12,7 @@ Each hunt is stored as ``{name}.yaml``. The ``display_name`` field inside the YA
 label used by the hunt engine at runtime (legacy YAML may use ``name`` instead).
 """
 
+import copy
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,6 +112,26 @@ def alert_destination_names_from_config(config: dict[str, Any]) -> list[str]:
     if not isinstance(destinations, list):
         return []
     return [name for name in destinations if isinstance(name, str) and name]
+
+
+def _listing_row(name: str, config: dict[str, Any]) -> dict[str, Any]:
+    """What a listing says of a stored hunt."""
+    cron = config.get("cron", [])
+    if isinstance(cron, str):
+        cron_exprs = [cron]
+    else:
+        cron_exprs = list(cron) if cron else []
+    return {
+        "name": name,
+        "display_name": resolve_display_name(config, name),
+        "customers": config.get("customers", []),
+        "cron": cron_exprs[0] if len(cron_exprs) == 1 else cron_exprs,
+        "rules": [entry["rule_name"] for entry in rule_entries(config.get("rules"))],
+        "source_table": config.get("global_source_table_name", ""),
+        "target_table": config.get("global_target_table_name", ""),
+        "enabled": config.get("enabled", True),
+        "has_org_lists": ORG_LISTS in config,
+    }
 
 
 class HuntConfigRegistryError(Exception):
@@ -508,30 +529,19 @@ class HuntConfigRegistry:
 
     def list_hunts(self) -> list[dict[str, Any]]:
         """Return metadata dicts for all stored hunt configs."""
+        if self._deploy is None:
+            return [
+                _listing_row(name, dict(config))
+                for name in self._names()
+                if (config := self._get_raw(name)) is not None
+            ]
         results: list[dict[str, Any]] = []
-        for name in self._names():
-            config_data = self._get_raw(name)
-            if config_data is None:
-                continue
-            config = dict(config_data)
-            cron = config.get("cron", [])
-            if isinstance(cron, str):
-                cron_exprs = [cron]
-            else:
-                cron_exprs = list(cron) if cron else []
-            results.append(
-                {
-                    "name": name,
-                    "display_name": resolve_display_name(config, name),
-                    "customers": config.get("customers", []),
-                    "cron": cron_exprs[0] if len(cron_exprs) == 1 else cron_exprs,
-                    "rules": [entry["rule_name"] for entry in rule_entries(config.get("rules"))],
-                    "source_table": config.get("global_source_table_name", ""),
-                    "target_table": config.get("global_target_table_name", ""),
-                    "enabled": config.get("enabled", True),
-                    "has_org_lists": ORG_LISTS in config,
-                }
-            )
+        for name, row in self._deploy.derived(_listing_row).items():
+            if isinstance(row, dict):
+                results.append(copy.deepcopy(row))
+            elif (config := self._get_raw(name)) is not None:
+                # A file that gave no row is read again, so the caller gets its error.
+                results.append(_listing_row(name, dict(config)))
         return results
 
     def hunt_names_referencing_rule(self, rule_name: str) -> list[str]:
