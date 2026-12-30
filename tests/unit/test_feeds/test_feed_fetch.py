@@ -12,6 +12,7 @@ import contextlib
 import gzip
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -829,6 +830,10 @@ def test_one_feed_with_no_due_time_leaves_the_others_due(lab):
         pytest.param({"every": "366d"}, "", id="a_year_and_a_day"),
         pytest.param({"location": "https://u:hunter2@host.example/r"}, "user", id="userinfo"),
         pytest.param({"location": "https://u@host.example/r"}, "user", id="username"),
+        pytest.param(
+            {"location": "https://name:pa55/w0rd@host.example/x"}, "port", id="port_in_words"
+        ),
+        pytest.param({"location": "https://host.example:99999/r"}, "port", id="port_too_high"),
     ],
 )
 def test_a_feed_that_cannot_be_scheduled_or_holds_a_credential_is_refused(fields, says):
@@ -839,7 +844,7 @@ def test_a_feed_that_cannot_be_scheduled_or_holds_a_credential_is_refused(fields
         return
     with pytest.raises(ValidationError, match=says) as refused:
         Feed.model_validate(doc)
-    assert "hunter2" not in str(refused.value)
+    assert not {"hunter2", "pa55", "host.example"} & set(re.findall(r"[\w.]+", str(refused.value)))
 
 
 @pytest.mark.parametrize(

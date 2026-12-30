@@ -145,6 +145,13 @@ def add_group(api: TestClient, name: str = "windows", **changes: Any) -> None:
         pytest.param({"location": "file:///etc"}, NEW, 422, None, id="file_url"),
         pytest.param({"location": "https://[r.git"}, NEW, 422, "validation_error", id="no_url"),
         pytest.param(
+            {"location": "https://name:pa55/w0rd@git.invalid/x"},
+            NEW,
+            422,
+            "validation_error",
+            id="port_in_words",
+        ),
+        pytest.param(
             {"location": "https://127.0.0.1/r.git"}, NEW, 422, "host_blocked", id="loopback"
         ),
         pytest.param({"from": "files", "location": "/etc"}, NEW, 422, "path_escape", id="outside"),

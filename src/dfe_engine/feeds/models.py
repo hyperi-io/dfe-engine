@@ -151,9 +151,17 @@ class Feed(_Doc):
         return value
 
     @model_validator(mode="after")
-    def _no_user_in_location(self) -> Self:
-        if self.from_ is not FeedFrom.FILES and "@" in urlsplit(self.location.strip()).netloc:
+    def _a_plain_address(self) -> Self:
+        if self.from_ is FeedFrom.FILES:
+            return self
+        parts = urlsplit(self.location.strip())
+        if "@" in parts.netloc:
             raise ValueError("location may not hold a user or password, which secret_path is for")
+        try:
+            _ = parts.port
+        except ValueError:
+            # The port's own error quotes it, and it can be part of a password.
+            raise ValueError("location's port must be a number up to 65535") from None
         return self
 
     @model_validator(mode="after")
