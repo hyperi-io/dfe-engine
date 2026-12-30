@@ -657,6 +657,7 @@ def test_a_slow_destination_leaves_the_rest_to_the_next_tick(lab, hunt_id):
 
         alerts.retry()
         assert [r.alert_status for r in lab.runs()] == ["sent", "waiting"]
+        assert coord.current_lease(f"other{ALERT_MARK}") is None
         alerts.retry()
 
     assert [r.alert_status for r in lab.runs()] == ["sent", "sent"]
