@@ -84,6 +84,7 @@ from dfe_engine.api.errors import ErrorCode, backend_failure, credentials_busy
 from dfe_engine.api.v1.app_contracts import read_contract
 from dfe_engine.api.v1.orgs import reconcile_tenancy
 from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.appmgmt import instances
 from dfe_engine.appmgmt.relay_delivery import RelayDeliveryError, require_safe_apps
 from dfe_engine.appmgmt.scaling import DeployTarget
 from dfe_engine.auth import Scope
@@ -235,7 +236,8 @@ class IngestCredentialWriteResponse(IngestCredentialResponse):
     apps_sync_error: str | None = Field(
         default=None,
         description="Why the app overlays were not brought into step, or after an edit or a "
-        "rotate the receiver's bearer secrets, if not",
+        "rotate the receiver's bearer secrets, if not. After a create, also that no "
+        "dfe-receiver is deployed to take the credential",
     )
     restart_required: list[str] = Field(
         default_factory=list, description="One command per app that cannot take the change in place"
@@ -270,6 +272,10 @@ _BEHIND_AN_EDIT = (
     "The edit is stored, but rewriting the receiver's bearer secrets failed, so until the next "
     "sync a listener it added may reject the token. The "
     "engine log has the reason"
+)
+_NO_RECEIVER = (
+    "No receiver has this credential yet, because the deploy repo has no dfe-receiver. Deploy "
+    "one, and the engine's next sync gives it the credential"
 )
 
 # -- Helpers -----------------------------------------------------------------
@@ -392,6 +398,18 @@ def _written(
         apps_sync_error="; ".join(filter(None, failed)) or None,
         restart_required=synced.restart_required if synced is not None else [],
     )
+
+
+def _untaken(request: Request) -> str | None:
+    """Why no receiver takes a new credential yet, or None where one is deployed or none can be told of."""
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is None:
+        return None
+    try:
+        return None if instances.list_instances(gc, RECEIVER) else _NO_RECEIVER
+    except Exception as exc:  # the caller must still get the token
+        logger.warning("deployed receivers not listed", error=str(exc))
+        return None
 
 
 def _field(field: str, detail: str) -> FieldError:
@@ -1456,8 +1474,9 @@ async def apply_ingest_credential(
     await run_blocking(functools.partial(_mint, request, minted, token, preconditions, user=user))
     audit_resource_change(user.user_id, _RESOURCE, credential, "created", {"org": org})
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
+    untaken = await run_blocking(functools.partial(_untaken, request))
     response.status_code = 201
-    return _written(minted, dry_run=False, token=token, synced=synced)
+    return _written(minted, dry_run=False, token=token, synced=synced, behind=untaken)
 
 
 async def _apply_wec(
@@ -1489,7 +1508,8 @@ async def _apply_wec(
         {"org": credential.org},
     )
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
-    return _written(credential, dry_run=False, synced=synced)
+    untaken = await run_blocking(functools.partial(_untaken, request)) if current is None else None
+    return _written(credential, dry_run=False, synced=synced, behind=untaken)
 
 
 def _left_closed(request: Request, credential: IngestCredential) -> list[IngestListener]:

@@ -40,6 +40,6 @@ Profiles live under `~/.config/dfe` (`DFE_ENGINE_CONFIG_HOME` moves the root): a
 
 A stored credential is the one saved for the profile's account.
 
-`dfe login` stores an API key (`--api-key`), or exchanges `--username` and `--password` for a JWT through `POST /api/v1/auth/login`. `dfe config set | get | list | configurations` reads and writes profiles.
+`dfe login` stores an API key (`--api-key`), or signs in with `--username` for a JWT through `POST /api/v1/auth/login`. `dfe login` and `dfe auth reauth` ask for the password at a terminal, and read it as one line from a stdin that isn't one. `--password` still works, but shows in the process list and the shell's history. A command that can't write the profile exits 2 and names the folder. `dfe config set | get | list | configurations` reads and writes profiles.
 
 A frozen single binary, a Homebrew tap, a container image and a browser OIDC login are not built.

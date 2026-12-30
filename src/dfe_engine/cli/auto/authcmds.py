@@ -13,13 +13,49 @@
 ``config`` reads and writes the profile files.
 """
 
+import sys
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Annotated
 
 import typer
 from scalo.cli.openapi import Credential, Invocation, SpecCli, invocation
 from scalo.cli.openapi.client import Client
-from scalo.cli.openapi.errors import ApiError, CliConfigError
+from scalo.cli.openapi.errors import ApiError, CliConfigError, CliUsageError
 from scalo.cli.openapi.transport import Response, TransportError
+
+
+@contextmanager
+def _writing_profile() -> Generator[None]:
+    """Exit with one sentence, not a traceback, where the profile folder can't be written."""
+    run = invocation()
+    try:
+        yield
+    except OSError as exc:
+        run.fail(
+            CliConfigError(
+                f"Can't write the profile in {run.store.home} ({exc.strerror or exc}), so set "
+                f"{run.cli.env_prefix}_CONFIG_HOME to a folder you can write to."
+            )
+        )
+
+
+def read_password(run: Invocation) -> str:
+    """The password typed at a terminal without echo, or the first line of a stdin that isn't one.
+
+    Raises:
+        CliUsageError: Under ``--no-input`` at a terminal, or when stdin holds no password.
+    """
+    if sys.stdin is not None and sys.stdin.isatty():
+        if run.no_input:
+            raise CliUsageError("--no-input stops the password prompt, so send it on stdin.")
+        # On stderr, so a script can still capture stdout.
+        return typer.prompt("Password", hide_input=True, err=True)
+    line = sys.stdin.readline() if sys.stdin is not None else ""
+    password = line.removesuffix("\n").removesuffix("\r")
+    if not password:
+        raise CliUsageError("No password: type it at a terminal, or send it as one line on stdin.")
+    return password
 
 
 def _send(
@@ -59,7 +95,13 @@ def login(
         str | None, typer.Option("--username", "-u", help="Username for password login.")
     ] = None,
     password: Annotated[
-        str | None, typer.Option("--password", "-p", help="Password for password login.")
+        str | None,
+        typer.Option(
+            "--password",
+            "-p",
+            help="Password for password login. Leave it out to be asked for it, or to send it as "
+            "one line on stdin: given here, it shows in the process list and shell history.",
+        ),
     ] = None,
     profile: Annotated[
         str | None, typer.Option(help="Named configuration (profile) to write to.")
@@ -67,14 +109,16 @@ def login(
 ) -> None:
     """Authenticate and store credentials for later commands.
 
-    Either pass --api-key, or --username/--password to exchange for a JWT. With no
-    new credentials but a valid stored one, just re-activates the profile.
+    Either pass --api-key, or --username to sign in for a JWT. It asks for the password at
+    a terminal, and reads it as one line from a stdin that isn't one. With no new
+    credentials but a valid stored one, just re-activates the profile.
     """
     run = invocation()
     store = run.store
     name = profile or run.profile or store.active_profile()
     if url:
-        store.set_value("url", url, name)
+        with _writing_profile():
+            store.set_value("url", url, name)
     target = url or store.get_value("url", name)
     if not target:
         raise CliConfigError("--url is required for the first login to a profile.")
@@ -83,7 +127,9 @@ def login(
     if api_key:
         account = _whoami(run, target, api_key) or username or "api-key"
         credential = Credential(account=account, api_key=api_key)
-    elif username and password:
+    elif username:
+        if password is None:
+            password = read_password(run)
         reply = _send(
             run,
             target,
@@ -97,13 +143,14 @@ def login(
         account = store.get_value("account", name)
         if not account or store.get_credential(account) is None:
             raise CliConfigError(
-                "No stored credentials for this profile. Pass --api-key or --username/--password."
+                "No stored credentials for this profile. Pass --api-key or --username."
             )
 
-    if credential is not None:
-        store.save_credential(credential)
-        store.set_value("account", credential.account, name)
-    store.set_active_profile(name)
+    with _writing_profile():
+        if credential is not None:
+            store.save_credential(credential)
+            store.set_value("account", credential.account, name)
+        store.set_active_profile(name)
     typer.echo(f"You are now logged in as {account}. Active endpoint: {target}")
 
 
@@ -117,8 +164,9 @@ def logout(
     name = profile or run.profile or run.store.active_profile()
     account = run.store.get_value("account", name)
     if account:
-        run.store.delete_credential(account)
-        run.store.set_value("account", "", name)
+        with _writing_profile():
+            run.store.delete_credential(account)
+            run.store.set_value("account", "", name)
         typer.echo(f"Logged out {account}.")
     else:
         typer.echo("No active account to log out.")
@@ -160,7 +208,8 @@ config_app.add_typer(configurations_app, name="configurations")
 @config_app.command("set")
 def config_set(key: str, value: str) -> None:
     """Set a config KEY to VALUE in the active profile."""
-    invocation().store.set_value(key, value)
+    with _writing_profile():
+        invocation().store.set_value(key, value)
     typer.echo(f"Set {key}.")
 
 
@@ -194,21 +243,24 @@ def configurations_list() -> None:
 @configurations_app.command("activate")
 def configurations_activate(name: str) -> None:
     """Make NAME the active configuration."""
-    invocation().store.set_active_profile(name)
+    with _writing_profile():
+        invocation().store.set_active_profile(name)
     typer.echo(f"Activated configuration [{name}].")
 
 
 @configurations_app.command("create")
 def configurations_create(name: str) -> None:
     """Create a new (empty) named configuration."""
-    invocation().store.create_profile(name)
+    with _writing_profile():
+        invocation().store.create_profile(name)
     typer.echo(f"Created configuration [{name}].")
 
 
 @configurations_app.command("delete")
 def configurations_delete(name: str) -> None:
     """Delete a named configuration."""
-    invocation().store.delete_profile(name)
+    with _writing_profile():
+        invocation().store.delete_profile(name)
     typer.echo(f"Deleted configuration [{name}].")
 
 

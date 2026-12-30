@@ -18,11 +18,13 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, override
 
-from scalo.cli.openapi import ScaloHttpTransport, SpecCli, Store, Transport
+from scalo.cli.openapi import Invocation, ScaloHttpTransport, SpecCli, Store, Transport
+from scalo.cli.openapi.layout import Layout
+from scalo.cli.openapi.spec import Operation
 
-from .authcmds import attach_builtins
+from .authcmds import attach_builtins, read_password
 from .kafka import client_config
 from .local import local_app
 from .schema import schema_app
@@ -72,6 +74,46 @@ def _with_positional(op: dict[str, Any], names: list[str]) -> dict[str, Any]:
     return {**op, "x-scalo": {**op["x-scalo"], "cli": {**cli, "positional": names}}}
 
 
+def _optional_reauth_password(spec: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``spec`` whose ``auth reauth`` help says its password can be left out."""
+    components = spec.get("components") or {}
+    schemas = components.get("schemas") or {}
+    body = schemas.get("ReauthRequest")
+    if body is None:
+        return spec
+    password = {
+        **body["properties"]["password"],
+        "description": (
+            "Your own password. Leave it out to be asked for it, or to send it as one line on "
+            "stdin: given here, it shows in the process list and shell history."
+        ),
+    }
+    body = {
+        **body,
+        "properties": {**body["properties"], "password": password},
+        "required": [name for name in body["required"] if name != "password"],
+    }
+    return {**spec, "components": {**components, "schemas": {**schemas, "ReauthRequest": body}}}
+
+
+class _EngineCli(SpecCli):
+    """The generated tree, with ``auth reauth`` asking for a password it was not given."""
+
+    @override
+    def _execute(
+        self, run: Invocation, operation: Operation, layout: Layout, values: dict[str, Any]
+    ) -> None:
+        # Each of these carries its own body, or sends none.
+        whole = ("body", "cli_input_json", "cli_input_yaml", "generate_cli_skeleton")
+        if (
+            operation.command_path == ("auth", "reauth")
+            and values["password"] is None
+            and not any(values[name] for name in whole)
+        ):
+            values = {**values, "password": read_password(run)}
+        super()._execute(run, operation, layout, values)
+
+
 def build_cli(
     spec: dict[str, Any] | None = None,
     *,
@@ -88,8 +130,10 @@ def build_cli(
     Returns:
         The CLI, ready to ``main()``.
     """
-    cli = SpecCli(
-        _positional_path_params(spec if spec is not None else load_spec()),
+    cli = _EngineCli(
+        _optional_reauth_password(
+            _positional_path_params(spec if spec is not None else load_spec())
+        ),
         name="dfe",
         env_prefix="DFE_ENGINE",
         help="dfe - the Data Fusion Engine CLI. Command tree generated from the engine OpenAPI spec.",
