@@ -1002,8 +1002,16 @@ def _resolved(source: str | None, source_table: str | None, sources: Any) -> str
 
 def _with_resolved_sources(rows: list[dict], sources: Any) -> list[dict]:
     """The registry's rows, each under the registered source it reads."""
+    if sources is None:
+        return rows
+    # Rules share few sources, and each lookup parses that source's file.
+    is_source = functools.cache(source_check(sources))
     return [
-        {**row, "source": _resolved(row.get("source"), row.get("source_table"), sources)}
+        {
+            **row,
+            "source": resolved_source(row.get("source"), row.get("source_table"), is_source)
+            or row.get("source"),
+        }
         for row in rows
     ]
 

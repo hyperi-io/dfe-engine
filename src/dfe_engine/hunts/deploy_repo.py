@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
+    from dfe_engine.derived_files import Unreadable
     from dfe_engine.gitcrud.engine import GitCrud
     from dfe_engine.gitcrud.forge import ForgeProvider
     from dfe_engine.settings import DFESettings
@@ -126,6 +127,17 @@ class DeployRepoStore:
     def names(self) -> list[str]:
         """Stored resource names (file stems), which are the runner's identities."""
         return self._crud.list(self._cls_name)
+
+    def derived[T](self, derive: Callable[[str, dict], T]) -> dict[str, T | Unreadable]:
+        """Return *derive* of every stored doc by name, parsed only where its bytes changed.
+
+        See :meth:`GitCrud.derived`. A file no resource name can reach is left out, as
+        :meth:`get` reads it as absent.
+        """
+        with self._crud.reading():
+            names = [n for n in self.names() if self._crud.can_name(self._cls_name, n)]
+            take = self._crud.taken(self._cls_name, names, derive)
+        return take()
 
     def get(self, name: str) -> dict[str, Any] | None:
         """The stored doc, or None when the resource is absent.

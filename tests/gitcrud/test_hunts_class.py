@@ -33,6 +33,7 @@ from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
 from dfe_engine.hunts.spec_loader import load_specs
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 HUNT_CONFIG = {
     "display_name": "Certutil Abuse",
@@ -195,6 +196,18 @@ class TestReadBack:
         assert rows[0]["name"] == "windows_hunt"
         assert rows[0]["display_name"] == "Certutil Abuse"
         assert rows[0]["rules"] == ["certutil"]
+
+    def test_a_hunt_row_is_the_callers_to_change_and_an_unreadable_hunt_raises(self, hunts, crud):
+        hunts.save("windows_hunt", dict(HUNT_CONFIG))
+        hunts.list_hunts()[0]["rules"].append("another")
+        assert hunts.list_hunts()[0]["rules"] == ["certutil"]
+
+        broken = crud.repo_path / "config" / "hunts" / "broken.yaml"
+        broken.write_text("rules: [", encoding="utf-8")
+
+        # A hunt left out would let a rule it runs be deleted.
+        with pytest.raises(STORED_YAML_ERRORS):
+            hunts.hunt_names_referencing_rule("certutil")
 
     def test_hunt_names_referencing_rule(self, hunts):
         hunts.save("windows_hunt", dict(HUNT_CONFIG))
