@@ -115,7 +115,7 @@ class RunAlerts:
         """Send an alert no run row holds, once to each destination."""
         misses = {}
         for name in alert.owed:
-            miss = self._notifier.send(name, spec.alerts, alert.title, alert.body)
+            miss = self._notifier.send(name, spec.alerts, alert.title, alert.text)
             if miss:
                 misses[name] = miss
         if misses:
@@ -237,7 +237,7 @@ class RunAlerts:
             self._coord.check_lease(lease)
             miss = known.get(name)
             if miss is None:
-                miss = self._notifier.send(name, alerts, alert.title, alert.body)
+                miss = self._notifier.send(name, alerts, alert.title, alert.text)
                 if miss and miss.down:
                     down[name] = miss
             if miss:

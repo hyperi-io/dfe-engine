@@ -36,9 +36,7 @@ from dfe_engine.hunts.alert import (
 )
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.rule_model import SEVERITY_ORDER
-from dfe_engine.hunts.run_alert import Miss, RunAlert
-
-_MOST_NAMED = 10
+from dfe_engine.hunts.run_alert import MOST_NAMED, Miss, RunAlert
 
 # A channel has no name, so it is owed by its place in its list and a digest of its URL.
 _HUNT_CHANNEL = "hunt channel"
@@ -150,7 +148,7 @@ class MatchNotifier:
             f"failures ({reason}). It fires nothing until re-enabled: "
             f"PUT /api/v1/hunts/{spec.hunt_id} with enabled true."
         )
-        return RunAlert(title=title, body=body, owed=owed, since=now, next_try=now)
+        return RunAlert(title=title, body=body, owed=owed, since=now, next_try=now, notice=True)
 
     def send(
         self, name: str, alerts: Mapping[str, Any] | None, title: str, body: str
@@ -289,8 +287,8 @@ def _matched_rules(spec: HuntSpec, matched: Mapping[str, int]) -> list[_MatchedR
 
 def _cut(entries: list[str], between: str) -> str:
     """The entries as one text, cut to the first ones where there are many."""
-    more = len(entries) - _MOST_NAMED
-    listed = between.join(entries[:_MOST_NAMED])
+    more = len(entries) - MOST_NAMED
+    listed = between.join(entries[:MOST_NAMED])
     return f"{listed}{between}and {more} more" if more > 0 else listed
 
 

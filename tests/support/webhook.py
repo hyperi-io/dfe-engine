@@ -8,20 +8,29 @@
 """A real HTTP server a test points an Apprise ``json://`` URL at."""
 
 import json
+import re
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
+from tests.support.producer_contract import in_ci
+
 
 def _host_address() -> str:
-    """The address this host routes from, found with a UDP connect that sends nothing."""
+    """The address this host routes from, found with a UDP connect that sends nothing.
+
+    With no route the test is skipped, and in CI it fails.
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
             probe.connect(("192.0.2.1", 9))
         except OSError:
-            pytest.skip("this host has no route off loopback")
+            reason = "this host has no route off loopback"
+            if in_ci():
+                pytest.fail(reason)
+            pytest.skip(reason)
         return probe.getsockname()[0]
 
 
@@ -57,6 +66,12 @@ class Webhook:
         self._server = HTTPServer((self.host, 0), Handler)
         self.url = f"json://{self.host}:{self._server.server_port}/hook"
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    @property
+    def detected(self) -> list[int]:
+        """The result count each accepted alert names, in the order they arrived."""
+        said = " ".join(body["message"] for body in self.bodies)
+        return [int(count) for count in re.findall(r"detected \*\*(\d+)\*\*", said)]
 
     def __enter__(self) -> Webhook:
         self._thread.start()

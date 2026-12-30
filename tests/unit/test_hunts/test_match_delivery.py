@@ -13,6 +13,7 @@ listener standing in for the webhook. Only ClickHouse is faked, because the
 delivery depends on the rows a fire reports and not on where they went.
 """
 
+import socket
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -293,6 +294,67 @@ def test_a_destination_that_cannot_be_sent_to_is_kept_or_given_up(tmp_path, name
     registry.add(AlertDestination(name="up", url="json://example.invalid/y"))
 
     assert MatchNotifier(registry).send(name, alerts, "title", "body") == want
+
+
+@pytest.mark.parametrize(
+    ("answer", "want"),
+    [
+        pytest.param("closed", Miss("did not answer", down=True), id="a_closed_port"),
+        pytest.param("silent", Miss("did not answer", down=True), id="it_never_answers"),
+        pytest.param(503, Miss("answered 503", down=True), id="a_server_fault"),
+        pytest.param(429, Miss("answered 429", down=True), id="too_many_requests"),
+        pytest.param(400, Miss("answered 400"), id="it_turned_the_message_away"),
+        pytest.param(200, None, id="it_took_it"),
+    ],
+)
+def test_only_no_answer_a_5xx_or_a_429_says_a_destination_is_down(answer, want):
+    with Webhook() as hook, socket.socket() as listener:
+        url = hook.url
+        if isinstance(answer, int):
+            hook.status = answer
+        else:
+            # Bound and never accepted: silent once it listens, refused until then.
+            listener.bind((hook.host, 0))
+            if answer == "silent":
+                listener.listen()
+            url = f"json://{hook.host}:{listener.getsockname()[1]}/hook?rto=0.2"
+        spec = HuntSpec(hunt_id="h", interval_seconds=60, alerts={"channels": [url]})
+        notifier = MatchNotifier()
+
+        assert _deliver(notifier, spec, notifier.compose(spec, 1, None, 0)) == [want]
+
+
+@pytest.mark.parametrize(
+    ("tries", "want_bodies", "want_cut"),
+    [
+        pytest.param(2, ["m0", "m1"], "", id="both_are_told"),
+        pytest.param(10, [f"m{n}" for n in range(10)], "", id="as_many_as_a_message_names"),
+        pytest.param(
+            500,
+            [f"m{n}" for n in range(10)],
+            "and 490 more from later tries of this run",
+            id="a_fire_that_keeps_failing",
+        ),
+    ],
+)
+def test_a_fire_run_again_joins_one_message_that_stops_growing(tries, want_bodies, want_cut):
+    def message(n: int, **kwargs) -> RunAlert:
+        return RunAlert(f"t{n}", f"m{n}", ("ops",), since=n * 600, next_try=n * 600, **kwargs)
+
+    alert = message(0)
+    for n in range(1, tries):
+        # Each try reads the waiting alert back off the run row.
+        columns = alert.columns()
+        kept = RunAlert.waiting(0, "", str(columns["alert_owed"]))
+        alert = kept.joined(message(n))
+
+    assert alert.text.split("\n\n") == [*want_bodies, *([want_cut] if want_cut else [])]
+    assert alert.title.count(";") == len(want_bodies) - 1
+    assert alert.since == 0
+
+    stopped = alert.joined(message(tries, notice=True))
+    assert f"m{tries}" in stopped.text
+    assert f"t{tries}" in stopped.title
 
 
 def _compiled(rule_id: str, name: str, severity: str) -> HuntStatement:

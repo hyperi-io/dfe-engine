@@ -831,13 +831,15 @@ class ChCoordinator:
                 "WHERE r.hunt_id = {h:String} AND r.fire = {f:Int64} "
                 "AND r.alert_status = {waiting:String} AND r.alert_tries = {was:UInt32} "
                 # A fire run again can put another alert on the row at the same try.
-                "AND JSONExtractInt(r.alert_owed, 'since') = {since:Int64}",
+                "AND JSONExtractInt(r.alert_owed, 'since') = {since:Int64} "
+                "AND JSONExtractInt(r.alert_owed, 'joins') = {joins:Int64}",
                 parameters={
                     "h": hunt_id,
                     "f": fire,
                     "waiting": AlertStatus.WAITING.value,
                     "was": alert.row_tries,
                     "since": alert.since,
+                    "joins": alert.joins,
                     "status": columns["alert_status"],
                     "tries": columns["alert_tries"],
                     "error": columns["alert_error"],

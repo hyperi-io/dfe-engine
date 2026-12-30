@@ -333,6 +333,26 @@ def test_the_alerts_block_is_read_from_the_hunt_file(tmp_path: Path, body, want)
     assert hunt_alerts(tmp_path, "h") == want
 
 
-def test_a_hunts_directory_that_is_gone_does_not_read_as_a_deleted_hunt(tmp_path: Path):
-    with pytest.raises(CheckoutMovingError):
-        hunt_alerts(tmp_path / "moved", "h")
+@pytest.mark.parametrize(
+    ("held", "hunts", "deleted"),
+    [
+        pytest.param("README.md", "config/hunts", True, id="git_dropped_the_last_hunts_directory"),
+        pytest.param("", "config/hunts", False, id="an_emptied_checkout"),
+        pytest.param(None, "config/hunts", False, id="no_checkout"),
+        pytest.param("README.md", "moved", False, id="a_directory_outside_the_repo_layout"),
+    ],
+)
+def test_a_missing_hunts_directory_is_a_deleted_hunt_only_in_a_whole_checkout(
+    tmp_path: Path, held, hunts, deleted
+):
+    root = tmp_path / "rev"
+    if held is not None:
+        root.mkdir()
+    if held:
+        (root / held).write_text("held")
+
+    if deleted:
+        assert hunt_alerts(root / hunts, "h") is None
+    else:
+        with pytest.raises(CheckoutMovingError):
+            hunt_alerts(root / hunts, "h")

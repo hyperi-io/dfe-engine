@@ -19,6 +19,9 @@ from enum import StrEnum
 _FIRST_WAIT = 60
 _LONGEST_WAIT = 3600
 
+MOST_NAMED = 10
+"""The rules one message names, and the messages one alert joins, before the rest are counted."""
+
 
 class AlertStatus(StrEnum):
     """What a run shows for its alert."""
@@ -49,7 +52,7 @@ class RunAlert:
 
     Attributes:
         title: The message's title as first written.
-        body: The message's body as first written.
+        body: The message's body as first written, then those joined to it.
         owed: The names of the destinations that haven't taken it.
         since: When it was first written, in epoch seconds.
         next_try: When it is due again, in epoch seconds.
@@ -59,6 +62,9 @@ class RunAlert:
         error: Why a destination last missed it.
         lost: The destinations given up on, each with why.
         row_tries: The tries its run row shows, which a rewrite must find there.
+        joins: How many later messages joined it, which a rewrite must find there too.
+        cut: How many of those the body leaves out.
+        notice: Whether it says the runner stopped the hunt, so it is never left out.
     """
 
     title: str
@@ -72,6 +78,16 @@ class RunAlert:
     error: str = ""
     lost: tuple[str, ...] = ()
     row_tries: int = 0
+    joins: int = 0
+    cut: int = 0
+    notice: bool = False
+
+    @property
+    def text(self) -> str:
+        """The body as it is sent, with the messages left out of it counted."""
+        if not self.cut:
+            return self.body
+        return f"{self.body}\n\nand {self.cut} more from later tries of this run"
 
     def started(self, now: int, limit: int) -> RunAlert:
         """The alert as a try begins, due again after a wait that ends no later than *limit*."""
@@ -85,18 +101,28 @@ class RunAlert:
         return self.ended(misses, now, limit)._waiting_on(now, limit)
 
     def joined(self, later: RunAlert) -> RunAlert:
-        """This alert and *later* in one message, owed to the destinations of both."""
-        title = self.title if later.title in self.title else f"{self.title}; {later.title}"
+        """This alert and *later* in one message, owed to the destinations of both.
+
+        A fire that keeps failing joins again at each try, so the first alert's start
+        stands and past ``MOST_NAMED`` messages the rest are counted.
+        """
+        title, body, cut = self.title, self.body, self.cut
+        if later.notice or self.joins + 1 < MOST_NAMED:
+            title = title if later.title in title else f"{title}; {later.title}"
+            body = f"{body}\n\n{later.body}"
+        else:
+            cut += 1
         return replace(
             later,
             title=title,
-            body=f"{self.body}\n\n{later.body}",
+            body=body,
             owed=tuple(dict.fromkeys(self.owed + later.owed)),
-            # A sender of the earlier message alone must not find this row to be its own.
-            since=max(later.since, self.since + 1),
+            since=self.since,
             tries=self.tries,
             error=self.error,
             lost=self.lost,
+            joins=self.joins + 1,
+            cut=cut,
         )
 
     def _waiting_on(self, now: int, limit: int) -> RunAlert:
@@ -148,6 +174,8 @@ class RunAlert:
                     "next_try": self.next_try,
                     "waits": self.waits,
                     "lost": self.lost,
+                    "joins": self.joins,
+                    "cut": self.cut,
                 }
             )
         return {
@@ -172,4 +200,6 @@ class RunAlert:
             error=error,
             lost=tuple(kept["lost"]),
             row_tries=tries,
+            joins=int(kept["joins"]),
+            cut=int(kept["cut"]),
         )

@@ -1548,12 +1548,14 @@ def trigger_hunt(
     A hunt with no rate schedule is not something the runner ticks, so a queued run
     for one sits unclaimed. That is the schedule's shape, not a failure here.
 
-    503 is reserved for ClickHouse actually being unreachable. Any other failure to
-    write the request is a 500, so a bug here never reads as an outage. 403
+    503 is reserved for ClickHouse being unreachable or short of the replicas a write
+    needs, and the request can be sent again. Any other failure to write the request is
+    a 500, so a bug here never reads as an outage. 403
     ``org_not_granted`` where the hunt reads an org the caller may not run it for.
     """
     _held_hunt(request, user, registry, name, scopes_dict["hunt_execute"])
 
+    from dfe_engine.clickhouse.lease import is_quorum_refusal
     from dfe_engine.hunts.ch_coordinator import ChCoordinator
 
     fire = int(time.time())
@@ -1561,7 +1563,7 @@ def trigger_hunt(
         client, db = _data_database_client(settings)
         ChCoordinator(client, database=db).request_run(name, fire)
     except Exception as exc:
-        if not _clickhouse_unreachable(exc):
+        if not (_clickhouse_unreachable(exc) or is_quorum_refusal(exc)):
             # A 503 here would claim ClickHouse is down when it is not.
             logger.exception("could not queue a hunt run", hunt=name, error=str(exc))
             raise ProblemError(
@@ -1573,8 +1575,8 @@ def trigger_hunt(
         logger.error("could not queue a hunt run", hunt=name, error=str(exc))
         raise ProblemError(
             503,
-            "The hunt coordination tables in ClickHouse are unreachable, "
-            "so the run could not be queued",
+            "ClickHouse is unreachable or short of replicas, so the run could not be queued. "
+            "Try again shortly.",
             code="coordination_unavailable",
         ) from exc
 

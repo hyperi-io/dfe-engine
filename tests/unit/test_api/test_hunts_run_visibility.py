@@ -6,7 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """With no ClickHouse to answer, the hunts list still renders with empty run state
-and a queued run reports 503 only for a connection failure, 500 for anything else.
+and a queued run reports 503 only where trying again can help, 500 for anything else.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 
 import pytest
+from clickhouse_connect.driver.exceptions import DatabaseError
 
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.settings import DFESettings
@@ -105,10 +106,13 @@ def test_queueing_a_run_needs_the_execute_grant(client, viewer_headers, created_
 
 
 class _RefusingDriver:
-    """Driver-shaped client that refuses the connection, like a ClickHouse that is down."""
+    """Driver-shaped client that raises *fault*, like a ClickHouse that is down."""
+
+    def __init__(self, fault: Exception) -> None:
+        self._fault = fault
 
     def query(self, *args, **kwargs):
-        raise ConnectionError("[Errno 111] Connection refused")
+        raise self._fault
 
     def close(self) -> None:
         return None
@@ -137,13 +141,24 @@ def install_driver():
     ClickHouseManager.reset_instance()
 
 
-def test_a_refused_connection_is_the_only_thing_that_says_unavailable(
-    client, admin_headers, created_hunt, install_driver
+@pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param(ConnectionError("[Errno 111] Connection refused"), id="unreachable"),
+        pytest.param(
+            DatabaseError("Code: 285. DB::Exception: Number of alive replicas"), id="short"
+        ),
+    ],
+)
+def test_a_clickhouse_that_cannot_take_the_run_says_to_try_again(
+    client, admin_headers, created_hunt, install_driver, monkeypatch, fault
 ):
-    install_driver(_RefusingDriver())
+    monkeypatch.setattr("dfe_engine.hunts.ch_coordinator._QUORUM_WAITS", ())
+    install_driver(_RefusingDriver(fault))
     resp = client.post(f"/api/v1/hunts/{created_hunt}/run", headers=admin_headers)
     assert resp.status_code == 503
     assert resp.json()["code"] == "coordination_unavailable"
+    assert "Try again shortly." in resp.json()["detail"]
 
 
 def test_a_programming_fault_is_a_500_not_an_outage_claim(

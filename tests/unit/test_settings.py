@@ -965,6 +965,11 @@ class TestEnvOverrides:
         monkeypatch.setenv(f"DFE_ENGINE_{env}", raw)
         assert read() == expected
 
+    def test_the_alert_retry_limit_refuses_what_is_not_a_whole_number(self, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_HUNTS_ALERT_RETRY_SECONDS", "1e3")
+        with pytest.raises(ValueError, match="1e3"):
+            load_settings()
+
     @pytest.mark.parametrize(
         "given",
         [
