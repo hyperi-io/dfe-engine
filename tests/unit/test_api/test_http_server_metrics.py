@@ -11,11 +11,19 @@ The status page reads request rate, error rate and p95 for the engine from this
 histogram, so it must be outermost and see FastAPI's route template.
 """
 
+import re
+
 import httpx2
+import pytest
 from scalo.metrics import create_metrics
 from scalo.metrics.http_server import HttpServerMetricsMiddleware
+from scalo.resilience import ServiceUnavailable
 
 from dfe_engine.api.app import create_app
+from dfe_engine.api.deps import _registries
+from dfe_engine.clickhouse import bootstrap
+from dfe_engine.schema.phase import SchemaBootstrapState
+from tests.support.down_clickhouse import down_clickhouse
 
 
 def test_the_histogram_middleware_is_outermost(api_settings):
@@ -46,3 +54,25 @@ async def test_a_request_is_recorded_under_its_route_template(api_settings):
     exposition = metrics.get_metrics().decode()
     assert 'endpoint="/api/v1/apps/{service}/{instance}/status"' in exposition
     assert "dfe-loader/default" not in exposition
+
+
+async def test_a_clickhouse_call_made_during_startup_is_counted(api_settings, monkeypatch):
+    def schema_pass(*, settings, **_):
+        with down_clickhouse(settings) as (_, client), pytest.raises(ServiceUnavailable):
+            client.command("SELECT 1")
+        return SchemaBootstrapState()
+
+    monkeypatch.setattr(bootstrap, "bootstrap_clickhouse", schema_pass)
+    metrics = create_metrics("engine-startup-calls", backend="prometheus")
+    app = create_app(metrics_manager=metrics, settings=api_settings)
+
+    try:
+        async with app.router.lifespan_context(app):
+            exposition = metrics.get_metrics().decode()
+    finally:
+        _registries.clear()
+
+    assert re.search(
+        r'db_query_total\{db_type="clickhouse",operation="command",status="error"\} [1-9]',
+        exposition,
+    )

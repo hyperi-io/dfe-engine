@@ -36,13 +36,13 @@ from scalo.api import (
     ProblemError,
     decode_page_token,
     encode_page_token,
+    filter_by_search,
     list_query,
     paginate,
     sort_by_order,
 )
 from scalo.logger import logger
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     CurrentUser,
     HuntConfigReg,
@@ -1094,11 +1094,7 @@ def list_hunts(
     raw = registry.list_hunts()
     if rule is not None:
         raw = [row for row in raw if rule in (row.get("rules") or [])]
-    raw = apply_search(
-        raw,
-        query.search,
-        _SEARCH_FIELDS,
-    )
+    raw = filter_by_search(raw, query)
     raw = sort_by_order(raw, query.order_by)
     now = int(time.time())
     status = _run_status_for(settings, [row["name"] for row in raw], now)

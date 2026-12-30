@@ -575,6 +575,27 @@ class TestEnvOverrides:
         with pytest.raises(ValidationError):
             load_settings()
 
+    @pytest.mark.parametrize(
+        ("name", "value", "field"),
+        [
+            ("DFE_ENGINE_API_JWT_SECRET", "hunter2-7f3a", "api.jwt_secret"),
+            (
+                "DFE_ENGINE_AUTH_LOCAL_SEED_ACCOUNTS",
+                '[{"password": "hunter2-7f3a"}]',
+                "auth.local.seed_accounts.0.username",
+            ),
+        ],
+        ids=["section", "nested"],
+    )
+    def test_a_refused_setting_is_named_without_its_value(self, monkeypatch, name, value, field):
+        monkeypatch.setenv(name, value)
+
+        with pytest.raises(ValidationError) as refused:
+            load_settings()
+
+        assert field in str(refused.value).splitlines()
+        assert "hunter2" not in f"{refused.value} {refused.value!r}"
+
     def test_placeholder_jwt_secret_allowed_in_dev(self, monkeypatch):
         monkeypatch.setenv("DFE_ENGINE_AUTH_ENABLED", "true")
         monkeypatch.setenv("DFE_ENGINE_ENV", "dev")

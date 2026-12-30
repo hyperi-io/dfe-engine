@@ -133,7 +133,7 @@ views:
   - standard: sigma
     field_map: sigma/windows            # FieldMap registry pin ("standard/name" or bare name)
     taxonomy: windows                   # Sigma logsource product binding (sigma views only)
-    log_sources:                        # Which events a Sigma log source means here (sigma.md)
+    log_sources:                        # Which events a Sigma log source means here (sigma-rules.md)
       - category: process_creation      # These hosts log it as Security 4688 alone
         where: [{winlog.channel: Security, event.code: 4688}]
     rule_standard: ecs                  # Naming its rules follow (sigma views only), unset = fieldmap.default_standard

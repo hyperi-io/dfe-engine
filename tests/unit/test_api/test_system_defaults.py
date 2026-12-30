@@ -15,6 +15,7 @@ to a deployed one is proven in tests/integration/test_system_defaults_apply_ch.p
 """
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -25,6 +26,7 @@ from dfe_engine.gitcrud.retention import MAX_DEFAULT_TTL_DAYS
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.settings import ClickHouseResilienceSettings, ClickHouseSettings
 from dfe_engine.source.models import inherited_header_version
+from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 URL = "/api/v1/system/defaults"
 
@@ -297,6 +299,24 @@ class TestApplyDefaults:
 
         assert resp.status_code == 404, resp.text
         assert resp.json()["code"] == "not_found"
+        assert _version(client, admin_headers, "alpha")["header"] is None
+
+    def test_a_source_that_would_be_refused_writes_nothing(
+        self, admin_headers, app, client, tmp_path
+    ):
+        _wire(app, tmp_path)
+        _create_source(client, admin_headers, "alpha")
+        _create_source(client, admin_headers, "zeta")
+        stored = Path(app.state.settings.source.sources_dir) / "zeta.yaml"
+        doc = yaml_load(stored)
+        doc["versions"]["1.0.0"]["views"] = [{"standard": "no_such"}]
+        yaml_dump(doc, stored)
+        _registries["source"]._require_store()._refresh_all()
+
+        resp = client.post(APPLY, headers=admin_headers, json={"sources": ["alpha", "zeta"]})
+
+        assert (resp.status_code, resp.json()["code"]) == (422, "validation_error"), resp.text
+        assert "no_such" in resp.json()["detail"]
         assert _version(client, admin_headers, "alpha")["header"] is None
 
     def test_an_empty_list_is_422(self, admin_headers, client):

@@ -107,7 +107,19 @@ class _DfeEngineApp:
                 # operator-facing commands (auth/gitops/governed-ops/
                 # sampler/ch-cloud) live on the separate `dfe` CLI. The
                 # daemon keeps only scalo's base run/version/config-check.
-                pass
+                from dfe_engine.api.settings_check import CONFIG_CHECK_HELP
+
+                for command in app.registered_commands:
+                    if command.name == "config-check":
+                        # Read by Typer as it builds the command.
+                        command.help = CONFIG_CHECK_HELP  # noqa: V101
+
+            # Called by scalo's ServiceApp for config-check and run, so vulture sees no caller.
+            def check_config(self, config) -> None:  # noqa: V105
+                from dfe_engine.api.settings_check import check_settings
+                from dfe_engine.settings import load_settings
+
+                check_settings(load_settings())
 
             # Abstract on scalo's ServiceApp, which calls run_service_async instead.
             def run_service(self, config) -> None:  # noqa: V105
@@ -115,7 +127,7 @@ class _DfeEngineApp:
 
             # Called by scalo's ServiceApp when run starts the service, so vulture sees no caller.
             async def run_service_async(self, config) -> None:  # noqa: V105
-                from dfe_engine.api.server import DaemonServer, server_config
+                from dfe_engine.api.server import DaemonServer, exit_on_sigterm, server_config
                 from dfe_engine.settings import load_settings
 
                 # ServiceApp's logger init has run by now and left httpx2 uncapped.
@@ -141,6 +153,7 @@ class _DfeEngineApp:
                         metrics=self._metrics,
                     )
                 )
+                exit_on_sigterm()
                 await server.serve()
 
         return DfeEngineApp()

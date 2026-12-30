@@ -87,13 +87,25 @@ def _map_files(directory: Path | None) -> dict[str, Path]:
     }
 
 
-def require_known_default_standard(standard: str, field_maps_directory: str | Path) -> None:
+def require_known_default_standard(
+    standard: str, field_maps_directory: str | Path, *, seed: Path | None = None
+) -> None:
     """Refuse a default standard no map file exists for.
+
+    Args:
+        standard: The configured default.
+        field_maps_directory: The operator's maps, or empty.
+        seed: A dfe-schemas tree the next start copies in, whose maps count too.
 
     Raises:
         ValueError: The standard is unknown. The message lists the known ones.
     """
+    from dfe_engine.schema.schema_loader import REGISTRIES_SUBDIR
+
     known = known_standards(field_maps_directory)
+    if seed is not None:
+        seeded = _map_files(seed / REGISTRIES_SUBDIR / "field-maps")
+        known |= {table.split("/", 1)[0] for table in seeded}
     # No map anywhere means the maps couldn't be located, which says nothing about the setting.
     if known and standard not in known:
         raise ValueError(

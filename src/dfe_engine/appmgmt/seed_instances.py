@@ -122,5 +122,5 @@ def seed_default_instances(gc: GitCrud, settings: Any) -> list[str]:
             role="helmvars:write",
         )
     )
-    gc.repo.publish(artifacts, message)
+    gc.repo.publish(artifacts, message, admit=gc.admit_publish)
     return seeded

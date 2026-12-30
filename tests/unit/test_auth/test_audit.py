@@ -594,6 +594,10 @@ def test_the_audit_trail_reaches_the_log_with_its_login_method_and_key_id(tmp_pa
     assert proc.returncode == 0, proc.stderr
     lines = [json.loads(line) for line in (proc.stdout + proc.stderr).splitlines() if line]
     fields = {line["fields"]["message"]: line["fields"] for line in lines if "fields" in line}
+    # The field a full log queue keeps a line for.
+    assert [line.get("audit") for line in fields.values() if line["message"][:5] == "auth."] == [
+        True
+    ] * 7
     assert fields["auth.login.success"]["login_method"] == "oidc"
     assert fields["auth.breakglass.login"]["login_method"] == "jwt"
     assert fields["auth.api_key.created"]["short_id"] == "ab12cd34"

@@ -76,10 +76,12 @@ interface FieldError {
 | 403 | `forbidden` | Insufficient permissions |
 | 404 | `not_found` | Resource doesn't exist |
 | 409 | `conflict` | Duplicate name or match conflict |
+| 409 | `setting_refused` | An app setting can't be changed like this here. The `detail` names it |
 | 412 | `etag_mismatch` | `If-Match` is stale. `etag` holds the current one |
 | 413 | `payload_too_large` | Request body over the size limit |
 | 422 | `validation_error` | Request body validation failed |
 | 500 | `internal_error` | Unexpected server error |
+| 503 | `credentials_busy` | Another change to the ingest credentials is still running. Retry after `Retry-After` seconds |
 | 503 | `feeds_loading` | `/rule-decisions` while the rules load after a restart. Retry after `Retry-After` seconds |
 | 503 | `not_configured` | Required backend not available |
 
@@ -265,6 +267,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 | `/system/organisation` | get, apply | Your org, named by the setup wizard |
 | `/orgs/{org}/ingest-credentials[/{credential}]` | list, get, apply, delete | An org's ingest credentials |
 | `/orgs/{org}/ingest-credentials/{credential}/rotate` | POST | Mint a new token in place of the old one |
+| `/orgs/{org}/ingest-credentials/{credential}/previous-token` | DELETE | End the old token a rotate with `keep_previous` left working |
 | `/ingest/listeners` | list | Which receiver listeners need a token, and how many credentials hold one |
 | `/ingest/listeners/{listener}/close` | POST | Make a listener need a token |
 | `/ingest/listeners/{listener}/open` | POST | Open a closed listener no credential lists |
@@ -281,8 +284,15 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - Your org cannot be deleted or disabled (`409 home_org`). No org may be named `unassigned` or list it among its org IDs (`422`), as it is the tenant of records that name no org while no org is named as yours.
 - `/system/organisation` is your org, the organisation running the deployment, named by the setup wizard. Records that name no org land under its first tenant id, and a `PUT` recompiles the apps to match.
 - A `PUT` to `/system/organisation` names a registered, enabled org (`422 unknown_org` otherwise) with `If-None-Match: *` the first time and `If-Match` after. `GET` answers `409 home_org_unreadable` for a doc it cannot read, which a `PUT` with `If-None-Match: *` replaces, as it does a doc naming an org no longer registered.
-- An ingest credential `PUT` with `If-None-Match: *` mints the bearer token and returns it once. `If-Match` changes `orgs`, `default_org` and `listeners`. A binding the receiver could not hold answers `422 invalid_binding`.
+- An ingest credential `PUT` with `If-None-Match: *` mints the bearer token and returns it once. `If-Match` changes `orgs`, `default_org`, `listeners` and `relay`. A binding the receiver could not hold answers `422 invalid_binding`.
 - An ingest credential with `wec` signs Windows hosts in, so its create returns no `token` and `rotated_at` is null. Every write needs system scope (`403 forbidden`), and a rotate answers `409 no_token`. A write answers `409 wec_certificate_unset` until the deployer names a server certificate, and `409 wec_hosts_taken` where another credential takes the same hosts.
+- An ingest credential with `relay` is a remote site's. Only a caller whose grant covers every org sees or writes one, and anyone else gets `404`. `relay` takes the place of `orgs` and `default_org`, which read back empty. Its `listeners` are `http`, `otlp` or both, and `http` alone where it names none. A delete answers `409 site_forwarded` while another site forwards to it. A source write or delete that would stop a site writing the source answers `409 source_bound`, or `409 setting_refused` to a caller who may not list the credential. A create or change answers `409 relay_unsupported` where the deployed dfe-receiver reads no `relay`.
+- While a dfe-receiver, dfe-loader or transform setting could lose a remote site's records, creating a `relay` credential or adding a listener to one answers `409 relay_delivery_unsafe`, on a dry run too. So does either on Kubernetes before the charts deploy the apps for remote sites. Once one exists, any write or delete of one of their overlays that adds such a setting answers the same, a config `PUT`, a routing sync and a pack plan included. The `detail` names each setting to change ([the list](../data-plane/source-routing.md#settings-that-keep-a-sites-records-safe)). A sync that runs behind another write reports it in `apps_sync_error`, and an action answers `422 invalid_document`.
+- An org delete answers `409 org_bound` while another org's ingest credential binds the org or writes to it, or another org's site forwards to one it owns. The `detail` names the credential only to a caller whose grant covers every org.
+- While an org delete runs, an ingest credential write that depends on the org answers `409 conflict`.
+- Creating, changing, rotating or deleting an ingest credential, or ending its old token, needs `X-DFE-Reauth` on a dry run too: a grant from `POST /auth/reauth` of kind `credential` for its id (`403 reauth_required`). An API key needs none.
+- Changing, rotating or deleting an ingest credential needs write access to every org it covers. Without it the request answers as for an id the caller can't see.
+- A rotate with `keep_previous=true` leaves a `relay` credential's old token working, and `previous_token_live_since` says since when. A second answers `409 previous_token_live` until `DELETE .../previous-token?previous_token_id=<id>`, with the `previous_token_id` the credential reads. An id that isn't the old token answers `404`, so a repeat never ends a later one. A rotate with `keep_previous=true` answers `422` for any other kind of credential.
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won. The exception is a delete that has revoked the token by then.
 - A credential delete revokes the token before it removes the credential, so one that answers `503` leaves the credential there to delete again. A credential another write changes by then is kept without that token and answers `409 conflict`. A rotate gives it a new one.
 - An org disable or delete, and an edit that drops a listener, take the token off the receiver before the record changes. A `503` there leaves the record, so send the request again.

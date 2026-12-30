@@ -28,6 +28,10 @@ from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.metrics import ApiMetrics
 from dfe_engine.api.password_change import refuse_until_password_changed
 from dfe_engine.api.recovery_session import refuse_outside_recovery
+from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError, withheld_refusal
+from dfe_engine.appmgmt.catalogue import DEPLOY_SERVICE_PATH
+from dfe_engine.appmgmt.instances import HELMVARS_CLASS
+from dfe_engine.appmgmt.relay_delivery import RelayDeliveryError
 from dfe_engine.auth import (
     AuthContext,
     AuthorizationError,
@@ -54,19 +58,24 @@ from dfe_engine.auth.jit import (
 )
 from dfe_engine.auth.membership import groups_held_by
 from dfe_engine.auth.models import ORG_ADMIN_ROLE, held_grants, is_platform_role, platform_caller
+from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import REAUTH_HEADER, ReauthKind, grant_allows, grant_target
 from dfe_engine.auth.recovery_tokens import SUBJECT_PREFIX as RECOVERY_SUBJECT_PREFIX
 from dfe_engine.auth.roles import RoleConfig
 from dfe_engine.auth.sessions import SESSION_CLAIM, session_ended
 from dfe_engine.delete_marks import SavedObjectsLeftError
+from dfe_engine.gitcrud import ResourceNotFoundError
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.gitcrud.retention import effective_settings
 from dfe_engine.http_errors import describe_http_error, failure_reference
 from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import org_role_groups_held
-from dfe_engine.orgs.tenancy import Tenancy
+from dfe_engine.orgs.tenancy import Tenancy, without_relays, writes_signed_sites
 from dfe_engine.orgs.tenant_scope import org_tenant_ids, resolve_orgs
 from dfe_engine.secrets import DfeSecrets, build_secret_mirror, build_secrets
 from dfe_engine.settings import DFESettings, is_dev_posture
+from dfe_engine.source.flow import FETCHER_SERVICE
+from dfe_engine.source.site_writes import SourceBoundError
 
 if TYPE_CHECKING:
     from dfe_engine.auth.jwt_authority import JwtAuthority
@@ -1261,6 +1270,103 @@ def held_org_names(request: Request, user: AuthContext, action: str) -> set[str]
     if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
         return None
     return {org.name for org in held_orgs(request, user, action)}
+
+
+def sees_relays(request: Request, user: AuthContext, action: str) -> bool:
+    """Whether *user*'s ``action`` covers every org, as a relay credential's readers need."""
+    return held_org_names(request, user, scopes_dict[action]) is None
+
+
+def source_bound_detail(request: Request, user: AuthContext, exc: SourceBoundError) -> str:
+    """*exc*'s text, naming the sites for a caller who may list them."""
+    if not sees_relays(request, user, "org_read"):
+        return str(exc)
+    named = ", ".join(f"'{site}'" for site in exc.sites)
+    return f"{exc}. Sites that write it: {named}"
+
+
+def without_relay_reason(request: Request, user: AuthContext, exc: Exception) -> str | None:
+    """What replaces *exc*'s text for a caller who may not know a relay credential exists.
+
+    Returns:
+        The replacement, None where *exc* says nothing of one or *user* may know.
+    """
+    if not isinstance(exc, RelayDeliveryError | SourceBoundError | SharedInstanceConflictError):
+        return None
+    if sees_relays(request, user, "org_read"):
+        return None
+    if isinstance(exc, SourceBoundError):
+        return "This change can't be made to the source here"
+    if isinstance(exc, SharedInstanceConflictError):
+        return withheld_refusal(str(exc))
+    if not exc.settings:
+        return "This change can't be made here"
+    return f"{', '.join(exc.settings)} can't be changed like this here"
+
+
+def shown_bindings(request: Request, user: AuthContext, doc: Any) -> Any:
+    """*doc* as *user* reads it, with no remote site they may not list."""
+    return doc if sees_relays(request, user, "org_read") else without_relays(doc)
+
+
+_SITES_REFUSAL = (
+    "dfe-fetcher's signed_files.sites takes system scope: only a caller with org:read over "
+    "every org can write it, or a mapping that holds it"
+)
+_SERVICE_REFUSAL = (
+    "Moving deploy.service to or from dfe-fetcher takes system scope: only a caller with "
+    "org:read over every org can do it"
+)
+
+
+def _is_fetcher_overlay(request: Request, overlay: str) -> bool:
+    """Whether *overlay* is dfe-fetcher's, by its name or by the app it deploys."""
+    if overlay.startswith(f"{FETCHER_SERVICE}-"):
+        return True
+    try:
+        doc = request.app.state.gitcrud.get(HELMVARS_CLASS, overlay)
+    except ResourceNotFoundError:
+        return False
+    return get_path(doc, DEPLOY_SERVICE_PATH) == FETCHER_SERVICE
+
+
+def signed_sites_refusal(
+    request: Request, user: AuthContext, overlay: str, changes: Iterable[tuple[str, Any]]
+) -> str | None:
+    """Why *user* may not write *changes* to *overlay*, None where they may.
+
+    Judged on what is asked for alone, so the answer is the same whatever sites are stored.
+
+    Args:
+        request: The request, for the caller's grants and the deploy repo.
+        user: The caller's auth context.
+        overlay: The values overlay written.
+        changes: Each path written with its value, None for a removal.
+    """
+    if sees_relays(request, user, "org_read"):
+        return None
+    fetcher = _is_fetcher_overlay(request, overlay)
+    for path, value in changes:
+        if writes_signed_sites(path, value, roots=fetcher):
+            return _SITES_REFUSAL
+        if path == "deploy" or f"{path}.".startswith(f"{DEPLOY_SERVICE_PATH}."):
+            written: dict[str, Any] = {}
+            set_path(written, path, value)
+            if fetcher != (get_path(written, DEPLOY_SERVICE_PATH) == FETCHER_SERVICE):
+                return _SERVICE_REFUSAL
+    return None
+
+
+def refuse_signed_sites(
+    request: Request, user: AuthContext, overlay: str, changes: Iterable[tuple[str, Any]]
+) -> None:
+    """Refuse a write :func:`signed_sites_refusal` gives a reason for.
+
+    Raises:
+        ProblemError: 409 ``setting_refused``.
+    """
+    if refusal := signed_sites_refusal(request, user, overlay, changes):
+        raise ProblemError(409, refusal, code="setting_refused")
 
 
 def unheld_orgs(

@@ -331,6 +331,10 @@ class ReviewBranchFile:
 _REVIEW_REF_PREFIX = b"refs/heads/dfe/"
 
 
+type Admit = Callable[[Mapping[str, str | bytes], list[str]], None]
+"""Judges a write's files and removals against the tree they go onto, raising to refuse it."""
+
+
 @dataclass(slots=True)
 class _Batch:
     """The net writes of an open batch, and the subject of each write that changed a file."""
@@ -342,6 +346,7 @@ class _Batch:
     subjects: list[str] = field(default_factory=list)
     # Set by a conditional write, so a push that loses its race raises rather than re-applies.
     expected_head: str | None = None
+    admit: Admit | None = None
 
     def record(self, artifacts: Mapping[str, str | bytes], deletions: list[str]) -> None:
         """Fold one write into the net set: the last write or removal of a path wins."""
@@ -1720,6 +1725,7 @@ class GitopsRepo:
             sorted(batch.deletions),
             batch.commit_message(),
             expected_head=batch.expected_head,
+            admit=batch.admit,
         )
 
     def _has_staged(self) -> bool:
@@ -1804,10 +1810,13 @@ class GitopsRepo:
         message: str,
         deletions: list[str] | None,
         expected_head: str | None = None,
+        admit: Admit | None = None,
     ) -> PublishResult:
         """Stage one write into the open batch, whose commit waits for the block to end."""
         batch = cast("_Batch", self._batch)
         self._require_head(expected_head)
+        self._run_admit(admit, artifacts, deletions)
+        batch.admit = admit or batch.admit
         if expected_head is not None:
             batch.expected_head = expected_head
         changed = self._differs(artifacts, deletions)
@@ -1838,6 +1847,7 @@ class GitopsRepo:
         *,
         create_only: bool = False,
         edits: Collection[str] = (),
+        admit: Admit | None = None,
     ) -> PublishResult:
         """Write artifacts, optionally remove files, commit-if-changed, push-if-set.
 
@@ -1865,6 +1875,10 @@ class GitopsRepo:
         branch for the resource. The push settles two that race, so both must name the
         same ``branch``. ``edits`` names the files such a write may find there.
 
+        ``admit`` is called under the writer lock with the tree on the head the write
+        goes onto, and again before the write is re-applied on a head the remote moved
+        to. It reads without refreshing, and what it raises refuses the write.
+
         Raises:
             GitopsHeadMovedError: The head moved off ``expected_head``.
             GitopsFileExistsError: ``create_only``, and the file is there.
@@ -1880,7 +1894,13 @@ class GitopsRepo:
         with self._write_outcome():
             try:
                 result = self._publish_locked(
-                    artifacts, message, deletions, branch, expected_head, created=created
+                    artifacts,
+                    message,
+                    deletions,
+                    branch,
+                    expected_head,
+                    created=created,
+                    admit=admit,
                 )
                 # A batch's writes are unfinished until the batch lands.
                 if self._batch is None:
@@ -1997,6 +2017,7 @@ class GitopsRepo:
         expected_head: str | None,
         *,
         created: Collection[str],
+        admit: Admit | None = None,
     ) -> PublishResult:
         """The publish body. Caller holds the writer lock."""
         if self._batch is not None:
@@ -2004,7 +2025,9 @@ class GitopsRepo:
                 raise ValueError("a create-only write commits on its own, never in a batch")
             if not branch:
                 with self._lock:
-                    return self._stage_into_batch(artifacts, message, deletions, expected_head)
+                    return self._stage_into_batch(
+                        artifacts, message, deletions, expected_head, admit
+                    )
             self._split_batch()
 
         # The write goes on the remote's head, never on whatever this clone last saw.
@@ -2014,6 +2037,7 @@ class GitopsRepo:
             self._settle_onto(tracked)
             self._require_head(expected_head)
             self._require_absent(created)
+            self._run_admit(admit, artifacts, deletions)
 
             # Capture the base BEFORE staging so PR mode can restore the tracked
             # branch to it after committing. An empty repo has no base to branch from.
@@ -2056,7 +2080,25 @@ class GitopsRepo:
             message,
             expected_head=expected_head,
             created=created,
+            admit=admit,
         )
+
+    def _run_admit(
+        self,
+        admit: Admit | None,
+        artifacts: Mapping[str, str | bytes],
+        deletions: list[str] | None,
+    ) -> None:
+        """Run a write's *admit* over the tree as it is. Caller holds the writer and tree locks."""
+        if admit is None:
+            return
+        depth = getattr(self._reads, "depth", 0)
+        # A read inside it takes no newer head, so it judges the tree the write goes onto.
+        self._reads.depth = depth + 1
+        try:
+            admit(artifacts, list(deletions or []))
+        finally:
+            self._reads.depth = depth
 
     def _require_absent(self, paths: Iterable[str]) -> None:
         """Refuse a create-only write whose file is there, under any case of its name.
@@ -2143,6 +2185,7 @@ class GitopsRepo:
         *,
         expected_head: str | None = None,
         created: Collection[str] = (),
+        admit: Admit | None = None,
     ) -> PublishResult:
         """Push a tracked-branch commit, re-applying the write once if the remote moved.
 
@@ -2176,6 +2219,7 @@ class GitopsRepo:
                     # other, or one rejected over a ref another push held, is made again.
                     self._require_head(expected_head)
                     self._require_absent(created)
+                    self._run_admit(admit, artifacts, deletions)
                     logger.warning(
                         "Gitops push rejected; re-applying the write on the remote head",
                         error=str(beaten),

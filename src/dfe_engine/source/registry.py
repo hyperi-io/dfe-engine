@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +54,11 @@ from dfe_engine.source.models import (
     draft_build_version_to_invalidate,
     engine_registry,
     source_from_write,
+)
+from dfe_engine.source.site_writes import (
+    reads_alike,
+    refuse_added_trouble,
+    refuse_bound_delete,
 )
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
 
@@ -485,6 +491,42 @@ class SourceRegistry:
             raise SourceUnreadableError(source_name, _NOT_YAML)
         return raw
 
+    def _readable_source(self, name: str) -> Source | None:
+        """The stored source *name*, None where none reads."""
+        try:
+            return self.get_source(name)
+        except SourceNotFoundError, SourceUnreadableError:
+            return None
+
+    def refuse_home_change(self, home: str) -> None:
+        """Refuse naming *home* as your org where a site would lose a source by it.
+
+        Raises:
+            SourceBoundError: A source that names no org is written to your org by a site.
+        """
+        tenancy = current_tenancy()
+        if tenancy is None or tenancy.home == home:
+            return
+        written = {
+            source
+            for credential in tenancy.credentials
+            if credential.relay is not None
+            for entry in credential.relay.writes
+            for source in entry.sources
+        }
+        for name in sorted(written):
+            stored = self._readable_source(name)
+            refuse_added_trouble(name, stored, stored, tenancy, home)
+
+    def refuse_bound_deploy(self, source: Source, version_id: str) -> None:
+        """Refuse a deploy of *version_id* where a site would lose *source* by it.
+
+        Raises:
+            SourceBoundError: A site may write the source and not once this version is deployed.
+        """
+        deployed = source.model_copy(update={"deployed_version": version_id})
+        _refuse_cut_off(source.source, source, deployed)
+
     def _stored_sources(self) -> Iterator[tuple[str, Source]]:
         """Every stored source that reads, by stored name. One that doesn't is logged and left out."""
         for name in self._names():
@@ -759,14 +801,18 @@ class SourceRegistry:
         if created_by:
             commit_msg = f"{commit_msg} (by {created_by})"
 
-        dest = self._put_raw(
-            source.source,
-            config_data,
-            created_by=created_by,
-            message=commit_msg,
-            routing=routing,
-            engine_owned=core_reconcile,
-        )
+        with holding_tenancy():
+            # The deploy repo runs its own check, which every writer of it meets.
+            if self._crud is None:
+                _refuse_cut_off(source.source, self._readable_source(source.source), source)
+            dest = self._put_raw(
+                source.source,
+                config_data,
+                created_by=created_by,
+                message=commit_msg,
+                routing=routing,
+                engine_owned=core_reconcile,
+            )
         logger.info(f"Saved source {source.source!r} -> {dest}")
         return source
 
@@ -906,14 +952,21 @@ class SourceRegistry:
             raise SourceCoreResourceError(action="delete", source=source_name)
 
         held = routing if routing is not None else ReviewRouting()
-        deleted = self._delete_raw(
-            source_name,
-            created_by=created_by,
-            message=f"source: delete {source_name}",
-            expect=expect,
-            routing=held,
-            engine_owned=core_reconcile,
-        )
+        with holding_tenancy():
+            if (
+                self._crud is None
+                and (self._sources_directory / f"{source_name}.yaml").exists()
+                and (tenancy := current_tenancy()) is not None
+            ):
+                refuse_bound_delete(source_name, tenancy)
+            deleted = self._delete_raw(
+                source_name,
+                created_by=created_by,
+                message=f"source: delete {source_name}",
+                expect=expect,
+                routing=held,
+                engine_owned=core_reconcile,
+            )
         if not deleted:
             logger.warning(f"Source does not exist: {source_name!r}")
             return
@@ -1428,7 +1481,8 @@ class SourceRegistry:
         routing.apply(app.descriptor, doc, compiled)
         refusal = appconfig.shared_refusal(self._crud, app.descriptor, source.source, doc, settings)
         if refusal:
-            raise SourceValidationError(refusal)
+            logger.warning("source refused", source=source.source, reason=refusal)
+            raise SourceValidationError(appconfig.shown_refusal(refusal))
 
     # -----------------------------------------------------------------
     # Built-in Sources
@@ -1509,10 +1563,57 @@ _tenancy_reader: Callable[[], Any] | None = None
 """Reads the orgs a fetched source's org compiles against, set once the engine holds them."""
 
 
-def read_tenancy_from(reader: Callable[[], Any] | None) -> None:
-    """Set where a source save reads the orgs from, or stop reading them with None."""
-    global _tenancy_reader
+_tenancy_hold: AbstractContextManager[Any] | None = None
+"""The lock every credential write takes, so none lands between a check and its write."""
+
+
+def read_tenancy_from(
+    reader: Callable[[], Any] | None, hold: AbstractContextManager[Any] | None = None
+) -> None:
+    """Set where a source save reads the orgs from, or stop reading them with None.
+
+    *hold* is the credential writes' lock, which a source write is checked and made under.
+    """
+    global _tenancy_reader, _tenancy_hold
     _tenancy_reader = reader
+    _tenancy_hold = hold
+
+
+def holding_tenancy() -> AbstractContextManager[Any]:
+    """The credential writes' lock, or nothing where no engine gave one."""
+    return _tenancy_hold if _tenancy_hold is not None else nullcontext()
+
+
+def _refuse_cut_off(name: str, before: Source | None, after: Source | None) -> None:
+    """Raises: SourceBoundError: A site may write *before* and may not write *after*."""
+    # One that did not read was in no site's reach, and the orgs are read only for a change.
+    if before is None or (after is not None and reads_alike(before, after)):
+        return
+    if (tenancy := current_tenancy()) is not None:
+        refuse_added_trouble(name, before, after, tenancy, tenancy.home)
+
+
+def check_bound_source(crud: GitCrud, name: str, doc: dict[str, Any] | None) -> None:
+    """The deploy repo's check on a source being written, or deleted where *doc* is None.
+
+    Raises:
+        SourceBoundError: A site writes the source and would not be able to after this.
+    """
+    try:
+        stored = SourceRegistry(crud=crud)._get_raw(name)
+    except SourceUnreadableError:
+        stored = None
+    if doc is None:
+        if (tenancy := current_tenancy()) is not None:
+            refuse_bound_delete(name, tenancy)
+        return
+    read: list[Source | None] = []
+    for raw in (stored, {"source": name, **doc}):
+        try:
+            read.append(None if raw is None else _parse_stored(name, raw))
+        except SourceUnreadableError:
+            read.append(None)
+    _refuse_cut_off(name, read[0], read[1])
 
 
 def current_tenancy() -> Any | None:

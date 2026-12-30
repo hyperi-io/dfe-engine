@@ -9,18 +9,18 @@
 """In-memory stand-in for ClickHouseClientWrapper covering RepositoryStore SQL.
 
 Implements exactly what the store issues: the presence read ``ensure_schema``
-makes, the INSERT-with-data path, and the three SELECT shapes (get by key, list a
-namespace, every key of a scope). SELECT honours ReplacingMergeTree(updated_at, is_deleted) FINAL
+makes, the INSERT-with-data path, and the four SELECT shapes (get by key, the
+newest stamp of a key, list a namespace, every key of a scope). SELECT honours ReplacingMergeTree(updated_at, is_deleted) FINAL
 semantics: latest updated_at wins per key (last insert wins on ties, matching
-ClickHouse merge behaviour), tombstones hide the row.
+ClickHouse merge behaviour), tombstones hide the row. The newest stamp is read
+without FINAL, so it counts tombstones.
 
 The store no longer creates its own table -- the engine's schema phase does --
 so the fake is constructed with the tables that phase has already applied.
 """
 
-from __future__ import annotations
-
 import re
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -100,8 +100,18 @@ class FakeRepositoryCH:
         if q_upper.startswith("SELECT"):
             assert isinstance(parameters, dict), "store must bind SELECT parameters"
             self.select_params.append(parameters)
+            if "MAX(UPDATED_AT)" in q_upper:
+                return [(self._newest_stamp(parameters),)]
             return self._select(parameters)
         raise AssertionError(f"unexpected query: {q}")
+
+    def _newest_stamp(self, params: dict[str, Any]) -> datetime:
+        stamps = [
+            row["updated_at"]
+            for row in self.rows
+            if all(row[column] == params[column] for column in _ROW_COLS[:4])
+        ]
+        return max(stamps, default=datetime.fromtimestamp(0, UTC))
 
     # -- FINAL semantics ---------------------------------------
 

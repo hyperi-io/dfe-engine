@@ -42,6 +42,7 @@ from scalo.logger import logger
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
+from dfe_engine.gitops.repo import PublishResult
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.models import Source
 from dfe_engine.source.reader import SourceReader, SourceSnapshot
@@ -55,7 +56,6 @@ DerivedAction = Literal["deploy", "sync", "remove", "forget"]
 
 ENGINE_ACTOR = "dfe-engine"
 
-PARK_SUMMARY = "park authored files"
 UNPARK_SUMMARY = "drop parked files"
 
 
@@ -240,31 +240,51 @@ def reconcile(
         name = change.app.overlay_name
         if change.action == "forget":
             head = drop_parked(gc, change.app, actor, head)
-        elif change.action == "remove":
-            head = keep_parked(gc, change, actor, head)
-            written = gc.delete(
-                instances.HELMVARS_CLASS, name, actor, message=message, base_revision=head
-            )
-            head = written.commit_sha or head
         else:
             try:
-                written = gc.put(
-                    instances.HELMVARS_CLASS,
-                    name,
-                    change.doc or {},
-                    actor,
-                    message=message,
-                    base_revision=head,
-                )
-            except appconfig.SharedInstanceConflictError as exc:
-                # The deploy repo kept the overlay, so the shared container runs as it did.
+                if change.action == "remove":
+                    written = remove(gc, change, actor, message, head)
+                else:
+                    written = gc.put(
+                        instances.HELMVARS_CLASS,
+                        name,
+                        change.doc or {},
+                        actor,
+                        message=message,
+                        base_revision=head,
+                    )
+            except appconfig.OverlayConflictError as exc:
+                # The deploy repo kept the overlay, so the app runs as it did.
                 logger.warning("an app overlay was not written", app=name, reason=str(exc))
                 continue
             head = written.commit_sha or head
-            if change.unpark:
+            if change.unpark and change.action != "remove":
                 head = drop_parked(gc, change.app, actor, head)
         done.append(change.describe())
     return done
+
+
+def remove(
+    gc: GitCrud,
+    change: DerivedChange,
+    actor: str,
+    message: str,
+    base: str | None = None,
+    branch: str = "",
+) -> PublishResult:
+    """Remove the overlay and write or drop its parked copy, in one commit or not at all."""
+    parked = (instances.HELMVARS_CLASS, change.app.parked_name)
+    deletions = [(instances.HELMVARS_CLASS, change.app.overlay_name)]
+    if change.unpark and not change.park:
+        deletions.append(parked)
+    return gc.put_many(
+        [(*parked, change.park)] if change.park else [],
+        actor,
+        message,
+        deletions=deletions,
+        base_revision=base,
+        branch=branch,
+    )
 
 
 def _message(app: AppInstance, summary: str, actor: str) -> str:
@@ -272,30 +292,6 @@ def _message(app: AppInstance, summary: str, actor: str) -> str:
     return build_message(
         CommitContext(ctype="cfg", scope=scope, summary=subject, actor=actor, role="helmvars:write")
     )
-
-
-def keep_parked(
-    gc: GitCrud, change: DerivedChange, actor: str, base: str | None = None
-) -> str | None:
-    """Write the parked copy a removal keeps, or drop a stale one, ahead of the removal itself.
-
-    Committed straight to the tracked branch whatever the overlay write's routing: the
-    copy deploys nothing, and holds only what the overlay already carried.
-
-    Returns:
-        The head it left, *base* where there was nothing to write.
-    """
-    if change.park:
-        written = gc.put(
-            instances.HELMVARS_CLASS,
-            change.app.parked_name,
-            change.park,
-            actor,
-            message=_message(change.app, PARK_SUMMARY, actor),
-            base_revision=base,
-        )
-        return written.commit_sha or base
-    return drop_parked(gc, change.app, actor, base) if change.unpark else base
 
 
 def drop_parked(gc: GitCrud, app: AppInstance, actor: str, base: str | None = None) -> str | None:

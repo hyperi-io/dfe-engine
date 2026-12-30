@@ -39,7 +39,7 @@ source away again. Like the reconcile, neither ever fails the source write.
 import asyncio
 import contextlib
 import functools
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, NamedTuple, NoReturn
@@ -53,6 +53,7 @@ from scalo.api import (
     ListQuery,
     Page,
     ProblemError,
+    filter_by_search,
     list_query,
     paginate,
     scalo_extra,
@@ -62,7 +63,6 @@ from scalo.api import FieldError as ProblemFieldError
 from scalo.concurrency import run_blocking
 from scalo.logger import logger
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import (
     ClickHouseClient,
     CurrentUser,
@@ -78,7 +78,9 @@ from dfe_engine.api.deps import (
     request_tenancy,
     require_action,
     require_own_org_action,
+    source_bound_detail,
     ttl_settings,
+    without_relay_reason,
 )
 from dfe_engine.api.errors import (
     ACCESS_RULES_NOT_APPLIED,
@@ -87,6 +89,7 @@ from dfe_engine.api.errors import (
     hide_backend_text,
     no_schema_error,
     raise_exchange_http,
+    setting_refused,
 )
 from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.review import (
@@ -113,7 +116,7 @@ from dfe_engine.appmgmt import (
     instances,
 )
 from dfe_engine.appmgmt import catalogue as app_catalogue
-from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
+from dfe_engine.appmgmt.appconfig import OverlayConflictError
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -180,6 +183,7 @@ from dfe_engine.source.registry import (
     SourceUnreadableError,
     SourceValidationError,
 )
+from dfe_engine.source.site_writes import SourceBoundError, source_is_readable
 from dfe_engine.source.type_registry import LOW_CARDINALITY, Cardinality, fold_cardinality
 from dfe_engine.transport import SourceTransport
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_parse_scope
@@ -298,6 +302,8 @@ def _failure_code(exc: Exception) -> str:
     Ordered narrowest first: the two conflict errors both subclass
     ``SourceValidationError``.
     """
+    if isinstance(exc, SourceBoundError):
+        return "source_bound"
     if isinstance(exc, _CONFLICTS):
         return "conflict"
     if isinstance(exc, SourceMatchConflictError):
@@ -311,6 +317,17 @@ def _failure_code(exc: Exception) -> str:
     if isinstance(exc, SourceValidationError):
         return "validation_error"
     return "internal_error"
+
+
+def _bound_failure(
+    request: Request, user: AuthContext, name: str, exc: SourceBoundError
+) -> dict[str, str]:
+    """The bulk entry for *name*, with the code and text the single route answers *user*."""
+    error = setting_refused(request, user, exc, event="source write refused")
+    if error is None:
+        told = source_bound_detail(request, user, exc)
+        return {"source": name, "code": _failure_code(exc), "error": told}
+    return {"source": name, "code": str(error.problem.code), "error": str(error)}
 
 
 # -- Response models --
@@ -487,6 +504,13 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
     refuse_unknown_orgs(request, [org for org in named if org])
 
 
+def _refusal_for(request: Request, user: Any, exc: OverlayConflictError) -> str:
+    """Why an overlay was not written, as *user* may be told it."""
+    if without_relay_reason(request, user, exc) is not None:
+        return "an app overlay was not written; the engine log has the reason"
+    return str(exc)
+
+
 @yaml_parse_scope()
 def reconcile_derived_apps(
     request: Request,
@@ -530,6 +554,7 @@ def reconcile_derived_apps(
     hints: list[str] = []
     pushed: list[str] = []
     unrendered: list[str] = []
+    refused: list[str] = []
     try:
         # Read before the plan, so an overlay changed since then answers a conflict.
         head = gc.head_revision()
@@ -549,44 +574,54 @@ def reconcile_derived_apps(
                 head = derived.drop_parked(gc, change.app, user.user_id, head)
                 done.append(change.describe())
                 continue
-            if change.action == "remove":
-                head = derived.keep_parked(gc, change, user.user_id, head)
-                written = remove_overlay(
-                    request,
-                    user,
-                    change.app,
-                    if_match=head,
-                    render=False,
-                    follows_review=follows_review,
+            try:
+                if change.action == "remove":
+                    written = remove_overlay(
+                        request,
+                        user,
+                        change.app,
+                        if_match=head,
+                        render=False,
+                        follows_review=follows_review,
+                        derived_change=change,
+                    )
+                else:
+                    # No _enforce: compiled from the sources on main, so it commits to main.
+                    written = commit_overlay(
+                        request,
+                        user,
+                        change.app,
+                        change.doc or {},
+                        summary=change.summary,
+                        if_match=head,
+                        render=False,
+                        follows_review=follows_review,
+                    )
+                    if written.changed and not written.review_required:
+                        pushed.append(change.app.overlay_name)
+                if not written.review_required:
+                    head = written.commit_sha or head
+                    # A restore held for review keeps its parked copy until the overlay lands.
+                    if change.unpark and change.action != "remove":
+                        head = derived.drop_parked(gc, change.app, user.user_id, head)
+            except OverlayConflictError as exc:
+                # The deploy repo kept the overlay, so that app runs as it did.
+                logger.warning(
+                    "an app overlay was not written",
+                    app=change.app.overlay_name,
+                    reason=str(exc),
                 )
-            else:
-                # No _enforce: compiled from the sources on main, so it commits to main.
-                written = commit_overlay(
-                    request,
-                    user,
-                    change.app,
-                    change.doc or {},
-                    summary=change.summary,
-                    if_match=head,
-                    render=False,
-                    follows_review=follows_review,
-                )
-                if written.changed and not written.review_required:
-                    pushed.append(change.app.overlay_name)
-            if not written.review_required:
-                head = written.commit_sha or head
-                # A restore held for review keeps its parked copy until the overlay lands.
-                if change.unpark and change.action != "remove":
-                    head = derived.drop_parked(gc, change.app, user.user_id, head)
+                refused.append(_refusal_for(request, user, exc))
+                continue
             done.append(change.describe())
-    except (ProblemError, SharedInstanceConflictError, ConcurrencyConflictError) as exc:
+    except (ProblemError, OverlayConflictError, ConcurrencyConflictError) as exc:
         logger.warning("apps not reconciled with the sources", error=str(exc))
         # The writes that did land still need their refresh and their config rendered.
         refresh_pushed(settings, pushed)
         hints += appconfig.render_and_report(gc, settings, unrendered)
         return AppsSync(
             changes=done,
-            error="; ".join([str(exc), *unrendered]),
+            error="; ".join([*refused, str(exc), *unrendered]),
             restart_required=_one_per_app(hints),
             bearer_current=bearer_current,
         )
@@ -601,7 +636,7 @@ def reconcile_derived_apps(
         hints += appconfig.render_and_report(gc, settings, unrendered)
         return AppsSync(
             changes=done,
-            error="; ".join([error, *unrendered]),
+            error="; ".join([*refused, error, *unrendered]),
             restart_required=_one_per_app(hints),
             bearer_current=bearer_current,
         )
@@ -612,7 +647,7 @@ def reconcile_derived_apps(
     removed, pending = sweep_stranded_topics(registry, settings, transforms, actor=user.user_id)
     return AppsSync(
         changes=done,
-        error="; ".join(unrendered) or None,
+        error="; ".join([*dict.fromkeys(refused), *unrendered]) or None,
         restart_required=_one_per_app(hints),
         topics_removed=removed,
         topics_pending_removal=pending,
@@ -1395,7 +1430,7 @@ def list_sources(
     if enabled is False:
         raw_sources = [s for s in raw_sources if not s.get("enabled", True)]
 
-    raw_sources = apply_search(raw_sources, query.search, _SEARCH_FIELDS)
+    raw_sources = filter_by_search(raw_sources, query)
     raw_sources = sort_by_order(raw_sources, query.order_by)
     raw_sources = _pin_landing_source_first(raw_sources)
 
@@ -1409,19 +1444,6 @@ def held_source_orgs(request: Request, user: AuthContext) -> set[str] | None:
     See :func:`~dfe_engine.api.deps.held_org_names`.
     """
     return held_org_names(request, user, scopes_dict["source_read"])
-
-
-def source_is_readable(
-    fetcher_orgs: Collection[str], held: set[str] | None, external_orgs: Collection[str] = ()
-) -> bool:
-    """Whether a source is readable by a caller held to ``held`` (None reads every org).
-
-    A source definition is shared by every org, so only one that names an org belongs to
-    an org: a fetcher source, and one with an external pipeline bound to an org. Its reads
-    return every version, so the caller holds the org of each version's fetcher. A fetcher
-    naming none belongs to no org (an empty name), so only a caller reading every org reads it.
-    """
-    return held is None or held.issuperset([*fetcher_orgs, *external_orgs])
 
 
 def source_model_is_readable(source: Source, held: set[str] | None) -> bool:
@@ -3133,6 +3155,14 @@ async def _run_source_deploy_task(
     "/{name}/deploy",
     response_model=SchemaDeployResult,
     responses={
+        409: {
+            "description": (
+                "The source is engine-owned and can't be deployed (code conflict), or a "
+                "site writes the source and couldn't once this version is deployed "
+                "(code source_bound, or setting_refused to a caller who may not list every site), "
+                "which a dry run answers too"
+            ),
+        },
         502: {
             "description": (
                 "A backing service refused the deploy: ClickHouse rejected the DDL, or "
@@ -3420,6 +3450,7 @@ def _apply_source_schema(
     # it before any DDL or topic lands for a deploy that could never be recorded.
     if not dry_run and registry.is_core(name):
         _raise_save_validation_http(SourceCoreResourceError(action="deploy", source=name))
+    registry.refuse_bound_deploy(source, version_id)
 
     # A deploy reaches ClickHouse before the build, so the platform is probed on the
     # server the DDL lands on. A dry run only reads ClickHouse, and takes the
@@ -3741,7 +3772,9 @@ def export_source(
             "description": (
                 "Receiver match duplicates another enabled source (code match_conflict), "
                 "an alias is another source's under the same profile (code alias_conflict), "
-                "or the source is engine-owned and no write path may change it (code conflict)"
+                "the source is engine-owned and no write path may change it (code conflict), "
+                "or a site writes the source and couldn't after this change (code source_bound, "
+                "or setting_refused to a caller who may not list every site)"
             ),
         },
         **_INVALID_RULE,
@@ -3812,8 +3845,10 @@ def update_source(
         409: {
             "description": (
                 "Enabling would duplicate another enabled source's receiver match (code "
-                "match_conflict) or alias (code alias_conflict), or the source is "
-                "engine-owned and no write path may change it (code conflict)"
+                "match_conflict) or alias (code alias_conflict), the source is "
+                "engine-owned and no write path may change it (code conflict), or the "
+                "write would stop a site writing the source (code source_bound, "
+                "or setting_refused to a caller who may not list every site)"
             ),
         },
         **_INVALID_RULE,
@@ -3873,7 +3908,11 @@ def patch_source_enabled(
     response_model=SourceDeleteResponse,
     responses={
         409: {
-            "description": "The source is engine-owned and no write path may delete it",
+            "description": (
+                "The source is engine-owned and no write path may delete it (code conflict), "
+                "or a site writes the source (code source_bound, "
+                "or setting_refused to a caller who may not list every site)"
+            ),
         },
     },
     dependencies=[Depends(require_action(scopes_dict["source_delete"]))],
@@ -3993,6 +4032,10 @@ async def bulk_action(
     (poll ``GET /operations/{operation}``). Refused names land in ``failed``.
     Each action needs the permission its single call needs.
 
+    Where the action would stop a site writing a source, that source comes back in
+    ``failed[]`` with the code ``source_bound``, or ``setting_refused`` for a caller who may
+    not list every site.
+
     An action that applies immediately reports the one reconcile it ends with, as
     a single-source write does.
     """
@@ -4008,13 +4051,23 @@ async def bulk_action(
 
     if body.action == "deploy":
         response.status_code = 202
-        submitted = _submit_bulk_deploys(body, user, registry, settings, request)
+        bound = await run_blocking(functools.partial(_bound_deploys, body, registry))
+        submitted = _submit_bulk_deploys(body, user, registry, settings, request, bound)
         set_review_headers(response, review_required=submitted.review_required, pr_url=None)
         return submitted
 
     routing = ReviewRouting()
     succeeded, failed, deleted, held = await run_blocking(
-        functools.partial(_apply_bulk, body, action_to_state, user, registry, settings, routing)
+        functools.partial(
+            _apply_bulk,
+            body,
+            action_to_state,
+            user,
+            registry,
+            settings,
+            routing,
+            functools.partial(_bound_failure, request, user),
+        )
     )
     set_review_headers(
         response, review_required=routing.review_required, pr_url=routing.first_pr_url
@@ -4030,7 +4083,16 @@ async def bulk_action(
         for source in deleted:
             # One pass per source: the delete is already done, and a broker that
             # cannot be reached must not cost the next source its cleanup.
-            await asyncio.to_thread(_remove_source_topics, source, settings)
+            topics_removed, topics_failed = await asyncio.to_thread(
+                _remove_source_topics, source, settings
+            )
+            audit_resource_change(
+                user.user_id,
+                "source",
+                source.source,
+                "deleted",
+                details={"topics_removed": topics_removed, "topics_failed": topics_failed},
+            )
         if body.action == "delete":
             await _finish_deletes(request, registry, settings, succeeded)
         apps = await run_blocking(
@@ -4048,14 +4110,32 @@ async def bulk_action(
     )
 
 
+def _bound_deploys(
+    body: BulkActionRequest, registry: Any
+) -> dict[tuple[str, str | None], SourceBoundError]:
+    """Each source and version of *body* whose deploy would stop a site writing the source."""
+    bound: dict[tuple[str, str | None], SourceBoundError] = {}
+    for item in body.sources:
+        try:
+            registry.refuse_bound_deploy(
+                *_resolve_source_version(registry, item.source, item.version, default_current=True)
+            )
+        except SourceBoundError as exc:
+            bound[item.source, item.version] = exc
+        except Exception:  # fails again in the source's own task, which reports why
+            continue
+    return bound
+
+
 def _submit_bulk_deploys(
     body: BulkActionRequest,
     user: Any,
     registry: Any,
     settings: Any,
     request: Request,
+    bound: Mapping[tuple[str, str | None], SourceBoundError],
 ) -> BulkActionResponse:
-    """Pre-check and submit one ``source:deploy`` task per accepted source."""
+    """Submit one ``source:deploy`` task per source that is there and not *bound*."""
     manager = request.app.state.task_manager
     deployments: list[BulkDeployTask] = []
     failed: list[dict[str, str]] = []
@@ -4092,6 +4172,10 @@ def _submit_bulk_deploys(
                     }
                 )
                 continue
+
+        if refused := bound.get((item.source, item.version)):
+            failed.append(_bound_failure(request, user, item.source, refused))
+            continue
 
         # A source this can't resolve fails in its own task, which reports why.
         with contextlib.suppress(ProblemError):
@@ -4146,6 +4230,7 @@ def _apply_bulk(
     registry: Any,
     settings: Any,
     routing: ReviewRouting,
+    bound_failure: Callable[[str, SourceBoundError], dict[str, str]],
 ) -> tuple[list[str], list[dict[str, str]], list[Source], list[str]]:
     """Apply a bulk action source by source.
 
@@ -4178,6 +4263,8 @@ def _apply_bulk(
                 held.append(name)
                 continue
             succeeded.append(name)
+        except SourceBoundError as e:
+            failed.append(bound_failure(name, e))
         except Exception as e:
             code = _failure_code(e)
             # A refusal the registry composed is the caller's to read. Anything else may be

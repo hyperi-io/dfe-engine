@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from dfe_engine.api.settings_check import check_settings
 from dfe_engine.bootstrap import SEED_MARKER_NAME, _seed_stamp, ensure_storage
 from dfe_engine.settings import DFESettings, SchemasSettings
 
@@ -102,6 +103,30 @@ class TestEnsureStorage:
             assert inherited_header_version() == "1.0.4"
         finally:
             inherited_header_version.cache_clear()
+
+    def test_the_settings_check_knows_a_standard_the_next_start_seeds(
+        self, monkeypatch, config_dir, schemas_dir, seed_dir
+    ):
+        def ship(root: Path, standard: str) -> None:
+            maps = root / "registries" / "field-maps" / standard
+            maps.mkdir(parents=True)
+            (maps / "default.yaml").write_text("fields: {}\n")
+
+        ship(schemas_dir, "older")
+        (schemas_dir / SEED_MARKER_NAME).write_text("dfe-engine 0.0.1\n")
+        ship(seed_dir, "newer")
+        monkeypatch.setenv("DFE_ENGINE_SCHEMAS_DIR", str(schemas_dir))
+        settings = make_settings(config_dir=config_dir, schemas_dir=schemas_dir)
+
+        settings.fieldmap.default_standard = "newer"
+        check_settings(settings)
+        assert not (schemas_dir / "top.yaml").exists()
+        ensure_storage(settings=settings)
+        check_settings(settings)
+
+        settings.fieldmap.default_standard = "nosuch"
+        with pytest.raises(ValueError, match="Known: newer, older"):
+            check_settings(settings)
 
     def test_marker_records_the_seeding_version(self, config_dir, schemas_dir, seed_dir):
         ensure_storage(settings=make_settings(config_dir=config_dir, schemas_dir=schemas_dir))

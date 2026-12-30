@@ -19,7 +19,7 @@ Storage model (the table spec lives in
 - The etag is the row's ``updated_at`` rendered as an opaque string.
   Timestamps are truncated to millisecond precision client-side so the
   etag survives the DateTime64(3) round-trip, and each write stamps at least
-  1 ms past the row it replaces, so no two writes share an etag.
+  1 ms past the row it replaces, a tombstone included, so no two writes share an etag.
 - An ``If-Match`` write is checked twice: before it is written, and after a
   settle window, when the writer whose row is the one stored wins and every
   other writer of that etag gets :class:`ConflictError`. Two writers that both
@@ -74,6 +74,14 @@ WHERE scope = %(scope)s AND scope_id = %(scope_id)s
   AND is_deleted = 0\
 """
 
+# FINAL drops a tombstone, so this reads every stored row. No row gives the epoch.
+_NEWEST_SQL = """\
+SELECT max(updated_at)
+FROM {db}.repository
+WHERE scope = %(scope)s AND scope_id = %(scope_id)s
+  AND namespace = %(namespace)s AND key = %(key)s\
+"""
+
 # SHORTCUT: a writer stalled past this window between its check and its insert still wins
 # alongside another. Upgrade to a per-key lock if the store sees concurrent editing (#1046).
 _SETTLE_SECONDS = 0.25
@@ -118,15 +126,11 @@ def _now_ms() -> datetime:
     return now.replace(microsecond=(now.microsecond // 1000) * 1000)
 
 
-def _stamp_after(current: dict[str, Any] | None) -> datetime:
+def _stamp_after(previous: datetime) -> datetime:
     """Now, or 1 ms past the stored row's stamp when the clock has not moved past it."""
-    now = _now_ms()
-    if current is None:
-        return now
-    previous = current["updated_at"]
     if previous.tzinfo is None:
         previous = previous.replace(tzinfo=UTC)
-    return max(now, previous + timedelta(milliseconds=1))
+    return max(_now_ms(), previous + timedelta(milliseconds=1))
 
 
 def _etag(updated_at: datetime) -> str:
@@ -219,6 +223,21 @@ class RepositoryStore:
             "etag": _etag(updated_at),
         }
 
+    def _newest_stamp(self, scope: str, scope_id: str, namespace: str, key: str) -> datetime:
+        """Return the newest stamp stored for a key, tombstones included."""
+        # Not injectable: only the deployment-config database name is formatted in, and every value is bound.
+        # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        rows = self._client.execute(
+            _NEWEST_SQL.format(db=self._db),
+            parameters={
+                "scope": scope,
+                "scope_id": scope_id,
+                "namespace": namespace,
+                "key": key,
+            },
+        )
+        return rows[0][0]
+
     def put(
         self,
         scope: str,
@@ -244,7 +263,11 @@ class RepositoryStore:
                     f"If-Match '{if_match}' does not match stored etag",
                     current_etag=current_etag,
                 )
-        updated_at = _stamp_after(current)
+        updated_at = _stamp_after(
+            current["updated_at"]
+            if current
+            else self._newest_stamp(scope, scope_id, namespace, key)
+        )
         # Not injectable: only the deployment-config database name is formatted in, and the row is insert data.
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         self._client.execute(
@@ -304,7 +327,21 @@ class RepositoryStore:
         # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         self._client.execute(
             _INSERT_SQL.format(db=self._db),
-            [(scope, scope_id, namespace, key, "", b"", 0, "", _now_ms(), 1)],
+            # Past the stored row's stamp, so the tombstone is the one that wins.
+            [
+                (
+                    scope,
+                    scope_id,
+                    namespace,
+                    key,
+                    "",
+                    b"",
+                    0,
+                    "",
+                    _stamp_after(current["updated_at"]),
+                    1,
+                )
+            ],
         )
         return True
 
@@ -330,7 +367,7 @@ class RepositoryStore:
                 0,
                 updated_by,
                 # Past the stored row's stamp, so the tombstone is the one that wins.
-                _stamp_after({"updated_at": updated_at}),
+                _stamp_after(updated_at),
                 1,
             )
             for namespace, key, updated_at in rows

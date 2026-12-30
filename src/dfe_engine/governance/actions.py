@@ -31,7 +31,7 @@ from pydantic import ValidationError
 from scalo.logger import logger
 
 from dfe_engine.appmgmt import contract, instances
-from dfe_engine.appmgmt.appconfig import SharedInstanceConflictError
+from dfe_engine.appmgmt.appconfig import OverlayConflictError
 from dfe_engine.appmgmt.catalogue import AppDescriptor
 from dfe_engine.appmgmt.scaling import keda_by_default
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError, del_path, get_path, set_path
@@ -42,7 +42,9 @@ from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
 from dfe_engine.hunts.validator import HuntValidator
+from dfe_engine.orgs.tenancy import writes_signed_sites
 from dfe_engine.packs.record import RECORD_CLASS
+from dfe_engine.source.site_writes import SourceBoundError
 
 from .models import UNSET, ActionDef, VarChange, is_unset, param_ref
 from .policies import PolicyStore, ProtectedVarError
@@ -72,7 +74,7 @@ type ChangeGuard = Callable[[str, str, str, dict], str | None]
 Returns why invoke would refuse that change, or None where it would not.
 """
 
-type Told = Callable[[str, str, str], str | None]
+type Told = Callable[[str, str, str | Exception], str | None]
 """Takes a class, a resource and why a change there is refused.
 
 Returns what the caller is told of it, or None to say nothing.
@@ -148,8 +150,10 @@ def _substitute(value: Any, resolved: dict[str, Any]) -> Any:
     return mapping[pvalue] if mapping is not None else pvalue
 
 
-def _branches(action: ActionDef, value: Any) -> list[tuple[str, Any]]:
-    """Each value a param reference can land, labelled as validate reports it. None for a literal.
+def _branches(action: ActionDef, value: Any) -> list[tuple[str, Any, Any]]:
+    """Each value a param reference can land, as (label, param value, landed value).
+
+    A literal has none.
 
     An enum map yields each mapped value and a bare enum each of its values. A bare
     number yields its two bounds, because every refusal of a number shows at one: a
@@ -162,12 +166,30 @@ def _branches(action: ActionDef, value: Any) -> list[tuple[str, Any]]:
         return []
     pname, mapping = ref
     if mapping is not None:
-        return [(f"map branch {key!r}", mapped) for key, mapped in mapping.items()]
+        return [(f"map branch {key!r}", key, mapped) for key, mapped in mapping.items()]
     spec = action.params[pname]
     if spec.type == "enum":
-        return [(f"param {pname!r} = {v!r}", v) for v in spec.values or []]
+        return [(f"param {pname!r} = {v!r}", v, v) for v in spec.values or []]
     ends = [int(b) if spec.type == "int" else b for b in (spec.min, spec.max) if b is not None]
-    return [(f"param {pname!r} = {end!r}", end) for end in ends]
+    return [(f"param {pname!r} = {end!r}", end, end) for end in ends]
+
+
+def landed_values(action: ActionDef, value: Any) -> list[Any]:
+    """Each value a change of ``action`` holding ``value`` can land."""
+    return [landed for _, _, landed in _branches(action, value)] or [value]
+
+
+def _landed_together(action: ActionDef, change: VarChange, choice: Any, landed: dict) -> dict:
+    """``landed`` with ``choice`` in every change of that document taking ``change``'s param."""
+    branch = copy.deepcopy(landed)
+    mine = param_ref(change.value)
+    for other in action.changes:
+        if (other.cls, other.name) != (change.cls, change.name):
+            continue
+        ref = param_ref(other.value)
+        if mine is not None and ref is not None and ref[0] == mine[0]:
+            _apply(branch, other.path, choice if ref[1] is None else ref[1][choice])
+    return branch
 
 
 def _apply(doc: dict, path: str, value: Any) -> None:
@@ -231,8 +253,31 @@ def _mask_param(doc: dict, pname: str) -> None:
             }
 
 
-def _whole_reason(_cls: str, _name: str, reason: str) -> str:
-    return reason
+def _without_site_changes(doc: dict) -> dict:
+    """*doc* with each change that sets dfe-fetcher's ``signed_files.sites`` masked."""
+    try:
+        action = ActionDef.model_validate(doc)
+    except ValidationError:
+        # No change can be judged in a definition that does not load.
+        return {**doc, "changes": contract.REDACTED, "params": contract.REDACTED}
+    shown = copy.deepcopy(doc)
+    params: set[str] = set()
+    for i, change in enumerate(action.changes):
+        if change.cls != instances.HELMVARS_CLASS:
+            continue
+        landed = landed_values(action, change.value)
+        if not any(writes_signed_sites(change.path, value, roots=False) for value in landed):
+            continue
+        shown["changes"][i] |= {"path": contract.REDACTED, "value": contract.REDACTED}
+        if (ref := param_ref(change.value)) is not None:
+            params.add(ref[0])
+    for pname in params:
+        _mask_param(shown, pname)
+    return shown
+
+
+def _whole_reason(_cls: str, _name: str, reason: str | Exception) -> str:
+    return str(reason)
 
 
 def _report(errors: list[str], where: str, reason: str | None) -> None:
@@ -296,9 +341,10 @@ class ActionStore:
         """The stored definition as written, credentials included: for invoking it."""
         return ActionDef.model_validate(self._crud.get(ACTION_CLASS, name))
 
-    def get_shown(self, name: str) -> ActionDef:
-        """The stored definition for a reader, any credential it carries masked."""
-        return ActionDef.model_validate(self.shown_doc(name, self._crud.get(ACTION_CLASS, name)))
+    def get_shown(self, name: str, *, sites: bool) -> ActionDef:
+        """The stored definition for a reader, masked as :meth:`shown_doc` masks it."""
+        doc = self._crud.get(ACTION_CLASS, name)
+        return ActionDef.model_validate(self.shown_doc(name, doc, sites=sites))
 
     @staticmethod
     def _new_document(cls: str, name: str) -> dict:
@@ -387,7 +433,19 @@ class ActionStore:
             if refusal is not None:
                 raise ActionForbiddenError(f"{change.cls}/{change.name}:{change.path}: {refusal}")
 
-    def shown_doc(self, name: str, doc: dict) -> dict:
+    def shown_doc(self, name: str, doc: dict, *, sites: bool) -> dict:
+        """A stored definition as a reader sees it, its credentials masked.
+
+        Args:
+            name: The action.
+            doc: Its stored definition.
+            sites: Whether the reader may know of dfe-fetcher's ``signed_files.sites``. Where
+                False, each change that sets them has its path and value masked.
+        """
+        shown = self._without_credentials(name, doc)
+        return shown if sites else _without_site_changes(shown)
+
+    def _without_credentials(self, name: str, doc: dict) -> dict:
         """A stored definition with every credential it carries masked.
 
         A definition stored before credentials were refused still invokes with
@@ -576,16 +634,17 @@ class ActionStore:
                 _report(errors, f"{cls}/{name}", reason)
         return docs, diff, errors
 
-    def _document_refusal(self, cls: str, name: str, doc: dict) -> str | None:
+    def _document_refusal(self, cls: str, name: str, doc: dict) -> str | Exception | None:
         """Why ``doc`` would be refused at write, or None.
 
         The hunts API's checks for a hunt or a rule, and the class's own write check
-        for any class, such as a null an app's parser refuses in an instance overlay.
+        for any class, such as a null an app's parser refuses in an instance overlay. That
+        check's own error is returned, for ``told`` to word by its type.
         """
         try:
             self._crud.check(cls, name, doc)
-        except (contract.RefusedConfigError, SharedInstanceConflictError) as exc:
-            return str(exc)
+        except (contract.RefusedConfigError, OverlayConflictError, SourceBoundError) as exc:
+            return exc
         try:
             if cls == HUNT_CLASS:
                 checkpoint = doc.get("checkpoint_timestamp_field") or TIMESTAMP_FIELD
@@ -672,15 +731,16 @@ class ActionStore:
             default = keda_by_default(ch.cls, ch.name)
             shown = {str(v) for v in added_violations(stored, landed, keda_by_default=default)}
             landed_document = self._document_refusal(ch.cls, ch.name, landed)
-            for label, branch_value in branches:
+            for label, choice, branch_value in branches:
                 branch = copy.deepcopy(landed)
                 _apply(branch, ch.path, branch_value)
                 for violation in added_violations(stored, branch, keda_by_default=default):
                     if str(violation) not in shown:
                         reason = told(ch.cls, ch.name, str(violation))
                         _report(errors, f"{where}: {label}", reason)
-                branch_document = self._document_refusal(ch.cls, ch.name, branch)
-                if branch_document is not None and branch_document != landed_document:
+                together = _landed_together(action, ch, choice, landed)
+                branch_document = self._document_refusal(ch.cls, ch.name, together)
+                if branch_document is not None and str(branch_document) != str(landed_document):
                     reason = told(ch.cls, ch.name, branch_document)
                     _report(errors, f"{where}: {label}", reason)
                 if guard is None:

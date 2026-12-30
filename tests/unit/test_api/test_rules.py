@@ -189,12 +189,10 @@ class TestRulesListAndDetail:
         assert data["total_size"] == 1
         assert data["items"][0]["name"] == rule_name
 
-        miss = client.get(
-            "/api/v1/rules",
-            params={"search": "nonexistent"},
-            headers=admin_headers,
-        )
-        assert miss.json()["total_size"] == 0
+        # "none" is what a field with no value would read as, and the rule has no hunt.
+        for term in ("nonexistent", "none"):
+            miss = client.get("/api/v1/rules", params={"search": term}, headers=admin_headers)
+            assert miss.json()["total_size"] == 0
 
     def test_get_rule_detail(self, client, admin_headers):
         create = client.post(

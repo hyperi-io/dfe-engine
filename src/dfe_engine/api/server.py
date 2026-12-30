@@ -7,7 +7,9 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The uvicorn server ``dfe-engine run`` serves on."""
 
+import signal
 import ssl
+import sys
 from collections.abc import Callable
 from types import FrameType
 from typing import Any, override
@@ -19,6 +21,14 @@ from dfe_engine.settings import ApiTlsSettings
 from dfe_engine.startup_stop import exit_if_stopped, main_thread_waiting, record_stop
 
 type SslContextFactory = Callable[[uvicorn.Config, Callable[[], ssl.SSLContext]], ssl.SSLContext]
+
+
+def exit_on_sigterm() -> None:
+    """Make SIGTERM end the process through Python's exit, which runs the exit flushes.
+
+    uvicorn raises the signal again once it has shut down, under the action set before it started.
+    """
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
 
 def server_config(
@@ -65,27 +75,40 @@ def server_config(
 
 
 def _tls_context_factory(tls: ApiTlsSettings, metrics: Any | None) -> SslContextFactory | None:
-    """Return uvicorn's ``ssl_context_factory`` for ``tls``, or None when it names no certificate.
+    """Return uvicorn's ``ssl_context_factory`` for ``tls``, or None when it names no certificate."""
+    if not tls.enabled:
+        return None
+
+    def build(_config: uvicorn.Config, default: Callable[[], ssl.SSLContext]) -> ssl.SSLContext:
+        return api_ssl_context(tls, metrics) or default()
+
+    return build
+
+
+def api_ssl_context(tls: ApiTlsSettings, metrics: Any | None = None) -> ssl.SSLContext | None:
+    """Load the API listener's TLS context, or None when ``tls`` names no certificate.
 
     The context is scalo's server context on the settings' profile, so the listener
     offers that profile's TLS versions, suites and groups and nothing else.
+
+    Args:
+        tls: The listener's TLS settings.
+        metrics: The scalo ``MetricsManager`` that holds the certificate's expiry and reloads.
+
+    Raises:
+        OSError: A certificate, key or CA file can't be read or doesn't load.
     """
-    cert_file, key_file = tls.cert_file, tls.key_file
-    if not (cert_file and key_file):
+    if not (tls.cert_file and tls.key_file):
         return None
-
-    def build(_config: uvicorn.Config, _default: Callable[[], ssl.SSLContext]) -> ssl.SSLContext:
-        return server_ssl_context(
-            tls.profile,
-            cert_file=cert_file,
-            key_file=key_file,
-            ca_files=tls.ca_files,
-            client_auth=tls.client_auth,
-            connection="api",
-            metrics=metrics,
-        )
-
-    return build
+    return server_ssl_context(
+        tls.profile,
+        cert_file=tls.cert_file,
+        key_file=tls.key_file,
+        ca_files=tls.ca_files,
+        client_auth=tls.client_auth,
+        connection="api",
+        metrics=metrics,
+    )
 
 
 class DaemonServer(uvicorn.Server):

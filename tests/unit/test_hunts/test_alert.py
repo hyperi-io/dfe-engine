@@ -381,6 +381,12 @@ class TestSend:
             pytest.param(["json://10.0.0.5:8080/hook"], 1, id="private-network-webhook"),
             pytest.param(["slack://T00000000/B00000000/X0000000000000000000000/"], 1, id="slack"),
             pytest.param(
+                ["tgram://123456789%3Aabcdefghijklmnopqrstuvwxyzabcdefghi/12315544/"],
+                1,
+                id="telegram",
+            ),
+            pytest.param(["json://["], 0, id="not-a-url"),
+            pytest.param(
                 ["json://169.254.169.254/x", "jsons://hooks.example.test/x"],
                 1,
                 id="refused-channel-keeps-the-rest",

@@ -131,7 +131,8 @@ The pages on tables, columns and standard field names.
 | [Schema classes](schema-classes.md) | Engine classes for the schema system |
 | [Schema sync](schema-sync.md) | The engine to loader runtime schema contract |
 | [Field mapping](field-mapping.md) | Standards translation layer (Sigma, ECS, CIM views) |
-| [Rule feeds and rule groups](sigma.md) | Feeds, Sigma rules and the query cost leaderboard |
+| [Rule feeds and rule groups](sigma.md) | Feeds, rule groups, trials and generated hunts |
+| [How a Sigma rule reads a source](sigma-rules.md) | Which sources take a rule and how it reads them |
 | [Expressions](expressions-cel.md) | [CEL](https://cel.dev/) profile, classifier tiers, SQL transpile |
 
 ### Query and hunts

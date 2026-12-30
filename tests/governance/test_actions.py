@@ -506,7 +506,6 @@ def test_invoke_protected_allowed_with_override(store, crud):
 
 def test_an_action_leaving_a_null_the_app_refuses_commits_nothing(monkeypatch, tmp_path):
     monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(CONTRACT_FIXTURES))
-    contract.reload_contracts()
     crud = GitCrud(GitopsRepo(local_path=str(tmp_path / "deploy"), push=False), default_registry())
     overlay = "dfe-loader-default-values"
     deploy = {"service": "dfe-loader", "instance": "default"}
@@ -534,4 +533,3 @@ def test_an_action_leaving_a_null_the_app_refuses_commits_nothing(monkeypatch, t
             store.invoke("clear-db", actor="bob", dry_run=dry_run)
 
     assert crud.head_revision() == before
-    contract.reload_contracts()

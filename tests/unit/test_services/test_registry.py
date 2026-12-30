@@ -116,6 +116,21 @@ class TestSaveConfig:
         finally:
             reg.close()
 
+    def test_a_read_during_a_save_still_finds_the_config(self, registry, monkeypatch):
+        registry.save_config("receiver", {"kafka": {"brokers": ["old:9092"]}})
+        store = registry._store
+        listed, seen = store._table_files, []
+
+        def read_while_the_files_are_listed():
+            seen.append(store.get("receiver-default"))
+            return listed()
+
+        monkeypatch.setattr(store, "_table_files", read_while_the_files_are_listed)
+        registry.save_config("receiver", {"kafka": {"brokers": ["new:9092"]}})
+
+        assert seen == [{"kafka": {"brokers": ["old:9092"]}}]
+        assert registry.get_config("receiver")["kafka"]["brokers"] == ["new:9092"]
+
     def test_a_save_for_a_service_no_app_has_is_refused(self, tmp_path):
         svc_dir = tmp_path / "svc_unknown"
         svc_dir.mkdir()
@@ -291,11 +306,7 @@ class TestValidate:
         from dfe_engine.appmgmt import contract
 
         monkeypatch.setenv(contract.CONTRACT_DIR_ENV, "/nonexistent/contract")
-        contract.reload_contracts()
-        try:
-            result = registry.validate("receiver", {"this_field": "does_not_match_schema"})
-        finally:
-            contract.reload_contracts()
+        result = registry.validate("receiver", {"this_field": "does_not_match_schema"})
         assert result.valid
         assert "no config contract is mounted for dfe-receiver" in result.warnings[0]
 

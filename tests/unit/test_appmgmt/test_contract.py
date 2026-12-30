@@ -15,6 +15,7 @@ as a plausible-looking list nobody checks.
 import copy
 import dataclasses
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -94,14 +95,6 @@ RECEIVER_LISTENERS = (
 REDACTED = "***REDACTED***"
 
 
-@pytest.fixture(autouse=True)
-def _unheld():
-    """Nothing held between tests: the reader caches per service."""
-    contract.reload_contracts()
-    yield
-    contract.reload_contracts()
-
-
 def _contract(service: str) -> contract.AppContract:
     return contract.load_contract(service, FIXTURES)
 
@@ -173,6 +166,104 @@ class TestReadingTheMount:
     def test_the_env_var_names_the_directory(self, monkeypatch):
         monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(FIXTURES))
         assert contract.contract("dfe-loader").available is True
+
+    def test_it_is_read_again_when_the_mount_moves_to_another_version(self, monkeypatch, tmp_path):
+        # A ConfigMap mount: each file links through ..data, which is swapped in one rename.
+        app = tmp_path / "dfe-loader"
+        ids = {}
+        for version in ("v1", "v2"):
+            files = {
+                contract.SCHEMA_FILE: {"$schema": f"draft-{version}"},
+                contract.CAPABILITIES_FILE: [{"id": version}],
+                contract.SOURCE_FILE: {"ref": f"ref-{version}"},
+            }
+            text = {name: json.dumps(body) for name, body in files.items()}
+            (app / f"..{version}").mkdir(parents=True)
+            for name, body in text.items():
+                stored = app / f"..{version}" / name
+                stored.write_text(body)
+                os.utime(stored, ns=(1, 1))
+            ids[version] = tuple(json.loads(body) for body in text.values())
+        (app / "..data").symlink_to("..v1")
+        for name in text:
+            (app / name).symlink_to(Path("..data") / name)
+        monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path))
+
+        def read():
+            found = contract.contract("dfe-loader")
+            return found.schema, found.capabilities, {"ref": found.pinned_ref}
+
+        first = contract.contract("dfe-loader")
+        assert read() == ids["v1"]
+        assert contract.contract("dfe-loader") is first
+
+        def swap(version: str) -> None:
+            (app / "..next").symlink_to(version)
+            (app / "..next").replace(app / "..data")
+
+        swap("..v2")
+        assert read() == ids["v2"]
+
+        # Hard links keep the inode, size and mtime, so the path alone tells these apart.
+        second = contract.contract("dfe-loader")
+        (app / "..v3").mkdir()
+        for name in text:
+            (app / "..v3" / name).hardlink_to(app / "..v2" / name)
+        swap("..v3")
+        assert contract.contract("dfe-loader") is not second
+
+    @pytest.mark.parametrize("name", [contract.CAPABILITIES_FILE, contract.SOURCE_FILE])
+    def test_it_is_read_again_when_a_file_beside_the_schema_appears(
+        self, monkeypatch, tmp_path, name
+    ):
+        app = tmp_path / "dfe-loader"
+        app.mkdir()
+        (app / contract.SCHEMA_FILE).write_text("{}")
+        monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path))
+        first = contract.contract("dfe-loader")
+        assert (first.capabilities, first.pinned_ref) == ([], None)
+
+        (app / name).write_text('[{"id": "v1"}]' if "catalog" in name else '{"ref": "v1"}')
+
+        found = contract.contract("dfe-loader")
+        assert (found.capabilities, found.pinned_ref) == (
+            ([{"id": "v1"}], None) if "catalog" in name else ([], "v1")
+        )
+
+    @pytest.mark.parametrize("moved", ["inode", "size", "mtime", "gone", "broken"])
+    def test_it_is_read_again_when_a_file_changes_in_place(self, monkeypatch, tmp_path, moved):
+        app = tmp_path / "dfe-loader"
+        app.mkdir()
+        schema = app / contract.SCHEMA_FILE
+        schema.write_text('{"$schema": "one"}')
+        os.utime(schema, ns=(1, 1))
+        monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path))
+        assert contract.contract("dfe-loader").schema_version == "one"
+
+        # Every change but its own leaves the stamp as it was.
+        if moved == "inode":
+            other = app / "other.json"
+            other.write_text('{"$schema": "two"}')
+            other.replace(schema)
+        elif moved == "gone":
+            schema.unlink()
+        else:
+            text = {"size": '{"$schema":  "two"}', "mtime": '{"$schema": "two"}', "broken": "{"}
+            schema.write_text(text[moved])
+        if moved != "gone":
+            os.utime(schema, ns=(2, 2) if moved == "mtime" else (1, 1))
+
+        for _ in range(2):
+            if moved == "broken":
+                with pytest.raises(contract.ContractError, match="not readable"):
+                    contract.contract("dfe-loader")
+            else:
+                found = contract.contract("dfe-loader")
+                assert (found.available, found.schema_version) == (
+                    (False, None) if moved == "gone" else (True, "two")
+                )
+        schema.write_text('{"$schema": "three"}')
+        assert contract.contract("dfe-loader").schema_version == "three"
 
     def test_the_conventional_mount_is_the_fallback(self, monkeypatch):
         monkeypatch.delenv(contract.CONTRACT_DIR_ENV, raising=False)
@@ -1373,7 +1464,6 @@ class TestRedactingTheOverlay:
         self, monkeypatch, tmp_path, marker
     ):
         monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(_marked_root(tmp_path, marker)))
-        contract.reload_contracts()
         doc = {"deploy": {"service": "dfe-receiver"}, "config": {"server": {"banner": "b-1"}}}
         # Only the app's marker says the banner is secret.
         assert contract.redact_resource(doc)["config"]["server"]["banner"] == contract.REDACTED
@@ -1382,7 +1472,6 @@ class TestRedactingTheOverlay:
         # Only the app's marker says the banner is secret, so the app the stored
         # document names has to reach the judgement.
         monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(_marked_root(tmp_path)))
-        contract.reload_contracts()
         doc = {"deploy": {"service": "dfe-receiver"}}
         path = "config.server.banner"
         assert contract.redact_var(doc, path, "b-1") == contract.REDACTED
@@ -1391,7 +1480,6 @@ class TestRedactingTheOverlay:
 
     def test_a_document_naming_no_app_is_judged_by_name(self, monkeypatch, tmp_path):
         monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(_marked_root(tmp_path)))
-        contract.reload_contracts()
         doc = json.loads(json.dumps(self.OVERLAY))
         doc["deploy"]["service"] = "../dfe-receiver"
         doc["config"]["server"]["banner"] = "b-1"
@@ -2716,6 +2804,7 @@ class TestEveryOverlayWriteRefusesWhatTheAppStopsOn:
         monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path / "none"))
         crud = GitCrud(GitopsRepo(local_path=str(tmp_path / "deploy"), push=False))
         warned: list[str] = []
+        monkeypatch.setattr(contract, "_UNJUDGED", set())
         monkeypatch.setattr(contract.logger, "warning", lambda message, **_: warned.append(message))
 
         crud.put("helmvars", self.OVERLAY, self._overlay({"default_db": None, "x": 1}), actor="a")

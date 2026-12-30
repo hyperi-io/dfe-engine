@@ -57,9 +57,9 @@ _UNREADABLE = (httpx2.HTTPError, AttributeError, KeyError, TypeError, ValueError
 
 def applications_url(host: str, port: str) -> str:
     """The Kubernetes API path of the Applications in Argo's namespace."""
-    return (
-        f"https://{host}:{port}/apis/argoproj.io/v1alpha1/namespaces/{ARGO_NAMESPACE}/applications"
-    )
+    # An IPv6 address takes brackets in a URL, or its last group reads as the port.
+    netloc = f"[{host}]" if ":" in host else host
+    return f"https://{netloc}:{port}/apis/argoproj.io/v1alpha1/namespaces/{ARGO_NAMESPACE}/applications"
 
 
 def _overlays(application: dict[str, Any]) -> set[str]:

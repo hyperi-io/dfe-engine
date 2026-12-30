@@ -35,6 +35,8 @@ An app carries one or more NAMED blocks, each owned whole: the receiver's rules
 and its destination set are separate sections it reads separately, and a block
 the compile stops emitting is removed rather than left beside the new one, which
 is how moving a source between transports clears the keys of the one it left.
+An operator's own ``routing.dlq`` keys and acknowledgements settings are the
+exceptions: a sync keeps them.
 
 Which apps have compiled routing, which compiler they use, its scope and where
 each block lands are all declared in the app manifest, so adding one is a
@@ -49,6 +51,8 @@ from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
 
+from dfe_engine.appmgmt.appconfig import ENV_ROOT
+from dfe_engine.appmgmt.contract import binding_overrides
 from dfe_engine.gitcrud.engine import del_path, get_path, set_path
 from dfe_engine.orgs.tenancy import (
     Tenancy,
@@ -60,7 +64,7 @@ from dfe_engine.source.alignment import require_one_type
 from dfe_engine.source.models import Source, SourceTransform
 from dfe_engine.source.reader import SourceReader
 from dfe_engine.source.registry import SourceNotFoundError, require_equals_route
-from dfe_engine.yaml_utils import yaml_parse_scope
+from dfe_engine.yaml_utils import YAMLError, yaml_parse_scope
 
 from . import catalogue
 from .catalogue import AppDescriptor, CatalogueError
@@ -71,6 +75,12 @@ if TYPE_CHECKING:
 
 # The compiled config names the bus mechanism, because that is what the app reads.
 BUS_TRANSPORT = "kafka"
+
+# The receiver's switches for answering a sender only once its records are stored.
+ACKNOWLEDGEMENTS_BLOCKS = {
+    "server_acknowledgements": "server.acknowledgements.enabled",
+    "otlp_acknowledgements": "otlp.acknowledgements.enabled",
+}
 
 # The loader's per-table _json/_raw capture, compiled from the derived schemas.
 CAPTURE_BLOCK = "capture"
@@ -110,15 +120,18 @@ class RoutingStatus:
     compiler: str
     values_paths: dict[str, str]
     compiled: dict[str, Any]
-    """Each derived block the sources call for now, by name."""
+    """Each derived block a sync would write now, by name."""
 
     deployed: dict[str, Any]
     """The same blocks as the overlay carries them. A block it lacks is absent here."""
 
+    overrides: tuple[str, ...] = ()
+    """Each key of the overlay covering the compiled bindings."""
+
     @property
     def drift(self) -> bool:
-        """Whether the overlay disagrees with the sources."""
-        return self.compiled != self.deployed
+        """Whether a sync would change the overlay."""
+        return self.compiled != self.deployed or bool(self.overrides)
 
     @property
     def absent(self) -> bool:
@@ -199,6 +212,39 @@ def _required(tenancy: Tenancy | None, app: AppDescriptor) -> Tenancy:
     return tenancy
 
 
+def _add_relay_settings(app: AppDescriptor, blocks: dict[str, Any], settings: Any) -> None:
+    """Add what dfe-receiver needs set before it starts with a relay credential.
+
+    That is dead letters synced to disk, and a sender answered once its records are
+    stored, over HTTP and OTLP. A key the deployment's own Compose config sets is left
+    out, because the overlay would cover it.
+    """
+    # At call time: appconfig reads this module.
+    from . import appconfig
+
+    try:
+        base = appconfig.base_config(settings, app.service) if appconfig.enabled(settings) else {}
+    except (appconfig.AppConfigError, OSError, YAMLError) as exc:
+        logger.error(
+            "the deployment's own config cannot be read, so the relay settings are left out",
+            app=app.service,
+            error=str(exc),
+        )
+        return
+    if get_path(base, "routing.dlq.file_durable") is None:
+        set_path(blocks, "routing.dlq.file_durable", True)
+    for block, setting in ACKNOWLEDGEMENTS_BLOCKS.items():
+        if get_path(base, setting) is not None:
+            continue
+        if block not in app.routing_paths:
+            logger.error(
+                f"{app.service}: this manifest declares no {block} overlay path, "
+                f"so {setting} is left out"
+            )
+            continue
+        blocks[block] = True
+
+
 def _receiver(
     app: AppDescriptor,
     registry: SourceReader,
@@ -230,6 +276,8 @@ def _receiver(
     }
     for listener, auth in compile_listener_auth(tenancy, settings.secrets).items():
         blocks[f"{LISTENER_SECTIONS[listener]}{AUTH_BLOCK_SUFFIX}"] = auth
+    if tenancy.takes_relays:
+        _add_relay_settings(app, blocks, settings)
     # Absent while no credential signs Windows hosts in, so the listeners stay off.
     windows = compile_wec(
         tenancy.credentials,
@@ -564,11 +612,31 @@ def status(
     return compare(app, doc, compiled)
 
 
+def _keep_own(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[str, Any]:
+    """*compiled*, with the overlay's own ``routing.dlq`` keys and acknowledgements settings in it."""
+    kept = dict(compiled)
+    if "routing" in compiled:
+        own = get_path(doc, f"{app.routing_paths['routing']}.dlq")
+        stated = {k: v for k, v in own.items() if v is not None} if isinstance(own, dict) else {}
+        if stated:
+            routing = compiled["routing"]
+            kept["routing"] = {**routing, "dlq": {**routing.get("dlq", {}), **stated}}
+    for block in ACKNOWLEDGEMENTS_BLOCKS.keys() & compiled.keys():
+        own = get_path(doc, app.routing_paths[block])
+        if own is not None:
+            kept[block] = own
+    return kept
+
+
 def compare(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> RoutingStatus:
     """Compare routing :func:`compile_for` already returned against what the overlay carries."""
+    compiled = _keep_own(app, doc, compiled)
     deployed: dict[str, Any] = {}
     for name, path in app.routing_paths.items():
         found = get_path(doc, path, default=None)
+        # With nothing compiled, an acknowledgements value is the operator's.
+        if name in ACKNOWLEDGEMENTS_BLOCKS and name not in compiled:
+            continue
         if found is not None:
             deployed[name] = found
     return RoutingStatus(
@@ -576,6 +644,9 @@ def compare(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> RoutingS
         values_paths=dict(app.routing_paths),
         compiled=compiled,
         deployed=deployed,
+        overrides=tuple(binding_overrides(doc, app.service))
+        if "ingest_bindings" in compiled
+        else (),
     )
 
 
@@ -583,13 +654,33 @@ def apply(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> None:
     """Write the compiled blocks into the overlay. Mutates ``doc``.
 
     The one writer of derived state: a block the compile no longer emits is
-    removed, so nothing survives a source moving between transports.
+    removed, so nothing survives a source moving between transports. The overlay's own
+    ``routing.dlq`` keys and acknowledgements settings stay.
     """
+    compiled = _keep_own(app, doc, compiled)
     for name, path in app.routing_paths.items():
         if name in compiled:
             set_path(doc, path, compiled[name])
-        else:
+        elif name not in ACKNOWLEDGEMENTS_BLOCKS:
             del_path(doc, path)
+    if "ingest_bindings" in compiled:
+        _drop_overrides(app, doc)
+
+
+def _drop_overrides(app: AppDescriptor, doc: dict) -> None:
+    """Take each hand override of the bindings out of *doc*, so the compiled ones apply."""
+    dropped = tuple(binding_overrides(doc, app.service))
+    if not dropped:
+        return
+    for key in dropped:
+        root, _, rest = key.partition(".")
+        if root == ENV_ROOT:
+            doc[root] = {name: v for name, v in doc[root].items() if str(name) != rest}
+        else:
+            del_path(doc, key)
+    logger.warning(
+        "Dropping a hand override of the derived ingest bindings", app=app.service, keys=dropped
+    )
 
 
 def sync(

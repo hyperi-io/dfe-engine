@@ -77,8 +77,10 @@ from dfe_engine.api.deps import (
     SourceReg,
     check_action,
     get_source_registry,
+    refuse_signed_sites,
     request_tenancy,
     require_action,
+    shown_bindings,
 )
 from dfe_engine.api.errors import backend_failure
 from dfe_engine.api.middleware.console_reads import read_under_budget
@@ -102,6 +104,7 @@ from dfe_engine.appmgmt import (
     argo_refresh,
     catalogue,
     contract,
+    derived,
     dryrun,
     files,
     instances,
@@ -1024,7 +1027,7 @@ def commit_overlay(
             follows_review=follows_review is not None,
         )
     except ConcurrencyConflictError as exc:
-        raise conflict_error(exc) from exc
+        raise conflict_error(exc, request, user) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
 
@@ -1118,14 +1121,18 @@ def create_instance(
 
     The overlay's presence is what the layer2-apps ApplicationSet turns into an Argo
     Application, so this is the whole deployment step. A new instance stores nothing,
-    so a masked value copied from another instance's read is a 400 ``masked_value``.
+    so a masked value copied from another instance's read is a 400 ``masked_value``. 409
+    ``setting_refused`` for dfe-fetcher's ``signed_files.sites`` or a mapping that holds it,
+    or for a ``deploy.service`` that names another app, from a caller without ``org:read``
+    over every org.
     """
     app = _resolve(service, body.instance)
+    gc = _gitcrud(request)
+    refuse_signed_sites(request, user, app.overlay_name, body.values.items())
     values = _restored({}, body.values)
     app_contract = read_contract(service)
     for path, value in values.items():
         _refuse_nulls(app_contract, path, value)
-    gc = _gitcrud(request)
     if instances.exists(gc, app):
         raise ProblemError(
             409, f"{service}/{body.instance} is already deployed", code="already_exists"
@@ -1217,8 +1224,12 @@ def remove_overlay(
     if_match: str | None = None,
     render: bool = True,
     follows_review: MergedReview | None = None,
+    derived_change: derived.DerivedChange | None = None,
 ) -> WriteResult:
-    """Delete the whole overlay through the governed routing path (``render`` and ``follows_review`` as in commit_overlay)."""
+    """Delete the whole overlay through the governed routing path (``render`` and ``follows_review`` as in commit_overlay).
+
+    A ``derived_change`` writes or drops its parked copy in the same commit.
+    """
     gc = _gitcrud(request)
     settings = request.app.state.settings
     service, instance = app.service, app.instance
@@ -1236,6 +1247,8 @@ def remove_overlay(
     )
 
     def _write(branch: str):
+        if derived_change is not None:
+            return derived.remove(gc, derived_change, user.user_id, message, if_match, branch)
         return gc.delete(
             _CLASS, name, user.user_id, message=message, base_revision=if_match, branch=branch
         )
@@ -1255,7 +1268,7 @@ def remove_overlay(
             follows_review=follows_review is not None,
         )
     except ConcurrencyConflictError as exc:
-        raise conflict_error(exc) from exc
+        raise conflict_error(exc, request, user) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
     audit_resource_change(user.user_id, "helmvars", name, "deleted", _followed(follows_review))
@@ -1318,7 +1331,8 @@ def get_values(service: str, instance: str, user: CurrentUser, request: Request)
     gc = _gitcrud(request)
     doc = _overlay(gc, app)
     return ValuesResponse(
-        values=contract.redact_overlay(read_contract(service), doc), etag=_etag(gc)
+        values=contract.redact_overlay(read_contract(service), shown_bindings(request, user, doc)),
+        etag=_etag(gc),
     )
 
 
@@ -1344,7 +1358,10 @@ def get_app_config(
         return policy.is_protected(_CLASS, name, path) if policy is not None else False
 
     view = contract.resolve_config(
-        found, doc, is_protected=_protected, chart_deployed=_chart_deployed(request)
+        found,
+        shown_bindings(request, user, doc),
+        is_protected=_protected,
+        chart_deployed=_chart_deployed(request),
     )
     return AppConfigResponse(
         etag=_etag(gc),
@@ -1569,12 +1586,15 @@ def set_app_config(
     409 where the deployment already decides the value: a config path the chart
     derives, or an `extraEnv` name the chart sets for this app. 409 `env_not_delivered`
     for an `extraEnv` value on a Docker deployment that names no app environment
-    directory, because nothing would carry it to the container.
+    directory, because nothing would carry it to the container. 409 `setting_refused`
+    for dfe-fetcher's `signed_files.sites` or a mapping that holds it, from a caller without
+    `org:read` over every org.
     """
     app = _resolve(service, instance)
     gc = _gitcrud(request)
     doc = _overlay(gc, app)
     _require_fresh(gc, if_match)
+    refuse_signed_sites(request, user, app.overlay_name, body.changes.items())
     config_changes, env_changes = _checked_changes(
         service,
         read_contract(service),
@@ -1673,12 +1693,15 @@ def clear_app_config(
     A path the overlay does not hold is already clear and commits nothing. Clearing
     a field beside a stored credential in the same mapping is a 400
     ``credential_reentry_required``, as the PUT of a new value there is, unless the
-    request clears that credential too.
+    request clears that credential too. 409 ``setting_refused`` for dfe-fetcher's
+    ``signed_files.sites`` or a mapping that holds it, from a caller without ``org:read``
+    over every org.
     """
     app = _resolve(service, instance)
     gc = _gitcrud(request)
     doc = _overlay(gc, app)
     _require_fresh(gc, if_match)
+    refuse_signed_sites(request, user, app.overlay_name, [(target, None) for target in path])
     for target in path:
         root, _, option = target.partition(".")
         if root not in (appconfig.CONFIG_ROOT, appconfig.ENV_ROOT) or not option:
@@ -2305,8 +2328,8 @@ def get_app_routing(
         values_paths=found.values_paths,
         drift=found.drift,
         absent=found.absent,
-        compiled=found.compiled,
-        deployed=found.deployed,
+        compiled=shown_bindings(request, user, found.compiled),
+        deployed=shown_bindings(request, user, found.deployed),
         etag=_etag(gc),
     )
 

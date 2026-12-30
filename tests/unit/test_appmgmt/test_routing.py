@@ -27,6 +27,7 @@ from typing import Any
 import pytest
 
 from dfe_engine.appmgmt import catalogue, contract, instances, routing
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.hunts.customers import hunt_tenant_ids
 from dfe_engine.hunts.hunt_output import tenant_condition
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
@@ -62,6 +63,22 @@ TENANCY = Tenancy(
         ),
         IngestCredential(
             name="beta-hec", org="beta", orgs=["beta"], default_org="beta", listeners=["splunk_hec"]
+        ),
+    ),
+)
+
+# TENANCY with a remote site's credential beside the other two.
+WITH_A_SITE = replace(
+    TENANCY,
+    credentials=(
+        *TENANCY.credentials,
+        IngestCredential.model_validate(
+            {
+                "name": "north",
+                "org": "acme",
+                "listeners": ["http"],
+                "relay": {"writes": [{"org": "acme", "sources": ["filebeat"]}]},
+            }
         ),
     ),
 )
@@ -164,6 +181,8 @@ class TestManifest:
             "otlp_auth": "config.otlp.auth",
             "splunk_hec_auth": "config.splunk_hec.auth",
             "prometheus_rw_auth": "config.prometheus_rw.auth",
+            "server_acknowledgements": "config.server.acknowledgements.enabled",
+            "otlp_acknowledgements": "config.otlp.acknowledgements.enabled",
             "wec_enabled": "config.wec.enabled",
             "wec_listeners": "config.wec.listeners",
             "wec_store": "config.wec.bookmarks.store",
@@ -293,6 +312,113 @@ class TestStatus:
         routing.apply(app, doc, {"sources": {"okta": {}}, "output": {"type": "kafka"}})
         routing.apply(app, doc, {"sources": {"okta": {}}})
         assert "output" not in doc["config"]
+
+
+class TestRelaySettings:
+    """What the receiver has set while a remote site's credential exists, and whose value wins."""
+
+    DURABLE = "config.routing.dlq.file_durable"
+    ACKNOWLEDGED = "config.server.acknowledgements.enabled"
+    OTLP_ACKNOWLEDGED = "config.otlp.acknowledgements.enabled"
+
+    def _held(self, doc: dict) -> tuple[Any, Any, Any]:
+        durable, http = get_path(doc, self.DURABLE), get_path(doc, self.ACKNOWLEDGED)
+        return durable, http, get_path(doc, self.OTLP_ACKNOWLEDGED)
+
+    @pytest.mark.parametrize(
+        ("tenancy", "held"),
+        [
+            pytest.param(WITH_A_SITE, (True, True, True), id="a-site"),
+            pytest.param(TENANCY, (None, None, None), id="no-site"),
+            pytest.param(
+                replace(WITH_A_SITE, relays_read=False),
+                (None, None, None),
+                id="a-receiver-with-no-relay",
+            ),
+        ],
+    )
+    def test_each_is_set_only_for_a_site_the_receiver_reads(
+        self, overlay, source_registry, settings, tenancy, held
+    ):
+        app = catalogue.descriptor(RECEIVER)
+        routing.sync(app, overlay, source_registry, settings, tenancy=tenancy)
+
+        assert self._held(overlay) == held
+        assert not routing.status(app, overlay, source_registry, settings, tenancy=tenancy).drift
+
+    @pytest.mark.parametrize("service", [RECEIVER, LOADER])
+    @pytest.mark.parametrize("tenancy", [TENANCY, WITH_A_SITE], ids=["no-site", "a-site"])
+    def test_a_sync_keeps_the_operator_s_own_values(
+        self, source_registry, settings, service, tenancy
+    ):
+        app = catalogue.descriptor(service)
+        doc = instances.initial_overlay(instances.instance_of(service, "default"))
+        own = {"file_durable": False, "file_max_bytes": 65536}
+        set_path(doc, "config.routing", {"default_source": "by_hand", "dlq": {**own, "mode": None}})
+        set_path(doc, self.ACKNOWLEDGED, False)
+        set_path(doc, self.OTLP_ACKNOWLEDGED, False)
+
+        assert routing.sync(app, doc, source_registry, settings, tenancy=tenancy) is True
+        assert get_path(doc, "config.routing.dlq") == own
+        assert get_path(doc, "config.routing.default_source") != "by_hand"
+        assert get_path(doc, self.ACKNOWLEDGED) is False
+        assert get_path(doc, self.OTLP_ACKNOWLEDGED) is False
+        assert routing.sync(app, doc, source_registry, settings, tenancy=tenancy) is False
+
+    @pytest.mark.parametrize("path", [ACKNOWLEDGED, OTLP_ACKNOWLEDGED])
+    def test_an_acknowledgements_value_alone_is_not_routing(
+        self, overlay, source_registry, settings, path
+    ):
+        set_path(overlay, path, False)
+        app = catalogue.descriptor(RECEIVER)
+        found = routing.status(app, overlay, source_registry, settings, tenancy=TENANCY)
+
+        assert (found.absent, found.deployed) == (True, {})
+
+    @pytest.mark.parametrize(
+        ("target", "base", "held"),
+        [
+            ("docker", "routing: {dlq: {file_durable: false}}", (None, True, True)),
+            ("docker", "server: {acknowledgements: {enabled: false}}", (True, None, True)),
+            ("docker", "otlp: {acknowledgements: {enabled: false}}", (True, True, None)),
+            ("docker", "server: {port: 8080}", (True, True, True)),
+            ("docker", "[not a mapping]", (None, None, None)),
+            ("docker", "server: {", (None, None, None)),
+            ("kubernetes", "routing: {dlq: {file_durable: false}}", (True, True, True)),
+        ],
+    )
+    def test_a_key_the_compose_base_config_sets_is_left_to_it(
+        self, overlay, source_registry, settings, tmp_path, target, base, held
+    ):
+        (tmp_path / f"{RECEIVER}.yaml").write_text(base, encoding="utf-8")
+        settings.deployment.target = target
+        settings.deployment.app_config_dir = str(tmp_path / "rendered")
+        settings.deployment.app_config_base_dir = str(tmp_path)
+        app = catalogue.descriptor(RECEIVER)
+        routing.sync(app, overlay, source_registry, settings, tenancy=WITH_A_SITE)
+
+        assert self._held(overlay) == held
+
+    def test_each_stays_when_the_last_site_goes(self, overlay, source_registry, settings):
+        app = catalogue.descriptor(RECEIVER)
+        routing.sync(app, overlay, source_registry, settings, tenancy=WITH_A_SITE)
+        assert routing.sync(app, overlay, source_registry, settings, tenancy=TENANCY) is True
+
+        assert self._held(overlay) == (True, True, True)
+        assert not routing.status(app, overlay, source_registry, settings, tenancy=TENANCY).drift
+
+    @pytest.mark.parametrize("block", sorted(routing.ACKNOWLEDGEMENTS_BLOCKS))
+    def test_a_manifest_with_no_acknowledgements_path_loses_that_block_alone(
+        self, source_registry, settings, block
+    ):
+        app = catalogue.descriptor(RECEIVER)
+        paths = {k: v for k, v in app.routing_paths.items() if k != block}
+        blocks = routing.compile_for(
+            replace(app, routing_paths=paths), source_registry, settings, tenancy=WITH_A_SITE
+        )
+
+        assert routing.ACKNOWLEDGEMENTS_BLOCKS.keys() - blocks.keys() == {block}
+        assert blocks["routing"]["dlq"] == {"file_durable": True}
 
 
 class TestUnknownCompiler:

@@ -1282,6 +1282,8 @@ class TestRouting:
             "otlp_auth": "config.otlp.auth",
             "splunk_hec_auth": "config.splunk_hec.auth",
             "prometheus_rw_auth": "config.prometheus_rw.auth",
+            "server_acknowledgements": "config.server.acknowledgements.enabled",
+            "otlp_acknowledgements": "config.otlp.acknowledgements.enabled",
             "wec_enabled": "config.wec.enabled",
             "wec_listeners": "config.wec.listeners",
             "wec_store": "config.wec.bookmarks.store",

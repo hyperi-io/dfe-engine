@@ -23,9 +23,16 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from scalo.api import ListQuery, Page, ProblemError, list_query, paginate, sort_by_order
+from scalo.api import (
+    ListQuery,
+    Page,
+    ProblemError,
+    filter_by_search,
+    list_query,
+    paginate,
+    sort_by_order,
+)
 
-from dfe_engine.api.conventions import apply_search
 from dfe_engine.api.deps import CurrentUser, DerivedSchemaReg, SchemaReg, require_action
 from dfe_engine.api.review import routing_audit_detail, set_review_headers
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -238,9 +245,7 @@ def list_derived_schemas(
     query: DerivedSchemasList,
 ) -> Page[DerivedSchemaSummary]:
     """List every stored derived schema."""
-    rows = sort_by_order(
-        apply_search(registry.list(), query.search, _SEARCH_FIELDS), query.order_by
-    )
+    rows = sort_by_order(filter_by_search(registry.list(), query), query.order_by)
     return paginate([DerivedSchemaSummary(**row) for row in rows], query)
 
 

@@ -26,7 +26,9 @@ Operators get curated actions via `action:invoke:<name>`. Raw class CRUD stays w
 admins (governance:write). Everything commits to gitops via the engine.
 """
 
+import contextlib
 import functools
+from collections.abc import Generator
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -51,8 +53,13 @@ from dfe_engine.api.deps import (
     live_role_config,
     require_action,
     require_platform_action,
+    sees_relays,
+    shown_bindings,
+    signed_sites_refusal,
+    source_bound_detail,
+    without_relay_reason,
 )
-from dfe_engine.api.errors import ErrorCode, backend_failure
+from dfe_engine.api.errors import ErrorCode, backend_failure, hide_backend_text
 from dfe_engine.api.review import (
     ReviewFields,
     apply_review_headers,
@@ -66,6 +73,7 @@ from dfe_engine.api.v1.helm import has_override
 from dfe_engine.api.v1.hunts import hunt_targets, schedule_flatness
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import contract
+from dfe_engine.appmgmt.instances import HELMVARS_CLASS
 from dfe_engine.auth import AuthContext, AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -76,6 +84,7 @@ from dfe_engine.gitcrud.commit_policy import (
     build_message,
     validate_name,
 )
+from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
@@ -95,7 +104,7 @@ from dfe_engine.governance import (
     ProtectedPolicy,
     ProtectedVarError,
 )
-from dfe_engine.governance.actions import HUNT_CLASS, Told
+from dfe_engine.governance.actions import HUNT_CLASS, Told, landed_values
 from dfe_engine.hunts.deploy_repo import DeployRepoStore, PendingDoc
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.hunts.schedule_mode import CLASS as SCHEDULE_CLASS
@@ -103,6 +112,7 @@ from dfe_engine.hunts.schedule_mode import KEY as SCHEDULE_KEY
 from dfe_engine.hunts.schedule_mode import NAME as SCHEDULE_NAME
 from dfe_engine.hunts.schedule_mode import ScheduleMode, StoredMode, mode_of, stored_mode
 from dfe_engine.source.flow import stage_instance_ceiling
+from dfe_engine.source.site_writes import SourceBoundError
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
 
@@ -192,9 +202,33 @@ def _unreadable(request: Request, user: AuthContext, action: ActionDef) -> list[
     return kept
 
 
-def _shown_diff(diff: list[dict[str, Any]], unreadable: list[str]) -> list[dict[str, Any]]:
-    """The entries of ``diff`` on resources the caller may read."""
-    return [entry for entry in diff if f"{entry['cls']}/{entry['name']}" not in unreadable]
+def _worded(request: Request, user: AuthContext, reason: str | Exception) -> str:
+    """*reason* as the caller may be told it, and logged where that leaves something out."""
+    if isinstance(reason, str):
+        return reason
+    told = without_relay_reason(request, user, reason)
+    if told is not None:
+        return hide_backend_text(told, reason, event="action refused")
+    if isinstance(reason, SourceBoundError):
+        return source_bound_detail(request, user, reason)
+    return str(reason)
+
+
+def _shown_diff(
+    request: Request, user: Any, diff: list[dict[str, Any]], unreadable: list[str]
+) -> list[dict[str, Any]]:
+    """The entries of ``diff`` on resources the caller may read, as they read them."""
+
+    def _shown(path: str, value: Any) -> Any:
+        doc: dict[str, Any] = {}
+        set_path(doc, path, value)
+        return get_path(shown_bindings(request, user, doc), path)
+
+    return [
+        {**entry, **{side: _shown(entry["path"], entry[side]) for side in ("old", "new")}}
+        for entry in diff
+        if f"{entry['cls']}/{entry['name']}" not in unreadable
+    ]
 
 
 def _new_hunt_targets(request: Request, name: str, document: dict) -> list[tuple[str, str]]:
@@ -262,9 +296,13 @@ def list_actions(query: ListParams, user: CurrentUser, request: Request) -> Page
     "/actions/{name}", dependencies=[Depends(require_action(scopes_dict["governance_read"]))]
 )
 def get_action(name: str, user: CurrentUser, request: Request) -> ActionDef:
-    """One defined action. A credential a legacy definition still carries comes back masked."""
+    """One defined action. A credential a legacy definition still carries comes back masked.
+
+    So do the path and value of each change that sets dfe-fetcher's ``signed_files.sites``,
+    for a caller without ``org:read`` over every org.
+    """
     try:
-        return _actions(request).get_shown(name)
+        return _actions(request).get_shown(name, sites=sees_relays(request, user, "org_read"))
     except ResourceNotFoundError as exc:
         raise ProblemError(404, str(exc), code="not_found") from exc
 
@@ -287,6 +325,25 @@ def get_policy(name: str, user: CurrentUser, request: Request) -> ProtectedPolic
         raise ProblemError(404, str(exc), code="not_found") from exc
 
 
+@contextlib.contextmanager
+def _invoke_refusals() -> Generator[None]:
+    """Answer each refusal of an action's walk with its status and code."""
+    try:
+        yield
+    except InvalidParamsError as exc:
+        raise ProblemError(422, str(exc), code="invalid_params") from exc
+    except InvalidDocumentError as exc:
+        raise ProblemError(422, str(exc), code="invalid_document") from exc
+    except ProtectedVarError as exc:
+        raise ProblemError(403, str(exc), code="protected_var") from exc
+    except ActionForbiddenError as exc:
+        raise ProblemError(403, str(exc), code="action_forbidden") from exc
+    except CommitPolicyError as exc:
+        raise ProblemError(403, str(exc), code="policy_violation") from exc
+    except contract.MaskedValueError as exc:
+        raise ProblemError(400, str(exc), code=exc.code) from exc
+
+
 @router.post("/actions/{name}/invoke", response_model=InvokeResponse)
 def invoke_action(
     name: str,
@@ -300,7 +357,9 @@ def invoke_action(
     ``body.params`` supplies values for the action's declared params (422 on a
     constraint violation. Omitted params take their defaults). A hunt or rule
     document the action would leave invalid is 422 ``invalid_document``, with the
-    hunts API's own message. A change to the infra overlay meets the backing-services
+    hunts API's own message. So is an action that sets dfe-fetcher's ``signed_files.sites``
+    or a mapping that holds it, or moves a ``deploy.service`` to or from dfe-fetcher, from a
+    caller without ``org:read`` over every org. A change to the infra overlay meets the backing-services
     guards on what the action leaves, dry run included, whatever the caller holds:
     409 ``managed_by_provider`` for a read-only value of a service DFE does not run,
     then 400 ``scale_down_refused`` where it lowers or un-declares a node or broker
@@ -323,18 +382,22 @@ def invoke_action(
 
     # Per-action RBAC: the action declares the permission needed to run it.
     check_action(request, user, action.required_action)
+    if refused := _site_refusals(request, user, action):
+        raise ProblemError(422, "; ".join(refused.values()), code="invalid_document")
 
     policy = getattr(request.app.state, "policy_store", None)
     override = has_override(request, user)
     unreadable = _unreadable(request, user, action)
 
-    def told(cls: str, resource: str, reason: str) -> str:
-        return _UNREAD_REFUSAL if f"{cls}/{resource}" in unreadable else reason
+    def told(cls: str, resource: str, reason: str | Exception) -> str:
+        if f"{cls}/{resource}" in unreadable:
+            return _UNREAD_REFUSAL
+        return _worded(request, user, reason)
 
     # Validate + build the diff via a dry run first: this surfaces protected-var /
     # forbidden / policy / param violations BEFORE any review-vs-direct routing,
     # so a bad invoke never opens a PR (and 4xx keeps precedence over 409).
-    try:
+    with _invoke_refusals():
         preview = store.invoke(
             name,
             user.user_id,
@@ -344,29 +407,15 @@ def invoke_action(
             override=override,
             told=told,
         )
-    except InvalidParamsError as exc:
-        raise ProblemError(422, str(exc), code="invalid_params") from exc
-    except InvalidDocumentError as exc:
-        raise ProblemError(422, str(exc), code="invalid_document") from exc
-    except ProtectedVarError as exc:
-        raise ProblemError(403, str(exc), code="protected_var") from exc
-    except ActionForbiddenError as exc:
-        raise ProblemError(403, str(exc), code="action_forbidden") from exc
-    except CommitPolicyError as exc:
-        raise ProblemError(403, str(exc), code="policy_violation") from exc
-    except contract.MaskedValueError as exc:
-        raise ProblemError(400, str(exc), code=exc.code) from exc
 
     # The infra overlay's guards judge what the action leaves, as on a direct write there.
     for change in action.changes:
+        document = preview.documents.get((change.cls, change.name))
+        # An unset on a file that isn't there leaves no document.
+        if document is None:
+            continue
         try:
-            guard_action_change(
-                request,
-                change.cls,
-                change.name,
-                change.path,
-                preview.documents[(change.cls, change.name)],
-            )
+            guard_action_change(request, change.cls, change.name, change.path, document)
         except ProblemError as exc:
             target = f"{change.cls}/{change.name}"
             if target not in unreadable or exc.problem.code != SCALE_DOWN_REFUSAL:
@@ -384,7 +433,7 @@ def invoke_action(
             raise ProblemError(403, f"{target}: {_UNREAD_REFUSAL}", code="action_forbidden")
         raise ProblemError(422, f"{target}: {refusal}", code=ErrorCode.INVALID_TARGET)
 
-    diff = _shown_diff(preview.diff, unreadable)
+    diff = _shown_diff(request, user, preview.diff, unreadable)
     if dry_run:
         return InvokeResponse(
             dry_run=True, changed=False, commit_sha=None, diff=diff, not_shown=unreadable
@@ -397,16 +446,18 @@ def invoke_action(
             )
 
     def _write(branch: str):
-        return store.invoke(
-            name,
-            user.user_id,
-            params=params,
-            policy=policy,
-            dry_run=False,
-            override=override,
-            branch=branch,
-            told=told,
-        )
+        # The write walks the action again, over whatever landed since the dry run.
+        with _invoke_refusals():
+            return store.invoke(
+                name,
+                user.user_id,
+                params=params,
+                policy=policy,
+                dry_run=False,
+                override=override,
+                branch=branch,
+                told=told,
+            )
 
     try:
         outcome = route_write(
@@ -476,8 +527,32 @@ def _class_write_refusals(request: Request, user: AuthContext, action: ActionDef
     return refusals
 
 
+def _site_refusals(request: Request, user: AuthContext, action: ActionDef) -> dict[int, str]:
+    """Why ``user`` may not make each change :func:`signed_sites_refusal` refuses, by its index.
+
+    A change is judged on every value its param can land.
+
+    Raises:
+        ProblemError: 503 ``not_configured`` with no deploy repo.
+    """
+    _gitcrud(request)
+    refusals = {}
+    for index, change in enumerate(action.changes):
+        if change.cls != HELMVARS_CLASS:
+            continue
+        written = [(change.path, value) for value in landed_values(action, change.value)]
+        if refusal := signed_sites_refusal(request, user, change.name, written):
+            refusals[index] = f"{change.cls}/{change.name}: {refusal}"
+    return refusals
+
+
 def _told(
-    request: Request, user: AuthContext, unreadable: list[str], cls: str, name: str, reason: str
+    request: Request,
+    user: AuthContext,
+    unreadable: list[str],
+    cls: str,
+    name: str,
+    reason: str | Exception,
 ) -> str | None:
     """What the caller is told of ``reason``, which quotes the stored ``cls``/``name``.
 
@@ -485,7 +560,7 @@ def _told(
     stored document compares, and the missing write grant already refuses them.
     """
     if f"{cls}/{name}" not in unreadable:
-        return reason
+        return _worded(request, user, reason)
     writes = _gitcrud(request).registry.get(cls).action("write")
     return _UNREAD_REFUSAL if is_action_allowed(request, user, writes) else None
 
@@ -523,22 +598,26 @@ def validate_action(body: ActionDef, user: CurrentUser, request: Request) -> Val
     names the rest.
     """
     _check_name(body.name)
+    refused = _site_refusals(request, user, body)
+    kept = [change for index, change in enumerate(body.changes) if index not in refused]
     policy = getattr(request.app.state, "policy_store", None)
     override = has_override(request, user)
     unreadable = _unreadable(request, user, body)
     told = functools.partial(_told, request, user, unreadable)
+    # Without the refused changes, whose own checks read what is stored.
     diff, errors = _actions(request).preview(
-        body,
+        body.model_copy(update={"changes": kept}),
         policy=policy,
         override=override,
         guard=functools.partial(_change_refusal, request, told),
         told=told,
     )
+    errors += dict.fromkeys(refused.values())
     errors += _class_write_refusals(request, user, body)
     return ValidateResponse(
         valid=not errors,
         errors=errors,
-        diff=_shown_diff(diff, unreadable),
+        diff=_shown_diff(request, user, diff, unreadable),
         not_shown=unreadable,
     )
 
@@ -556,7 +635,10 @@ def create_action(
     400 ``credential_in_action`` where a change targets a credential: the definition
     is committed to the deploy repo, so a credential in it is plaintext in history.
     403 where the caller lacks write on a class the action changes, and 403
-    ``action_forbidden`` where it changes the orgs a hunt reads.
+    ``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``
+    where it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves
+    a ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over
+    every org.
     """
     _check_name(body.name)
     refusals = _class_write_refusals(request, user, body)
@@ -564,6 +646,8 @@ def create_action(
         reason = "; ".join(refusals)
         audit_permission_denied(user.user_id, scopes_dict["governance_write"], user.roles, reason)
         raise AuthorizationError(reason)
+    if refused := _site_refusals(request, user, body):
+        raise ProblemError(409, "; ".join(refused.values()), code=ErrorCode.SETTING_REFUSED)
     try:
         _actions(request).refuse_read_scope(body)
         _actions(request).refuse_credentials(body)

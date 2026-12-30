@@ -1094,6 +1094,13 @@ class TestTheDestinationUrlStaysOffThePod:
             pytest.param(
                 "slack://T00000000/B00000000/X0000000000000000000000/", 201, None, id="slack"
             ),
+            pytest.param(
+                "tgram://123456789%3Aabcdefghijklmnopqrstuvwxyzabcdefghi/12315544/",
+                201,
+                None,
+                id="telegram",
+            ),
+            pytest.param("json://[", 422, "bad_url", id="not-a-url"),
         ],
     )
     def test_create_refuses_a_url_the_runner_may_not_send_to(

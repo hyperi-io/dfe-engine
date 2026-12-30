@@ -31,6 +31,12 @@ from dfe_engine.appmgmt import appconfig, instances, routing
 from dfe_engine.cli.auto.local import local_app
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.orgs.ingest_credentials import (
+    IngestCredential,
+    RelayScope,
+    RelayWrites,
+)
+from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.settings import get_settings, reset_settings
 from dfe_engine.source.registry import SourceRegistry, read_tenancy_from
@@ -414,6 +420,21 @@ def test_unset_removes_key(repo: Path):
     assert _head_message(repo).startswith("[BREAK-GLASS] ")
 
 
+@pytest.mark.parametrize(("verb", "value"), [("set", ["{}"]), ("unset", [])])
+def test_a_signed_files_site_is_not_named_in_the_commit(repo: Path, verb: str, value: list[str]):
+    site = "config.signed_files.sites.north"
+    GitCrud(GitopsRepo(local_path=str(repo), push=False), default_registry()).set_key(
+        "helmvars", "receiver-default", f"{site}.public_keys_file", "/keys", "test"
+    )
+    args = [verb, "helmvars", "receiver-default", site, *value]
+
+    result = _run(repo, [*args, "--reason", "rogue pod", "--yes", "--no-push"])
+
+    assert result.exit_code == 0, result.output
+    subject = _head_message(repo).splitlines()[0]
+    assert subject == f"[BREAK-GLASS] cfg(receiver-default): {verb} config"
+
+
 def test_revert_undoes_a_commit(repo: Path):
     setres = _run(
         repo,
@@ -466,6 +487,35 @@ def test_rm_deletes_resource(repo: Path):
     ls = _run(repo, ["ls", "helmvars"])
     assert "receiver-default" not in ls.output
     assert _head_message(repo).startswith("[BREAK-GLASS] ")
+
+
+def test_rm_of_a_source_a_site_writes_says_why(repo: Path, compose: Path):
+    orgs = OrgRegistry(compose / "orgs")
+    orgs.create("acme")
+    writes = [RelayWrites(org="acme", sources=["dns"])]
+    orgs.ingest_credentials.put(
+        IngestCredential(
+            name="north",
+            org="acme",
+            listeners=["http"],
+            relay=RelayScope(writes=writes),
+        )
+    )
+    sources = repo / "config" / "sources"
+    sources.mkdir(parents=True)
+    stored = sources / "dns.yaml"
+    stored.write_text("source: dns\nmatch:\n  field: _source\n  value: dns\n")
+    porcelain.add(str(repo), paths=[str(stored)])
+    porcelain.commit(
+        str(repo), message=b"seed: dns", author=b"s <s@example.com>", committer=b"s <s@example.com>"
+    )
+
+    result = _run(repo, ["rm", "sources", "dns", "--reason", "gone", "--yes", "--no-push"])
+
+    assert result.exit_code != 0
+    assert "A site writes to source 'dns'" in result.output
+    assert isinstance(result.exception, SystemExit)
+    assert stored.exists()
 
 
 def test_restore_rolls_back_version(repo: Path):
@@ -637,6 +687,30 @@ def compose(monkeypatch, tmp_path_factory) -> Iterator[Path]:
     yield out / "config"
     appconfig.judge_writes_by(None)
     read_tenancy_from(None)
+
+
+@pytest.mark.parametrize(("orgs", "refused"), [("absent", False), ("damaged", True)])
+def test_set_counts_orgs_it_cannot_read_as_holding_a_relay(
+    repo: Path, compose: Path, orgs: str, refused: bool
+):
+    if orgs == "damaged":
+        (compose / "orgs").mkdir(parents=True)
+        (compose / "orgs" / "acme.yaml").write_text("name: [\n", encoding="utf-8")
+    name = instances.instance_of("dfe-loader", "main").overlay_name
+    (repo / "values" / f"{name}.yaml").write_text("replicaCount: 1\n", encoding="utf-8")
+    porcelain.add(str(repo), paths=[str(repo / "values" / f"{name}.yaml")])
+    porcelain.commit(str(repo), message=b"seed: loader", author=b"seed <seed@example.com>")
+
+    def put(path: str, value: str):
+        args = ["set", "helmvars", name, path, value, "--reason", "r", "--yes", "--no-push"]
+        return _run(repo, args)
+
+    healthy = put("replicaCount", "3")
+    faulty = put("config.routing.dlq.enabled", "false")
+
+    assert healthy.exit_code == 0, healthy.output
+    assert (faulty.exit_code != 0) is refused, faulty.output
+    assert ("routing.dlq.enabled" in f"{faulty.output}{faulty.exception}") is refused
 
 
 @pytest.mark.parametrize(

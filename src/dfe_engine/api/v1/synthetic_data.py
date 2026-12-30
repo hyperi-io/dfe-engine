@@ -26,6 +26,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response
 from scalo.api import ACCEPTED_RESPONSES, ListParams, Page, ProblemError, accept, paginate
 from scalo.concurrency import run_blocking
+from scalo.grippo import mask_url_userinfo
 
 from dfe_engine.api.deps import CurrentUser, require_action
 from dfe_engine.api.task_manager import (
@@ -188,7 +189,7 @@ async def start_stream(
         "synthetic-data",
         body.schema_ref,
         "executed",
-        details={"receiver_url": body.receiver_url},
+        details={"receiver_url": mask_url_userinfo(body.receiver_url)},
     )
 
     if body.wait:

@@ -51,6 +51,20 @@ def test_a_hunt_row_carries_its_run_state(client, admin_headers, created_hunt):
     assert row["run_requested"] is False
 
 
+@pytest.mark.parametrize(
+    ("search", "found"),
+    [("ORG_A", True), ("certut", True), ("no-such", False)],
+    ids=["customer", "rule", "neither"],
+)
+def test_the_list_is_searched_by_customer_and_rule(
+    client, admin_headers, created_hunt, search, found
+):
+    resp = client.get("/api/v1/hunts", params={"search": search}, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert (created_hunt in [item["name"] for item in resp.json()["items"]]) is found
+
+
 def test_next_due_is_derived_from_the_cron(client, admin_headers, created_hunt):
     now = int(time.time())
     row = next(

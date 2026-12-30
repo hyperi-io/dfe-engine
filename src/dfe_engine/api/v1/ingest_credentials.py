@@ -13,13 +13,15 @@ GET    /api/v1/orgs/{org}/ingest-credentials/{credential}          -> get
 PUT    /api/v1/orgs/{org}/ingest-credentials/{credential}          -> apply
 DELETE /api/v1/orgs/{org}/ingest-credentials/{credential}          -> delete
 POST   /api/v1/orgs/{org}/ingest-credentials/{credential}/rotate   -> rotate
+DELETE /api/v1/orgs/{org}/ingest-credentials/{credential}/previous-token -> end the old token
 
 A credential is a bearer token a sender presents to dfe-receiver, and the orgs its
 records may land in. The receiver holds each record's ``_org_id`` to them, so a
 record lands only in an org its credential binds. ``apply`` creates with
 ``If-None-Match: *`` and mints the token, which comes back in that response and
 never again, or updates the binding with ``If-Match``. ``rotate`` mints a new token
-in place of the old one. Every mutation takes ``dry_run``. A mutation another write
+in place of the old one. On a remote site's credential ``keep_previous`` leaves the old one
+working until ``DELETE previous-token``. Every mutation takes ``dry_run``. A mutation another write
 gets to first changes nothing. It answers 412 where its precondition no longer holds,
 else 409 ``conflict``, and may be sent again as it is. The exception is a delete that
 has revoked the token by then: it keeps the credential without it and answers 409, and
@@ -38,15 +40,21 @@ credential binds, because a credential writes into each of them. ``org:*`` grant
 it, ``org:write`` alone does not, so a role can hold it without org create and edit.
 A credential with ``wec`` signs Windows hosts in, and every write of one needs it at
 system scope.
+
+A credential with ``relay`` is a remote site's, and may write to several orgs. Only a caller
+whose grant covers every org sees one or writes one. To anyone else it does not exist, though
+its id is still taken.
 """
 
 import functools
+import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import (
     DryRun,
@@ -66,22 +74,29 @@ from scalo.secrets.exceptions import SecretsError
 from dfe_engine.api.deps import (
     CurrentUser,
     check_action,
+    get_source_registry,
     is_action_allowed,
     require_credential_reauth,
     require_org_action,
+    sees_relays,
 )
-from dfe_engine.api.errors import ErrorCode, backend_failure
+from dfe_engine.api.errors import ErrorCode, backend_failure, credentials_busy
+from dfe_engine.api.v1.app_contracts import read_contract
 from dfe_engine.api.v1.orgs import reconcile_tenancy
 from dfe_engine.api.write_turn import WRITE_TURN
+from dfe_engine.appmgmt.relay_delivery import RelayDeliveryError, require_safe_apps
+from dfe_engine.appmgmt.scaling import DeployTarget
 from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
 from dfe_engine.kafka.topics import ensure_wec_bookmarks
+from dfe_engine.names import InvalidNameError
 from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     CREDENTIAL_ID_PATTERN,
+    RELAY_LISTENERS,
     SYNTHETIC_DATA_CREDENTIAL,
     CredentialChangedError,
     CredentialGoneError,
@@ -89,23 +104,30 @@ from dfe_engine.orgs.ingest_credentials import (
     IngestCredential,
     IngestListener,
     RecordNotChangedError,
+    RelayForwardError,
+    RelayScope,
+    RelayWrites,
     RevokedCredentialChangedError,
+    SiteForwardedError,
 )
 from dfe_engine.orgs.ingest_tokens import (
     credential_secret_path,
     drop_token,
     listeners_left_closed,
     listeners_needing_token,
+    live_mints,
     mint_token,
     new_token_id,
     store_token,
     sync_bearer_tokens,
 )
 from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
-from dfe_engine.orgs.tenancy import Tenancy
+from dfe_engine.orgs.tenancy import RECEIVER, Tenancy, reads_relay
 from dfe_engine.orgs.token_listeners import UnreadableListenersError
 from dfe_engine.orgs.wec import WecIdentity, clash
 from dfe_engine.secrets import DfeSecrets
+from dfe_engine.source.registry import SourceNotFoundError
+from dfe_engine.source.site_writes import source_trouble
 
 router = APIRouter(
     prefix="/orgs/{org}/ingest-credentials",
@@ -117,6 +139,13 @@ _READ = Depends(require_org_action(scopes_dict["org_read"]))
 _WRITE = Depends(require_org_action(scopes_dict["org_ingest_credentials_write"]))
 # A credential is issued, changed or revoked only on a fresh sign-in, as an API key is.
 _REAUTH = Depends(require_credential_reauth)
+_REAUTH_REQUIRED: dict[str, Any] = {
+    "description": (
+        "The session lacks the action or must replace an issued password first, or it sent no live "
+        "X-DFE-Reauth grant of kind credential for this id (code reauth_required). A dry run "
+        "needs the grant too, and an API key needs none"
+    ),
+}
 
 _RESOURCE = "ingest_credential"
 
@@ -147,12 +176,18 @@ class IngestCredentialSpec(BaseModel):
     listeners: list[IngestListener] = Field(
         default_factory=lambda: list(BEARER_LISTENERS),
         min_length=1,
-        description="The receiver listeners that accept its token. Unset is every one",
+        description="The receiver listeners that accept its token. Unset is every one, or "
+        "http alone on one with relay, which takes http and otlp",
     )
     wec: WecIdentity | None = Field(
         default=None,
         description="The Windows hosts it signs in, in place of a token. Such a credential "
         "binds the owning org alone and takes no listeners",
+    )
+    relay: RelayScope | None = Field(
+        default=None,
+        description="What the remote site holding it may write, in place of orgs and "
+        "default_org. Only a caller at system scope may set it",
     )
 
 
@@ -170,6 +205,22 @@ class IngestCredentialResponse(BaseModel):
     )
     wec: WecIdentity | None = Field(
         default=None, description="The Windows hosts it signs in. One with these has no token"
+    )
+    relay: RelayScope | None = Field(
+        default=None,
+        description="What the remote site holding it may write. One with this has no orgs and "
+        "an empty default_org",
+    )
+    previous_token_live_since: str | None = Field(
+        default=None,
+        description="When a rotate with keep_previous left the old token working beside the "
+        "new one (ISO 8601), null when the credential names no old token. After a 503 from "
+        "previous-token it can still name one that has stopped working",
+    )
+    previous_token_id: str | None = Field(
+        default=None,
+        description="Names that old token for the DELETE of previous-token, null when the "
+        "credential names none",
     )
 
 
@@ -255,12 +306,51 @@ def _absent(org: str, name: str) -> ProblemError:
     )
 
 
-def _require_owned(registry: OrgRegistry, org: str, name: str) -> IngestCredential:
-    """Raises: ProblemError: 404 ``not_found`` unless *org* owns a credential *name*."""
-    held = _owned(registry, org, name)
+def _visible(
+    request: Request, user: Any, org: str, name: str, action: str
+) -> IngestCredential | None:
+    """The credential *name* when *org* owns it and *user* may be told of it."""
+    held = _owned(_registry(request), org, name)
+    if held is not None and held.relay is not None and not sees_relays(request, user, action):
+        return None
+    return held
+
+
+def _require_visible(
+    request: Request, user: Any, org: str, name: str, action: str
+) -> IngestCredential:
+    """Raises: ProblemError: 404 ``not_found`` unless :func:`_visible` finds *name*."""
+    held = _visible(request, user, org, name, action)
     if held is None:
         raise _absent(org, name)
     return held
+
+
+def _writes(request: Request, user: Any, org: str) -> bool:
+    """Whether *user* may write the ingest credentials of the org *org*."""
+    action = scopes_dict["org_ingest_credentials_write"]
+    return is_action_allowed(request, user, action, scope=Scope(type="org", id=org))
+
+
+def _writable(request: Request, user: Any, org: str, name: str) -> IngestCredential | None:
+    """The credential *name* of *org* when *user* may write every org it covers."""
+    held = _visible(request, user, org, name, "org_ingest_credentials_write")
+    if held is None or not all(_writes(request, user, o) for o in held.named_orgs() - {org}):
+        return None
+    return held
+
+
+def _require_writable(request: Request, user: Any, org: str, name: str) -> IngestCredential:
+    """Raises: ProblemError: 404 ``not_found`` unless :func:`_writable` finds *name*."""
+    held = _writable(request, user, org, name)
+    if held is None:
+        raise _absent(org, name)
+    return held
+
+
+def _token_ref(token_id: str) -> str:
+    """The public name of a stored token, which says nothing of where it is stored."""
+    return hashlib.sha256(token_id.encode()).hexdigest()[:16]
 
 
 def credential_etag(credential: IngestCredential) -> str:
@@ -269,7 +359,16 @@ def credential_etag(credential: IngestCredential) -> str:
 
 
 def _shown(credential: IngestCredential) -> dict[str, Any]:
-    return {**credential.model_dump(), "rotated_at": credential.rotated_at or None}
+    rotated_at = credential.rotated_at or None
+    return {
+        **credential.model_dump(),
+        "rotated_at": rotated_at,
+        # The rotate that keeps one is always the last, since another waits for it to end.
+        "previous_token_live_since": rotated_at if credential.previous_token_id else None,
+        "previous_token_id": _token_ref(credential.previous_token_id)
+        if credential.previous_token_id
+        else None,
+    }
 
 
 def _response(credential: IngestCredential) -> IngestCredentialResponse:
@@ -299,11 +398,184 @@ def _field(field: str, detail: str) -> FieldError:
     return FieldError(field=field, location="body", detail=detail, code="invalid_binding")
 
 
+def _invalid_binding(errors: list[FieldError]) -> ProblemError:
+    """422 ``invalid_binding`` with one field error per problem."""
+    return ProblemError(
+        422,
+        "The credential's binding is one the receiver could not hold",
+        code="invalid_binding",
+        errors=errors,
+    )
+
+
+def _written_pairs(credential: IngestCredential | None) -> frozenset[tuple[str, str]]:
+    """Each org and source that *credential* lets a site write, none where it has no relay."""
+    pairs: set[tuple[str, str]] = set()
+    if credential is not None and credential.relay is not None:
+        for entry in credential.relay.writes:
+            pairs.update((entry.org, source) for source in entry.sources)
+    return frozenset(pairs)
+
+
+def _added_rows(
+    relay: RelayScope, held: frozenset[tuple[str, str]]
+) -> list[tuple[int, RelayWrites]]:
+    """Each ``writes`` row of *relay*, by its index, with an org and source not in *held*."""
+    return [
+        (row, entry)
+        for row, entry in enumerate(relay.writes)
+        if any((entry.org, source) not in held for source in entry.sources)
+    ]
+
+
+def _source_errors(
+    row: int, entry: RelayWrites, home: str | None, held: frozenset[tuple[str, str]]
+) -> list[FieldError]:
+    """One error for each source ``writes`` row *row* adds to *held* that a site may not write."""
+    errors: list[FieldError] = []
+    for index, source in enumerate(entry.sources):
+        if (entry.org, source) in held:
+            continue
+        try:
+            stored = get_source_registry().get_source(source)
+        except SourceNotFoundError, InvalidNameError:
+            stored = None
+        if trouble := source_trouble(source, stored, entry.org, home):
+            errors.append(_field(f"relay.writes.{row}.sources.{index}", trouble))
+    return errors
+
+
+def _desired_relay(
+    registry: OrgRegistry,
+    org: str,
+    name: str,
+    spec: IngestCredentialSpec,
+    relay: RelayScope,
+    current: IngestCredential | None,
+) -> IngestCredential:
+    """The relay credential *spec* describes, refused where the receiver could not hold it.
+
+    An org and source that *current* already names is not judged again.
+
+    Raises:
+        ProblemError: 422 ``invalid_binding`` with one field error per problem: an
+            ``orgs``, ``default_org`` or ``wec`` beside ``relay``, a listener that takes no
+            relay, an org or source that is not there, or a source ``writes`` may not name.
+    """
+    tenancy = Tenancy.read(registry)
+    held = _written_pairs(current)
+    added = _added_rows(relay, held)
+    if broken := sorted(tenancy.unreadable.intersection(entry.org for _, entry in added)):
+        raise UnreadableOrgError(broken)
+    known = {registered.name for registered in tenancy.orgs}
+    errors = [
+        _field(field, "a credential with relay takes none, so leave this out")
+        for field in ("orgs", "default_org", "wec")
+        if getattr(spec, field) is not None
+    ]
+    listeners = spec.listeners if "listeners" in spec.model_fields_set else ["http"]
+    for index, listener in enumerate(listeners):
+        if listener not in RELAY_LISTENERS:
+            errors.append(_field(f"listeners.{index}", f"'{listener}' takes no relay"))
+        elif listeners.index(listener) != index:
+            errors.append(_field(f"listeners.{index}", f"'{listener}' is listed twice"))
+    for row, entry in added:
+        if entry.org not in known:
+            errors.append(
+                _field(f"relay.writes.{row}.org", f"'{entry.org}' is not a registered org")
+            )
+            continue
+        errors.extend(_source_errors(row, entry, tenancy.home, held))
+    if errors:
+        raise _invalid_binding(errors)
+    return IngestCredential(name=name, org=org, listeners=listeners, relay=relay)
+
+
+def _refuse_forwards(registry: OrgRegistry, credential: IngestCredential) -> None:
+    """Raises: ProblemError: 422 ``invalid_binding`` where a forward names no other site or loops."""
+    try:
+        registry.ingest_credentials.check_forwards(credential)
+    except RelayForwardError as exc:
+        raise _invalid_binding([_field("relay.forwards", str(exc))]) from exc
+
+
+def _refuse_lost_sources(
+    request: Request, credential: IngestCredential, current: IngestCredential | None
+) -> None:
+    """Refuse a source *credential* adds to *current* that its site can't write now.
+
+    Raises:
+        ProblemError: 422 ``invalid_binding`` with one field error per source, or 503
+            ``service_unavailable`` when the deploy repo's remote doesn't answer.
+    """
+    if credential.relay is None:
+        return
+    held = _written_pairs(current)
+    added = _added_rows(credential.relay, held)
+    if not added:
+        return
+    gc = getattr(request.app.state, "gitcrud", None)
+    # Another engine may have pushed since this request took the head it reads.
+    if gc is not None and not gc.repo.follow_remote():
+        raise ProblemError(
+            503,
+            "The deploy repo's remote does not answer, so the engine cannot tell whether each "
+            "added source is still there. The credential was not stored, so send this again",
+            code=ErrorCode.SERVICE_UNAVAILABLE,
+        )
+    home = Tenancy.read(_registry(request)).home
+    errors: list[FieldError] = []
+    for row, entry in added:
+        errors.extend(_source_errors(row, entry, home, held))
+    if errors:
+        raise _invalid_binding(errors)
+
+
+def _refuse_unread_relay(credential: IngestCredential) -> None:
+    """Raise 409 ``relay_unsupported`` where the deployed dfe-receiver would stop on *credential*."""
+    if credential.relay is not None and not reads_relay(read_contract(RECEIVER)):
+        raise ProblemError(
+            409,
+            "The deployed dfe-receiver's config schema has no relay key, so it would stop on "
+            "this credential. Deploy a release that has it first",
+            code="relay_unsupported",
+        )
+
+
+def _refuse_unsafe_relay(request: Request, credential: IngestCredential) -> None:
+    """Refuse a new remote site, or a new listener of one, while an app could lose its records.
+
+    Raises:
+        ProblemError: 409 ``relay_delivery_unsafe``, naming each setting to change.
+    """
+    if credential.relay is None:
+        return
+    settings = request.app.state.settings
+    if settings.deployment.target == DeployTarget.KUBERNETES and not settings.ingest.relay_ready:
+        raise ProblemError(
+            409,
+            "The charts deployed dfe-receiver and dfe-loader without what a remote site's records "
+            'need. Set the annotation dfe.hyperi.io/relay: "true" on the Argo CD cluster Secret',
+            code=RelayDeliveryError.code,
+        )
+    gc = getattr(request.app.state, "gitcrud", None)
+    if gc is not None:
+        try:
+            require_safe_apps(gc, settings)
+        except RelayDeliveryError as exc:
+            raise ProblemError(409, str(exc), code=exc.code) from exc
+
+
+def _site_forwarded(exc: SiteForwardedError) -> ProblemError:
+    return ProblemError(409, str(exc), code="site_forwarded")
+
+
 def _desired(
     registry: OrgRegistry,
     org: str,
     name: str,
     spec: IngestCredentialSpec,
+    current: IngestCredential | None,
 ) -> IngestCredential:
     """The credential *spec* describes, refused where the receiver could not hold it.
 
@@ -311,7 +583,10 @@ def _desired(
         ProblemError: 422 ``invalid_binding`` with one field error per problem: an
             org that is not registered or is listed twice, an ``orgs`` without the
             owning org, a ``default_org`` outside ``orgs``, or a listener listed twice.
+            One with ``relay`` is checked by :func:`_desired_relay`.
     """
+    if spec.relay is not None:
+        return _desired_relay(registry, org, name, spec, spec.relay, current)
     orgs = spec.orgs if spec.orgs is not None else [org]
     default_org = spec.default_org if spec.default_org is not None else org
     listed, unreadable = registry.snapshot()
@@ -344,12 +619,7 @@ def _desired(
         if "listeners" in spec.model_fields_set:
             errors.append(_field("listeners", "Windows hosts present no token, so leave this out"))
     if errors:
-        raise ProblemError(
-            422,
-            "The credential's binding is one the receiver could not hold",
-            code="invalid_binding",
-            errors=errors,
-        )
+        raise _invalid_binding(errors)
     return IngestCredential(
         name=name,
         org=org,
@@ -360,11 +630,11 @@ def _desired(
     )
 
 
-def _check_bound_orgs(request: Request, user: Any, credential: IngestCredential) -> None:
-    """``org:ingest_credentials:write`` at every org it binds beyond its owner, which the route checked."""
+def _check_bound_orgs(request: Request, user: Any, org: str, spec: IngestCredentialSpec) -> None:
+    """``org:ingest_credentials:write`` at every org *spec* names beyond *org*, the route's own."""
     action = scopes_dict["org_ingest_credentials_write"]
-    for bound in credential.orgs:
-        if bound != credential.org:
+    for bound in dict.fromkeys([*(spec.orgs or []), spec.default_org]):
+        if bound is not None and bound != org:
             check_action(request, user, action, scope=Scope(type="org", id=bound))
 
 
@@ -475,6 +745,8 @@ def unreadable_listeners(exc: UnreadableListenersError) -> ProblemError:
 
 
 def _secrets_failure(exc: Exception) -> ProblemError:
+    if isinstance(exc, CredentialLockError) and (busy := credentials_busy(exc)):
+        return busy
     return backend_failure(
         503,
         "secrets_unavailable",
@@ -504,7 +776,7 @@ def _sync_tokens(request: Request) -> None:
 
 
 def _changed_since_read(
-    request: Request, credential: IngestCredential, preconditions: Preconditions
+    request: Request, user: Any, credential: IngestCredential, preconditions: Preconditions
 ) -> ProblemError:
     """The answer for a write another write got to first, judged on the credential as it is now.
 
@@ -512,7 +784,14 @@ def _changed_since_read(
     One that still holds, or none, lost to a change no ETag shows, such as a rotate's
     new token, and answers 409 ``conflict``.
     """
-    now = _owned(_registry(request), credential.org, credential.name)
+    now = _writable(request, user, credential.org, credential.name)
+    stored = _owned(_registry(request), credential.org, credential.name)
+    if now is None and stored is not None and preconditions.if_none_match:
+        return ProblemError(
+            409,
+            f"Ingest credential id '{credential.name}' is taken",
+            code="credential_id_taken",
+        )
     try:
         preconditions.check(None if now is None else credential_etag(now), require=False)
     except ProblemError as failed:
@@ -529,14 +808,33 @@ def _require_added_orgs(
 ) -> None:
     """Raise 409 ``conflict`` where an org *credential* adds has gone since the request was checked.
 
-    One *current* binds already cannot go, since an org delete refuses while it is bound.
+    One *current* binds already cannot go, since an org delete refuses while it is bound. It
+    does not refuse for an org a relay writes to, so each it adds a source to is looked for.
     """
-    bound = current.orgs if current is not None else []
-    gone = [org for org in credential.orgs if org not in bound and registry.get(org) is None]
+    if credential.relay is not None:
+        rows = _added_rows(credential.relay, _written_pairs(current))
+        added = {credential.org, *(entry.org for _, entry in rows)}
+    else:
+        added = credential.named_orgs().difference(current.orgs if current is not None else ())
+    gone = [org for org in sorted(added) if registry.get(org) is None]
     if gone:
         raise ProblemError(
             409,
             f"Org '{gone[0]}' was deleted while this request was writing the credential",
+            code=ErrorCode.CONFLICT,
+        )
+
+
+def _refuse_deleting(registry: OrgRegistry, credential: IngestCredential) -> None:
+    """Raise 409 ``conflict`` where an org *credential* depends on is being deleted."""
+    named = set(credential.named_orgs())
+    if credential.relay is not None:
+        sites = (registry.ingest_credentials.get(site) for site in credential.relay.forwards)
+        named.update(site.org for site in sites if site is not None)
+    if going := sorted(org for org in named if registry.being_deleted(org)):
+        raise ProblemError(
+            409,
+            f"Org '{going[0]}' is being deleted, so no ingest credential can depend on it",
             code=ErrorCode.CONFLICT,
         )
 
@@ -546,13 +844,16 @@ def _store(
     credential: IngestCredential,
     preconditions: Preconditions,
     *,
+    user: Any,
     new: bool = False,
     current: IngestCredential | None = None,
+    revoke: Callable[[], None] | None = None,
 ) -> frozenset[IngestListener]:
     """Store *credential*, returning the listeners it newly closed.
 
     ``new`` stores it only where no credential has its id, and ``current`` only where
-    the stored one is still that credential.
+    the stored one is still that credential. ``revoke`` is called once no other write can
+    land first, and what it raises refuses this one. *user* is whom a refusal answers.
 
     Raises:
         ProblemError: 409 ``credential_id_taken`` when another org took the id first.
@@ -560,22 +861,44 @@ def _store(
             removed it since, as :func:`_changed_since_read` judges, and 409
             ``conflict`` when the deploy repo kept moving under the listener list, or an
             org it names was deleted.
+        ProblemError: 422 ``invalid_binding`` when a site it forwards to went, or now
+            forwards back to it, or a source it adds went.
+        ProblemError: 503 ``service_unavailable`` when it adds a source and the deploy
+            repo's remote doesn't answer.
         ListenersNotStoredError: Answered 503, an edit that drops a listener the list
             could not be shown to hold.
     """
     registry = _registry(request)
 
     def admit() -> None:
-        _require_added_orgs(registry, credential, current)
-        # Again under the store's lock, where no other row can land first.
-        _refuse_wec(request, credential)
+        # A write of the tokens alone binds nothing new, so an org that has gone can't stop it.
+        if current is None or credential.content() != current.content():
+            _refuse_deleting(registry, credential)
+            _require_added_orgs(registry, credential, current)
+            # Again under the store's lock, where no other row can land first.
+            _refuse_wec(request, credential)
+            _refuse_forwards(registry, credential)
+            _refuse_lost_sources(request, credential, current)
 
     try:
-        return registry.ingest_credentials.put(credential, new=new, current=current, admit=admit)
+        return registry.ingest_credentials.put(
+            credential, new=new, current=current, admit=admit, revoke=revoke
+        )
     except CredentialIdTakenError as exc:
         raise ProblemError(409, str(exc), code="credential_id_taken") from exc
+    except RevokedCredentialChangedError as exc:
+        details = {"org": credential.org}
+        audit_resource_change(
+            user.user_id, _RESOURCE, credential.name, "previous_token_ended", details
+        )
+        raise ProblemError(
+            409,
+            "The ingest credential changed while its old token was being ended. The old token "
+            "is off the receiver, so read the credential before sending anything again",
+            code=ErrorCode.CONFLICT,
+        ) from exc
     except CredentialChangedError as exc:
-        raise _changed_since_read(request, credential, preconditions) from exc
+        raise _changed_since_read(request, user, credential, preconditions) from exc
     except UnreadableListenersError as exc:
         raise unreadable_listeners(exc) from exc
     except ConcurrencyConflictError as exc:
@@ -591,6 +914,8 @@ def _put(
     credential: IngestCredential,
     current: IngestCredential,
     preconditions: Preconditions,
+    *,
+    user: Any,
 ) -> str | None:
     """Store *credential* where the stored one is still *current*, then rewrite the bearer secrets.
 
@@ -604,7 +929,7 @@ def _put(
         ProblemError: 409 ``credential_id_taken`` when another org took the id first.
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
     """
-    _store(request, credential, preconditions, current=current)
+    _store(request, credential, preconditions, user=user, current=current)
     # An edit that only drops listeners wrote the bearer secrets before the record.
     if set(credential.listeners) < set(current.listeners):
         return None
@@ -625,7 +950,7 @@ def _put(
 
 
 def _drop_quietly(secrets: DfeSecrets, credential: IngestCredential) -> None:
-    """Drop the token stored under *credential*'s ``token_id``, logging whatever stops it."""
+    """Drop each live token stored for *credential*, logging whatever stops it."""
     try:
         drop_token(secrets, credential)
     except Exception as exc:  # the write this follows has its own answer to give
@@ -651,38 +976,68 @@ def _drop_unless_named(request: Request, credential: IngestCredential) -> None:
             error=str(exc),
         )
         return
-    if stored is None or stored.token_id != credential.token_id:
+    if stored is None or credential.token_id not in (stored.token_id, stored.previous_token_id):
         _drop_quietly(_secrets(request), credential)
 
 
-def _put_back_record(request: Request, credential: IngestCredential) -> None:
-    """Remove the record a create stored, while it is still *credential*.
+def _put_back_record(request: Request, credential: IngestCredential) -> str | None:
+    """Remove the record a create stored, unless it changed or a site forwards to it.
 
     The removal fires the org listeners, so the bearer secrets are rewritten without it.
-    A record another write removed, changed or took since is left as that write made it,
-    and logged. Any other failure raises.
+    A record that is not removed is logged. Any other failure raises.
+
+    Returns:
+        Why the credential stays, None where no record of it does.
     """
     credentials = _registry(request).ingest_credentials
     try:
         # Its token was never handed out, so nothing has to be closed for it.
-        credentials.delete(credential.name, current=credential, hold=False)
-    except (KeyError, CredentialChangedError) as exc:
-        logger.warning("ingest credential not put back", ingest_id=credential.name, error=str(exc))
+        credentials.delete(
+            credential.name,
+            current=credential,
+            hold=False,
+            admit=functools.partial(credentials.refuse_forwarded, credential.name)
+            if credential.relay is not None
+            else None,
+        )
+    except SiteForwardedError as exc:
+        why, error = "another site forwards to it", exc
+    except CredentialChangedError as exc:
+        stored = credentials.get(credential.name)
+        ours = stored is not None and stored.org == credential.org
+        why, error = "another write changed it" if ours else None, exc
+    except KeyError as exc:
+        why, error = None, exc
+    else:
+        return None
+    logger.warning("ingest credential not put back", ingest_id=credential.name, error=str(error))
+    return why
 
 
-def _left_closed_by_a_create(
-    failed: ProblemError, closed: frozenset[IngestListener], synced: Any
+def _left_by_a_create(
+    failed: ProblemError,
+    name: str,
+    kept: str | None,
+    closed: frozenset[IngestListener],
+    synced: Any,
 ) -> ProblemError:
-    """*failed*, saying how to open what the create it ends leaves closed.
+    """*failed*, saying what the create it ends leaves behind.
 
-    Opening them back here could open a listener another replica's write relies on.
-    *synced* is the reconcile that told the receiver, None where there is none.
+    Opening *closed* back here could open a listener another replica's write relies on.
+    *kept* is why the credential *name* stays, None where it does not, and *synced* is the
+    reconcile that told the receiver, None where there is none.
     """
-    opens = " and ".join(f"POST /api/v1/ingest/listeners/{name}/open" for name in sorted(closed))
-    detail = [
-        f"{failed.problem.detail}. No credential was created, and what it closed stays closed "
-        f"to requests without a token. To open: {opens}"
-    ]
+    opens = " and ".join(f"POST /api/v1/ingest/listeners/{each}/open" for each in sorted(closed))
+    if kept:
+        detail = [
+            f"{failed.problem.detail}. The credential '{name}' stays, because {kept}. Nobody "
+            "was given its token, so rotate it for one"
+        ]
+    else:
+        detail = [
+            f"{failed.problem.detail}. No credential was created, and what it closed stays "
+            f"closed to requests without a token. To open: {opens}"
+        ]
     if synced is not None:
         if synced.error:
             detail.append(f"The receiver may not have been updated: {synced.error}")
@@ -713,16 +1068,17 @@ def _mint(
     loses drops its own token and nothing else. A replica that dies between the two
     leaves a token no record names, which nothing ever presents.
 
-    A create whose bearer secrets cannot be written is put back: its caller got no token.
-    It leaves nothing of the credential, but the listeners it closed stay closed, which
-    its error says once the apps are reconciled for *user*. The token it minted is
-    dropped once the put-back has ended, unless the
-    stored record still names it, as it does after a put-back that never landed. A
-    put-back that fails raises in place of the caller's error.
+    A create refused as unsafe once stored, or whose bearer secrets cannot be written, is put
+    back: its caller got no token.
+    The listeners it closed stay closed, and its error says so once the apps are
+    reconciled for *user*, as it says where the credential stays because another write
+    changed it or a site forwards to it. The token it minted is dropped once the put-back
+    has ended, unless the stored record still names it. A put-back that fails raises in
+    place of the caller's error.
 
     A rotate is never put back once its record holds the new token, because the receiver
-    may hold that token already. Its old token's secret is dropped, the bearer secrets are
-    rewritten, and nothing that fails from there costs the caller the new token.
+    may hold that token already. Each old token it doesn't keep is dropped, the bearer
+    secrets are rewritten, and nothing that fails from there costs the caller the new token.
 
     Returns:
         None, or what to tell a rotate's caller when the bearer secrets were not rewritten.
@@ -731,6 +1087,7 @@ def _mint(
         ProblemError: 409 ``credential_id_taken`` when another org took the id first,
             503 ``secrets_unavailable`` when the secrets backend refuses the token, or a
             create's bearer secrets cannot be written.
+        ProblemError: 409 ``relay_delivery_unsafe`` when a create's records could now be lost.
         ProblemError: 412 or 409 ``conflict`` when another write created, changed or
             removed it first.
     """
@@ -740,16 +1097,26 @@ def _mint(
     except SecretsError as exc:
         raise _secrets_failure(exc) from exc
     try:
-        closed = _store(request, credential, preconditions, new=previous is None, current=previous)
+        closed = _store(
+            request,
+            credential,
+            preconditions,
+            user=user,
+            new=previous is None,
+            current=previous,
+        )
     except BaseException:
-        _drop_quietly(secrets, credential)
+        # The new token alone: the one it would have kept is still the credential's.
+        _drop_quietly(secrets, credential.without_previous())
         raise
     if previous is None:
         try:
+            # A setting written since the first check must not get a token onto the receiver.
+            _refuse_unsafe_relay(request, credential)
             _sync_tokens(request)
         except Exception as exc:
             try:
-                _put_back_record(request, credential)
+                kept = _put_back_record(request, credential)
             except CredentialLockError:
                 # Nobody was given the token, so it goes now and no sync can make it live.
                 _drop_quietly(secrets, credential)
@@ -760,13 +1127,13 @@ def _mint(
                 raise
             finally:
                 _drop_unless_named(request, credential)
-            if closed:
-                synced = reconcile_tenancy(request, user)
-                if isinstance(exc, ProblemError):
-                    raise _left_closed_by_a_create(exc, closed, synced) from exc
+            synced = reconcile_tenancy(request, user) if closed else None
+            if isinstance(exc, ProblemError) and (closed or kept):
+                raise _left_by_a_create(exc, credential.name, kept, closed, synced) from exc
             raise
         return None
-    _drop_quietly(secrets, previous)
+    if not credential.previous_token_id:
+        _drop_quietly(secrets, previous)
     # Synced after the drop, so an old record another replica put back names no token.
     try:
         sync_bearer_tokens(
@@ -783,7 +1150,7 @@ def _mint(
 
 
 def _revoke(request: Request, credential: IngestCredential) -> None:
-    """Drop *credential*'s token, then rewrite the bearer secrets without it.
+    """Drop *credential*'s live tokens, then rewrite the bearer secrets without it.
 
     With no token stored every later sync leaves the credential out, so a delete that
     stops here never brings the token back.
@@ -798,18 +1165,61 @@ def _revoke(request: Request, credential: IngestCredential) -> None:
     _sync_tokens(request)
 
 
+def _end_previous(
+    request: Request, held: IngestCredential, preconditions: Preconditions, *, user: Any
+) -> IngestCredential:
+    """Revoke *held*'s old token, then store it without one, where the stored one is still *held*.
+
+    One that stops part way leaves the record naming the old token, to be sent again.
+
+    Raises:
+        ProblemError: 503 ``secrets_unavailable`` when the secrets backend or mirror
+            refuses, or ``service_unavailable``, saying whether the old token still works,
+            when the disk refuses the record.
+        ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
+    """
+    ended = held.without_previous()
+    [_, previous] = live_mints(held)
+    left = "Nothing changed and the old token still works"
+
+    def revoke() -> None:
+        nonlocal left
+        left = "The old token may still work"
+        _revoke(request, previous)
+        left = "The old token is off the receiver but the credential still names it"
+
+    try:
+        _store(
+            request,
+            ended,
+            preconditions,
+            user=user,
+            current=held,
+            revoke=revoke,
+        )
+    except (OSError, RecordNotChangedError) as exc:
+        raise backend_failure(
+            503,
+            ErrorCode.SERVICE_UNAVAILABLE,
+            f"{left}, so send the request again",
+            exc.__cause__ or exc,
+            event="previous token not cleared from its credential",
+        ) from exc
+    return ended
+
+
 def _delete(
     request: Request,
     credential: IngestCredential,
     preconditions: Preconditions,
     *,
-    actor: str,
+    user: Any,
 ) -> None:
     """Revoke the token, then remove the credential where it is still *credential*.
 
     A write that lands before the token is revoked keeps the credential, and this delete
     changes nothing. One that lands after keeps the record without the token this delete
-    held, which is audited against *actor*. A delete that stops part way leaves the
+    held, which is audited against *user*. A delete that stops part way leaves the
     record, to be sent again.
 
     Raises:
@@ -818,20 +1228,28 @@ def _delete(
         ProblemError: 412 or 409 ``conflict`` when another write changed or removed it since.
         ProblemError: 409 ``conflict`` when it changed once its token was off, 404
             ``not_found`` when it went.
+        ProblemError: 409 ``site_forwarded`` when another site forwards to it.
         ListenersNotStoredError: Answered 503, its listeners could not be closed first.
     """
+    credentials = _registry(request).ingest_credentials
     try:
-        _registry(request).ingest_credentials.delete(
+        credentials.delete(
             credential.name,
             current=credential,
+            admit=functools.partial(credentials.refuse_forwarded, credential.name)
+            if credential.relay is not None
+            else None,
             revoke=functools.partial(_revoke, request, credential)
             if credential.wec is None
             else None,
         )
+    except SiteForwardedError as exc:
+        raise _site_forwarded(exc) from exc
     except CredentialGoneError as exc:
         raise _absent(credential.org, credential.name) from exc
     except RevokedCredentialChangedError as exc:
-        audit_resource_change(actor, _RESOURCE, credential.name, "revoked", {"org": credential.org})
+        details = {"org": credential.org}
+        audit_resource_change(user.user_id, _RESOURCE, credential.name, "revoked", details)
         raise ProblemError(
             409,
             "The ingest credential changed while it was being deleted, so it is kept, but the "
@@ -840,7 +1258,7 @@ def _delete(
             code=ErrorCode.CONFLICT,
         ) from exc
     except (KeyError, CredentialChangedError) as exc:
-        raise _changed_since_read(request, credential, preconditions) from exc
+        raise _changed_since_read(request, user, credential, preconditions) from exc
     except RecordNotChangedError as exc:
         # The token's own secret is dropped by now, so no later sync writes it back.
         raise backend_failure(
@@ -860,26 +1278,43 @@ def _delete(
 
 @router.get("", response_model=Page[IngestCredentialResponse], dependencies=[_READ])
 def list_ingest_credentials(
-    org: str, request: Request, query: ListParams
+    org: str, user: CurrentUser, request: Request, query: ListParams
 ) -> Page[IngestCredentialResponse]:
-    """List the ingest credentials an org owns, by id. Takes no filter or order_by."""
+    """List the ingest credentials an org owns, by id. Takes no filter or order_by.
+
+    One with ``relay`` is listed only to a caller who reads every org.
+    """
     registry = _registry(request)
     _require_org(registry, org)
-    return paginate([_response(c) for c in registry.ingest_credentials.owned_by(org)], query)
+    relays = sees_relays(request, user, "org_read")
+    owned = registry.ingest_credentials.owned_by(org)
+    return paginate([_response(c) for c in owned if relays or c.relay is None], query)
 
 
 @router.get("/{credential}", response_model=IngestCredentialResponse, dependencies=[_READ])
 def get_ingest_credential(
-    org: str, credential: str, request: Request, response: Response
+    org: str, credential: str, user: CurrentUser, request: Request, response: Response
 ) -> IngestCredentialResponse:
-    """Get one ingest credential, never its token. Its ``ETag`` is an apply's ``If-Match``."""
-    held = _require_owned(_registry(request), org, credential)
+    """Get one ingest credential, never its token. Its ``ETag`` is an apply's ``If-Match``.
+
+    One with ``relay`` answers 404 to a caller who does not read every org.
+    """
+    held = _require_visible(request, user, org, credential, "org_read")
     response.headers["ETag"] = credential_etag(held)
     return _response(held)
 
 
 @router.put(
-    "/{credential}", response_model=IngestCredentialWriteResponse, dependencies=[_WRITE, _REAUTH]
+    "/{credential}",
+    response_model=IngestCredentialWriteResponse,
+    responses={
+        201: {
+            "model": IngestCredentialWriteResponse,
+            "description": "The credential was created, and its token is returned this once",
+        },
+        403: _REAUTH_REQUIRED,
+    },
+    dependencies=[_WRITE, _REAUTH],
 )
 async def apply_ingest_credential(
     org: str,
@@ -901,7 +1336,9 @@ async def apply_ingest_credential(
     rewritten. A credential id is unique across every org, so creating one another org
     holds answers 409 ``credential_id_taken``, as does the engine's own
     ``dfe-engine-synthetic-data``. Below system scope, listing a listener that needs no
-    token yet answers 409 ``listener_open``. A binding the receiver could not
+    token yet answers 409 ``listener_open``. Changing one takes
+    ``org:ingest_credentials:write`` at every org it covers, and without it the request
+    answers as for an id the caller can't see. A binding the receiver could not
     hold answers 422 ``invalid_binding`` with a field error for each problem. A write
     another one got to first answers 412 where its precondition no longer holds, else
     409 ``conflict``, and changes nothing.
@@ -911,6 +1348,20 @@ async def apply_ingest_credential(
     certificate it answers 409 ``wec_certificate_unset``. Hosts the receiver could not tell
     from another credential's answer 409 ``wec_hosts_taken``, naming that credential. A
     bookmark topic the broker does not hold answers 503 and stores nothing.
+
+    One with ``relay`` is a remote site's. Only a caller whose
+    ``org:ingest_credentials:write`` covers every org may write one, and anyone else's
+    request answers 404. ``relay`` with ``orgs``, ``default_org`` or ``wec``, an org or source
+    that is not there, or a forward that names no other site or leads back to this one,
+    answers 422 ``invalid_binding``. An edit is not refused for an org and source the stored
+    one already names. Adding a source answers 503 and stores nothing while the deploy repo's
+    remote does not answer. Where the deployed dfe-receiver's config schema has no
+    ``relay`` key it answers 409 ``relay_unsupported``. It opens ``http`` alone unless
+    ``listeners`` names ``otlp``. Creating one, or adding a listener to one, answers 409
+    ``relay_delivery_unsafe`` while a dfe-receiver or dfe-loader setting could lose a record the
+    site was told is stored, naming each setting to change, or a config the engine cannot read.
+    On Kubernetes it answers the same until the charts deploy the apps for remote sites.
+    One kind of credential never turns into another: that answers 409 ``conflict``.
     """
     if re.fullmatch(CREDENTIAL_ID_PATTERN, credential) is None:
         raise ProblemError(
@@ -928,7 +1379,9 @@ async def apply_ingest_credential(
         )
     registry = _registry(request)
     _require_org(registry, org)
-    current = _owned(registry, org, credential)
+    if body.relay is not None and not sees_relays(request, user, "org_ingest_credentials_write"):
+        raise _absent(org, credential)
+    current = _writable(request, user, org, credential)
     if body.wec is not None or (current is not None and current.wec is not None):
         _check_operator(request, user)
     preconditions.check(None if current is None else credential_etag(current))
@@ -939,8 +1392,10 @@ async def apply_ingest_credential(
             "across every org because the receiver keys its bindings on them",
             code="credential_id_taken",
         )
-    desired = _desired(registry, org, credential, body)
-    _check_bound_orgs(request, user, desired)
+    _check_bound_orgs(request, user, org, body)
+    desired = await run_blocking(
+        functools.partial(_desired, registry, org, credential, body, current)
+    )
     if current is not None and (current.wec is None) != (desired.wec is None):
         raise ProblemError(
             409,
@@ -948,6 +1403,17 @@ async def apply_ingest_credential(
             "other. Delete it and create it again",
             code=ErrorCode.CONFLICT,
         )
+    if current is not None and (current.relay is None) != (desired.relay is None):
+        raise ProblemError(
+            409,
+            "A credential with relay is a remote site's, so one can't become the other. Delete "
+            "it and create it again",
+            code=ErrorCode.CONFLICT,
+        )
+    _refuse_forwards(registry, desired)
+    _refuse_unread_relay(desired)
+    if current is None or set(desired.listeners) - set(current.listeners):
+        await run_blocking(functools.partial(_refuse_unsafe_relay, request, desired))
     await run_blocking(functools.partial(_refuse_open_listeners, request, user, desired))
     await run_blocking(functools.partial(_refuse_wec, request, desired))
     response.headers["ETag"] = credential_etag(desired)
@@ -958,6 +1424,7 @@ async def apply_ingest_credential(
                 "created_at": current.created_at,
                 "rotated_at": current.rotated_at,
                 "token_id": current.token_id,
+                "previous_token_id": current.previous_token_id,
             }
         )
         if dry_run:
@@ -965,7 +1432,7 @@ async def apply_ingest_credential(
         if desired.wec is not None:
             return await _apply_wec(request, desired, preconditions, user=user, current=current)
         behind = await run_blocking(
-            functools.partial(_put, request, desired, current, preconditions)
+            functools.partial(_put, request, desired, current, preconditions, user=user)
         )
         audit_resource_change(user.user_id, _RESOURCE, credential, "updated", {"org": org})
         synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
@@ -1005,7 +1472,13 @@ async def _apply_wec(
     await run_blocking(functools.partial(_ensure_bookmarks, request, credential))
     await run_blocking(
         functools.partial(
-            _store, request, credential, preconditions, new=current is None, current=current
+            _store,
+            request,
+            credential,
+            preconditions,
+            user=user,
+            new=current is None,
+            current=current,
         )
     )
     audit_resource_change(
@@ -1027,6 +1500,7 @@ def _left_closed(request: Request, credential: IngestCredential) -> list[IngestL
 @router.delete(
     "/{credential}",
     response_model=IngestCredentialDeleteResponse,
+    responses={403: _REAUTH_REQUIRED},
     dependencies=[_WRITE, _REAUTH],
 )
 async def delete_ingest_credential(
@@ -1049,15 +1523,24 @@ async def delete_ingest_credential(
 
     One with ``wec`` needs ``org:ingest_credentials:write`` at system scope. Deleting the last
     that signs hosts in by one method closes that method's port on dfe-receiver.
+
+    Deleting one takes ``org:ingest_credentials:write`` at every org it covers, else it
+    answers 404. One with ``relay`` answers 404 to a caller whose grant does not cover every org, and 409
+    ``site_forwarded`` while another site forwards to it.
     """
-    held = _require_owned(_registry(request), org, credential)
+    held = _require_writable(request, user, org, credential)
     if held.wec is not None:
         _check_operator(request, user)
     preconditions.check(credential_etag(held))
+    if held.relay is not None:
+        try:
+            _registry(request).ingest_credentials.refuse_forwarded(credential)
+        except SiteForwardedError as exc:
+            raise _site_forwarded(exc) from exc
     closed = await run_blocking(functools.partial(_left_closed, request, held))
     if dry_run:
         return IngestCredentialDeleteResponse(closed_listeners=closed, dry_run=True)
-    await run_blocking(functools.partial(_delete, request, held, preconditions, actor=user.user_id))
+    await run_blocking(functools.partial(_delete, request, held, preconditions, user=user))
     audit_resource_change(user.user_id, _RESOURCE, credential, "deleted", {"org": org})
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
     return IngestCredentialDeleteResponse(
@@ -1072,6 +1555,7 @@ async def delete_ingest_credential(
 @router.post(
     "/{credential}/rotate",
     response_model=IngestCredentialWriteResponse,
+    responses={403: _REAUTH_REQUIRED},
     dependencies=[_WRITE, _REAUTH],
 )
 async def rotate_ingest_credential(
@@ -1082,6 +1566,11 @@ async def rotate_ingest_credential(
     response: Response,
     preconditions: PreconditionHeaders,
     dry_run: DryRun,
+    keep_previous: bool = Query(
+        default=False,
+        description="Leave the old token working beside the new one, until a DELETE of "
+        "previous-token. Only on a credential with relay",
+    ),
 ) -> IngestCredentialWriteResponse:
     """Mint a new token for an ingest credential. The old one stops working and the binding stays.
 
@@ -1091,9 +1580,29 @@ async def rotate_ingest_credential(
     first answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and
     changes nothing. Once the record holds the new token the rotate answers 200 with it,
     and ``apps_sync_error`` says so where the bearer secrets were not rewritten. One that
-    signs Windows hosts in has no token to rotate and answers 409 ``no_token``.
+    signs Windows hosts in has no token to rotate and answers 409 ``no_token``. It takes
+    ``org:ingest_credentials:write`` at every org the credential covers, and one with
+    ``relay`` at every org, else it answers 404.
+
+    ``keep_previous`` leaves the old token working, so a remote site can change over with no
+    gap. It answers 422 on a credential with no ``relay``, and 409 ``previous_token_live``
+    while an earlier rotate's old token still works. A rotate without it ends both.
     """
-    held = _require_owned(_registry(request), org, credential)
+    held = _require_writable(request, user, org, credential)
+    if keep_previous and held.relay is None:
+        raise ProblemError(
+            422,
+            "Only a credential with relay can keep its old token",
+            code=ErrorCode.VALIDATION_ERROR,
+            errors=[
+                FieldError(
+                    field="keep_previous",
+                    location="query",
+                    detail="takes a credential with relay",
+                    code="relay_only",
+                )
+            ],
+        )
     if held.wec is not None:
         raise ProblemError(
             409,
@@ -1101,13 +1610,82 @@ async def rotate_ingest_credential(
             code="no_token",
         )
     preconditions.check(credential_etag(held), require=False)
+    if keep_previous and held.previous_token_id:
+        raise ProblemError(
+            409,
+            f"An old token of '{credential}' still works. End it first with DELETE "
+            f"/api/v1/orgs/{org}/ingest-credentials/{credential}/previous-token"
+            f"?previous_token_id={_token_ref(held.previous_token_id)}",
+            code="previous_token_live",
+        )
     response.headers["ETag"] = credential_etag(held)
+    rotated = held.model_copy(
+        update={
+            "rotated_at": _now(),
+            "token_id": new_token_id(),
+            "previous_token_id": held.token_id if keep_previous else "",
+        }
+    )
     if dry_run:
-        return _written(held, dry_run=True)
-    rotated = held.model_copy(update={"rotated_at": _now(), "token_id": new_token_id()})
+        return _written(rotated, dry_run=True)
     token = mint_token()
     behind = await run_blocking(
         functools.partial(_mint, request, rotated, token, preconditions, user=user, previous=held)
     )
-    audit_resource_change(user.user_id, _RESOURCE, credential, "rotated", {"org": org})
+    audit_resource_change(
+        user.user_id,
+        _RESOURCE,
+        credential,
+        "rotated",
+        {"org": org, "previous_token_kept": keep_previous},
+    )
     return _written(rotated, dry_run=False, token=token, behind=behind)
+
+
+@router.delete(
+    "/{credential}/previous-token",
+    response_model=IngestCredentialWriteResponse,
+    responses={403: _REAUTH_REQUIRED},
+    dependencies=[_WRITE, _REAUTH],
+)
+async def end_previous_ingest_credential_token(
+    org: str,
+    credential: str,
+    user: CurrentUser,
+    request: Request,
+    response: Response,
+    preconditions: PreconditionHeaders,
+    dry_run: DryRun,
+    previous_token_id: str = Query(
+        description="The old token to end, as previous_token_id on the credential names it"
+    ),
+) -> IngestCredentialWriteResponse:
+    """End the old token a rotate with ``keep_previous`` left working. The new one stays.
+
+    ``previous_token_id`` names the token to end. One that is not the credential's old token
+    answers 404 ``not_found`` and ends nothing, so a request sent again never ends a later
+    one. The old token stops working once the receiver rereads its secret. A 503 leaves the
+    credential naming the old token, which may still work, so send the request again. ``If-Match`` is honoured when
+    sent, and one another write got to first answers 412 where it no longer holds, else 409
+    ``conflict``.
+
+    It needs ``org:ingest_credentials:write`` over every org, and answers 404 to anyone else.
+    """
+    held = _owned(_registry(request), org, credential)
+    if held is None or not sees_relays(request, user, "org_ingest_credentials_write"):
+        raise _absent(org, credential)
+    preconditions.check(credential_etag(held), require=False)
+    if not held.previous_token_id or _token_ref(held.previous_token_id) != previous_token_id:
+        raise ProblemError(
+            404,
+            f"Ingest credential '{credential}' has no old token '{previous_token_id}'",
+            code="not_found",
+        )
+    response.headers["ETag"] = credential_etag(held)
+    if dry_run:
+        return _written(held.without_previous(), dry_run=True)
+    ended = await run_blocking(
+        functools.partial(_end_previous, request, held, preconditions, user=user)
+    )
+    audit_resource_change(user.user_id, _RESOURCE, credential, "previous_token_ended", {"org": org})
+    return _written(ended, dry_run=False)

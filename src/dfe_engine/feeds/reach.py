@@ -10,9 +10,9 @@
 from pathlib import Path
 
 from scalo.api import ProblemError
+from scalo.outbound import confine_outbound_url
 
 from dfe_engine.feeds.models import Feed, FeedFrom
-from dfe_engine.outbound_url import confine_outbound_url
 from dfe_engine.settings import DFESettings
 
 
@@ -37,8 +37,9 @@ def check_reach(feed: Feed, settings: DFESettings) -> None:
     """Refuse a feed naming a place the engine mustn't read. It resolves hosts, so it blocks.
 
     Raises:
-        ProblemError: 422, the location is outside the config directory, not http(s), or a
-            host that is blocked or not in ``feeds.allowed_hosts``.
+        ProblemError: 422, the location is outside the config directory.
+        BlockedUrlError: The location isn't http(s), or its host is blocked or not in
+            ``feeds.allowed_hosts``.
     """
     if feed.from_ is FeedFrom.FILES:
         feed_directory(feed, settings)

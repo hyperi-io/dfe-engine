@@ -3,6 +3,7 @@
 These tests stub scalo.kafka.toolconfig to cover credential sourcing, file permissions, shell exports and a missing dependency.
 """
 
+import os
 import sys
 import types
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from dfe_engine.cli.auto.app import build_cli
+from dfe_engine.cli.auto.kafka import _write_600
 
 
 @pytest.fixture(scope="module")
@@ -93,6 +95,22 @@ def test_out_writes_0600(stub_toolconfig, run, tmp_path):
         str(out),
     )
     assert r.exit_code == 0, r.output
+    assert oct(out.stat().st_mode & 0o777) == "0o600"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_the_file_is_0600_before_the_body_reaches_it(tmp_path, existing):
+    out = tmp_path / "kcat.conf"
+    before = os.umask(0o022)
+    try:
+        if existing:
+            out.write_text("old")
+        # A lone surrogate fails the write part way, so the mode left is the mode
+        # the file had while it was being written.
+        with pytest.raises(UnicodeEncodeError):
+            _write_600("\udcff", str(out))
+    finally:
+        os.umask(before)
     assert oct(out.stat().st_mode & 0o777) == "0o600"
 
 

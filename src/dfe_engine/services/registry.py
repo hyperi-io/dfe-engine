@@ -305,11 +305,7 @@ class ServiceConfigRegistry:
         yaml_path = self._config_directory / f"{table}.yaml"
         yaml_dump(config, yaml_path)
 
-        # The store skips a file whose mtime is unchanged, and a same-size rewrite
-        # inside one filesystem timestamp tick keeps it, so drop the entry first.
-        with self._store._lock:
-            self._store._cache.pop(table, None)
-        self._store._refresh_all()
+        self._store.refresh()
 
         logger.info(f"Saved config for {service}/{instance} -> {yaml_path}")
 
@@ -329,8 +325,7 @@ class ServiceConfigRegistry:
 
         yaml_path.unlink(missing_ok=True)
 
-        with self._store._lock:
-            self._store._cache.pop(table, None)
+        self._store.refresh()
 
         logger.info(f"Deleted config for {service}/{instance}")
 
@@ -418,7 +413,7 @@ class ServiceConfigRegistry:
 
         # Refresh cache to pick up new files
         if count > 0:
-            self._store._refresh_all()
+            self._store.refresh()
 
         return count
 

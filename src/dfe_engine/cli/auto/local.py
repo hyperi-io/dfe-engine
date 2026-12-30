@@ -68,7 +68,9 @@ from dfe_engine.gitcrud.engine import del_path
 from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops.repo import GitopsDivergedError, GitopsRemoteError, GitopsRepo
 from dfe_engine.manifest import ManifestError
+from dfe_engine.orgs.tenancy import logged_path
 from dfe_engine.settings import get_settings
+from dfe_engine.source.site_writes import SourceBoundError
 from dfe_engine.yaml_utils import yaml_dump_string
 
 BREAK_GLASS_PREFIX = "[BREAK-GLASS] "
@@ -139,6 +141,8 @@ def _read_orgs(crud: GitCrud) -> None:
     if not (config_root / "orgs").is_dir():
         read_tenancy_from(None)
         return
+    # Orgs or credentials this host holds and can't read may hold a relay.
+    crud.relays_without_orgs = True
 
     def _tenancy() -> Tenancy | None:
         try:
@@ -152,7 +156,7 @@ def _read_orgs(crud: GitCrud) -> None:
             logger.warning("orgs not read, overlays are compared as stored", error=str(exc))
             return None
 
-    read_tenancy_from(_tenancy)
+    read_tenancy_from(_tenancy, hold=OrgRegistry(config_root / "orgs").bearer_lock)
 
 
 # --- break-glass commit marking ---------------------------------------------
@@ -394,6 +398,7 @@ def _friendly(fn):
             UnknownResourceClassError,
             ResourceNotFoundError,
             VersionConflictError,
+            SourceBoundError,
             ValueError,
         ) as exc:
             fail(str(exc))
@@ -623,7 +628,7 @@ def set_cmd(
     _safety_warn(cls, name, before, after, yes=yes)
     reason = _resolve_reason(reason, allow_prompt=not yes)
     _guard(repo_path=crud.repo_path, diff_text=_yaml_diff(before, after), yes=yes)
-    msg = _bg_message_for_class(crud, cls, name, f"set {path}", actor, reason)
+    msg = _bg_message_for_class(crud, cls, name, f"set {logged_path(path, val)}", actor, reason)
     result = crud.set_key(cls, name, path, val, actor, message=msg)
     typer.echo(f"committed {result.commit_sha or '(unchanged)'}")
     _finish_write(crud, push=push, yes=yes)
@@ -650,7 +655,7 @@ def unset_cmd(
     _safety_warn(cls, name, before, after, yes=yes)
     reason = _resolve_reason(reason, allow_prompt=not yes)
     _guard(repo_path=crud.repo_path, diff_text=_yaml_diff(before, after), yes=yes)
-    msg = _bg_message_for_class(crud, cls, name, f"unset {path}", actor, reason)
+    msg = _bg_message_for_class(crud, cls, name, f"unset {logged_path(path)}", actor, reason)
     result = crud.delete_key(cls, name, path, actor, message=msg)
     typer.echo(f"committed {result.commit_sha or '(unchanged)'}")
     _finish_write(crud, push=push, yes=yes)
