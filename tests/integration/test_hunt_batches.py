@@ -707,7 +707,8 @@ def test_a_kill_at_any_step_leaves_each_detection_stored_or_its_miss(
 ):
     """Each run dies one statement later than the last, until one gets through.
 
-    The watermark may stand at the fire only once what the fire found and missed is stored.
+    The watermark is the last statement of a fire, so a kill always leaves the window to be
+    read again.
     """
     coord._lease_writes()  # read once, so each step below is one of the fire's own
     rules = [
@@ -732,7 +733,7 @@ def test_a_kill_at_any_step_leaves_each_detection_stored_or_its_miss(
         )
 
     everything = (1, 2, True, True)
-    moved = summed = 0
+    summed = 0
     for step in range(100):
         fire = FIRE + step * INTERVAL
         [event] = _land(ch_client, dfe_db, ["a"], at=fire - 60)
@@ -746,16 +747,12 @@ def test_a_kill_at_any_step_leaves_each_detection_stored_or_its_miss(
             HuntWorker(Shared(hunt_client, dying), coordinator).run(spec, fire)
             break
         except Killed:
-            if coord.get_watermark(HUNT) == fire:
-                moved += 1
-                assert stored(fire, event, noisy) == everything, step
-            else:
-                HuntWorker(hunt_client, coord).run(spec, fire)
+            assert coord.get_watermark(HUNT) != fire, step
+            HuntWorker(hunt_client, coord).run(spec, fire)
         assert stored(fire, event, noisy) == everything, step
         assert coord.get_watermark(HUNT) == fire
         summed = _detections(ch_client, dfe_db)["noisy", "acme", NIL]
     assert 10 < step < 99
-    assert moved
 
 
 class Shared(Dying):
