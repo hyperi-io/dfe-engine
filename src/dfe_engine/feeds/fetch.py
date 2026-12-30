@@ -49,6 +49,7 @@ from dfe_engine.feeds.store import (
     FEEDS,
     GROUPS,
     FeedFiles,
+    FeedRule,
     item_name,
     log_skipped,
     take_feed_files,
@@ -105,6 +106,7 @@ class FetchResult:
         branch_at: When that branch was last committed to, seconds since the epoch.
         pr_url: The review's pull request.
         stops: The running rules the change would stop, where that is what holds it.
+        stops_titles: The title of each rule in *stops*, by its name.
         stops_hash: What a person sends back to let it stop them.
     """
 
@@ -116,6 +118,7 @@ class FetchResult:
     branch_at: int = 0
     pr_url: str | None = None
     stops: tuple[str, ...] = ()
+    stops_titles: dict[str, str] = field(default_factory=dict)
     stops_hash: str = ""
 
 
@@ -143,7 +146,7 @@ class _Snapshot:
     broken_items: tuple[str, ...]
     groups: dict[str, RuleGroup]
     choices: dict[str, RuleChoice]
-    rules: dict[str, str] = field(default_factory=dict)
+    rules: dict[str, FeedRule] = field(default_factory=dict)
 
     @property
     def key(self) -> tuple[Any, ...]:
@@ -454,7 +457,7 @@ def _change(
 
 def _stops(snapshot: _Snapshot, change: CatalogueChange) -> list[str]:
     return stopped_rules(
-        snapshot.rules,
+        {name: rule.item for name, rule in snapshot.rules.items()},
         # A broken item has no labels to match, so its running rule counts as asked for.
         lambda item: item in snapshot.broken_items or snapshot.asks_for(snapshot.items.get(item)),
         lambda item: (
@@ -573,6 +576,7 @@ def _fetch(
             if _holds(files, snapshot, tree, change):
                 return _waits(files, review)
         stops = _stops(snapshot, change)
+        titles = {name: snapshot.rules[name].title for name in stops}
         feeds = deps.settings.feeds
         large = large_removal(
             stops,
@@ -586,6 +590,7 @@ def _fetch(
                 f"{len(change.writes)} items written, {len(change.deletions)} removed",
                 revision=tree.revision,
                 stops=tuple(stops),
+                stops_titles=titles,
                 stops_hash=stops_hash(stops) if large and not reviewed else "",
             )
         if large and not reviewed and confirm != stops_hash(stops):
@@ -594,6 +599,7 @@ def _fetch(
                 f"it would stop {len(stops)} of {len(snapshot.rules)} running rules",
                 revision=tree.revision,
                 stops=tuple(stops),
+                stops_titles=titles,
                 stops_hash=stops_hash(stops),
             )
         held.check()

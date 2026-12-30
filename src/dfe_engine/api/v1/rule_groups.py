@@ -15,6 +15,8 @@ POST   /api/v1/rule-groups/preview   -> The items a group asks for, writing noth
 GET    /api/v1/rule-decisions        -> What isn't running, and why
 """
 
+from collections.abc import Callable
+
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import (
@@ -29,6 +31,7 @@ from scalo.api import (
 
 from dfe_engine.api.deps import (
     CurrentUser,
+    get_source_registry_optional,
     refuse_unknown_orgs,
     require_own_org_action,
     require_platform_action,
@@ -57,7 +60,14 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.feeds.change import Decision
 from dfe_engine.feeds.models import Feed, FeedName, OrgName, RuleGroup
 from dfe_engine.feeds.rule_pass import FeedsLoadingError, PassStoppedError
-from dfe_engine.feeds.states import HuntEntries, group_counts, limit_of, take_hunt_entries
+from dfe_engine.feeds.states import (
+    HuntEntries,
+    RuleFiles,
+    group_counts,
+    limit_of,
+    take_hunt_entries,
+    take_rule_files,
+)
 from dfe_engine.feeds.store import (
     CATALOGUE,
     FEEDS,
@@ -95,6 +105,13 @@ class RuleGroupCounts(BaseModel):
     running: int = Field(description="Those that run for one of its orgs or more")
     held: int = Field(description="Those tried, that none of its orgs runs")
     idle: int = Field(description="Those turned off, not tried yet or taken by no source")
+    to_decide: int = Field(
+        description=(
+            "Those a person has to decide on for one of its orgs or more: noisy, unmeasured, "
+            "version_waiting or name_taken in /rule-decisions. Each is in running, held or "
+            "idle as well"
+        )
+    )
 
 
 class RuleGroupResponse(ReviewFields):
@@ -151,11 +168,18 @@ def _shown(group: RuleGroup, orgs: frozenset[str] | None) -> RuleGroup:
     return group.model_copy(update={"orgs": [org for org in group.orgs if org in orgs]})
 
 
+def _take_rules(gc: GitCrud) -> Callable[[], RuleFiles]:
+    registry = get_source_registry_optional()
+    known = registry.get_all_sources() if registry is not None else []
+    return take_rule_files(gc, [source.source for source in known])
+
+
 def _counted(
-    name: str, group: RuleGroup, files: FeedFiles, entries: HuntEntries
+    name: str, group: RuleGroup, files: FeedFiles, entries: HuntEntries, rules: RuleFiles
 ) -> RuleGroupResponse:
     """The group as a read gives it, counted for the orgs it still names."""
-    counts = RuleGroupCounts.model_validate(group_counts(files, entries, group, group.orgs))
+    counted = group_counts(files, entries, rules, group, group.orgs)
+    counts = RuleGroupCounts.model_validate(counted)
     return RuleGroupResponse(name=name, group=group, counts=counts)
 
 
@@ -173,9 +197,10 @@ def list_groups(
     orgs = visible_orgs(request, user, _READ)
     with gc.reading():
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
-    found, entries = feed_files(), hunt_files()
+        rule_files = _take_rules(gc)
+    found, entries, rules = feed_files(), hunt_files(), rule_files()
     rows = [
-        _counted(name, _shown(group, orgs), found, entries)
+        _counted(name, _shown(group, orgs), found, entries, rules)
         for name, group in sorted(visible_groups(found.groups, orgs).items())
     ]
     return listed_page(rows, query, found, f"{GROUPS}/", orgs=orgs)
@@ -204,12 +229,13 @@ def get_group(
         group = _group(gc, name, orgs)
         etag = doc_etag(gc.get(GROUPS, name))
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
-    files, entries = feed_files(), hunt_files()
+        rule_files = _take_rules(gc)
+    files, entries, rules = feed_files(), hunt_files(), rule_files()
     if orgs is not None and not orgs & set(group.orgs):
         raise ProblemError(404, f"There is no rule group {name!r}", code="not_found")
     if orgs is None:
         response.headers["ETag"] = f'"{etag}"'
-    return _counted(name, _shown(group, orgs), files, entries)
+    return _counted(name, _shown(group, orgs), files, entries, rules)
 
 
 @router.put(
@@ -367,7 +393,10 @@ class RuleDecision(BaseModel):
     """An item, or one org's use of it, that isn't running as asked."""
 
     state: str = Field(
-        description="noisy, unmeasured, version_waiting, waiting, rejected or name_taken"
+        description=(
+            "noisy, unmeasured, version_waiting or name_taken, which a person decides on, or "
+            "waiting or rejected, which need no decision"
+        )
     )
     feed: str
     item: str
@@ -410,7 +439,11 @@ def _described(decision: Decision, files: FeedFiles) -> RuleDecision:
 def list_rule_decisions(
     user: CurrentUser, request: Request, query: ListParams
 ) -> Page[RuleDecision]:
-    """What waits on a person, worked out from main. A caller bound to orgs sees theirs."""
+    """List what isn't running as asked, worked out from main. A caller bound to orgs sees theirs.
+
+    ``total_size`` counts every row the caller sees, those in a ``state`` that needs no
+    decision included.
+    """
     gc = deploy_repo(request)
     rule_pass = getattr(request.app.state, "rule_pass", None)
     if rule_pass is None:
