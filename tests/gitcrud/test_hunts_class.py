@@ -28,7 +28,11 @@ from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore, read_mapping
-from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, HuntConfigRegistry
+from dfe_engine.hunts.hunt_config_registry import (
+    UNREAD_HUNT,
+    HuntConfigNotFoundError,
+    HuntConfigRegistry,
+)
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
@@ -197,13 +201,18 @@ class TestReadBack:
         assert rows[0]["display_name"] == "Certutil Abuse"
         assert rows[0]["rules"] == ["certutil"]
 
-    def test_a_hunt_row_is_the_callers_to_change_and_an_unreadable_hunt_raises(self, hunts, crud):
+    def test_a_hunt_row_is_the_callers_to_change_and_an_unreadable_hunt_is_named(self, hunts, crud):
         hunts.save("windows_hunt", dict(HUNT_CONFIG))
         hunts.list_hunts()[0]["rules"].append("another")
         assert hunts.list_hunts()[0]["rules"] == ["certutil"]
 
         broken = crud.repo_path / "config" / "hunts" / "broken.yaml"
         broken.write_text("rules: [", encoding="utf-8")
+
+        unread, read = sorted(hunts.list_hunts(), key=lambda row: row["name"])
+        assert (unread["name"], unread["error"]) == ("broken", UNREAD_HUNT)
+        assert read["name"] == "windows_hunt"
+        assert "error" not in read
 
         # A hunt left out would let a rule it runs be deleted.
         with pytest.raises(STORED_YAML_ERRORS):

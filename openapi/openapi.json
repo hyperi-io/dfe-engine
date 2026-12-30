@@ -18638,7 +18638,7 @@
           "hunts"
         ],
         "summary": "List Hunts",
-        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.",
+        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.\nOne whose file doesn't read is listed by its name, with an ``error``.",
         "operationId": "hunts.list",
         "parameters": [
           {
