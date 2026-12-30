@@ -38514,7 +38514,7 @@
           "Rule groups"
         ],
         "summary": "List Rule Decisions",
-        "description": "What waits on a person, worked out from main. A caller bound to orgs sees theirs.",
+        "description": "List what isn't running as asked, worked out from main. A caller bound to orgs sees theirs.\n\n``total_size`` counts every row the caller sees, those in a ``state`` that needs no\ndecision included.",
         "operationId": "rule-decisions.list",
         "parameters": [
           {
@@ -46082,7 +46082,15 @@
             },
             "type": "array",
             "title": "Stops",
-            "description": "The running rules a held fetch would stop"
+            "description": "The names of the running rules a held fetch would stop"
+          },
+          "stops_titles": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Stops Titles",
+            "description": "The title of each rule in stops, by its name"
           },
           "stops_hash": {
             "type": "string",
@@ -56911,7 +56919,7 @@
           "state": {
             "type": "string",
             "title": "State",
-            "description": "noisy, unmeasured, version_waiting, waiting, rejected or name_taken"
+            "description": "noisy, unmeasured, version_waiting or name_taken, which a person decides on, or waiting or rejected, which need no decision"
           },
           "feed": {
             "type": "string",
@@ -57250,6 +57258,11 @@
             "type": "integer",
             "title": "Idle",
             "description": "Those turned off, not tried yet or taken by no source"
+          },
+          "to_decide": {
+            "type": "integer",
+            "title": "To Decide",
+            "description": "Those a person has to decide on for one of its orgs or more: noisy, unmeasured, version_waiting or name_taken in /rule-decisions. Each is in running, held or idle as well"
           }
         },
         "type": "object",
@@ -57257,7 +57270,8 @@
           "items",
           "running",
           "held",
-          "idle"
+          "idle",
+          "to_decide"
         ],
         "title": "RuleGroupCounts",
         "description": "How many of a group's items run, as main has them."
