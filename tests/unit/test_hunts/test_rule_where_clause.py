@@ -437,3 +437,14 @@ class TestRulesStoredBeforeSourcesWereRegistered:
         ]
 
         assert unsourced_rules(rows, _SOURCES.__contains__) == ["a", "b"]
+
+    def test_each_label_is_looked_up_once_however_many_rules_carry_it(self):
+        rows = [{"name": str(i), "source": "stale", "source_table": "events"} for i in range(3)]
+        asked: list[str] = []
+
+        def is_source(label: str) -> bool:
+            asked.append(label)
+            return label in _SOURCES
+
+        assert unsourced_rules(rows, is_source) == []
+        assert asked == ["stale", "events"]
