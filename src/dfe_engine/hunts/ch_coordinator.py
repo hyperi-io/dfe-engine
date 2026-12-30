@@ -176,6 +176,14 @@ _RUN_COLUMNS = [
 _ALERT_COLUMNS = ["alert_status", "alert_tries", "alert_error", "alert_owed"]
 _ERROR_LIMIT = 2000
 
+# The alert a fire's row still waits on, read out of the row a new one replaces.
+_KEPT_ALERT = ", ".join(
+    f"anyIf({column}, alert_status = {{waiting:String}})" for column in _ALERT_COLUMNS
+)
+
+# On ClickHouse's clock, as the KEDA query is, so no runner's clock disagrees with it.
+_DUE = "JSONExtractInt(alert_owed, 'next_try') <= toInt64(now())"
+
 
 def pending_runs_sql(qdb: str) -> str:
     """Each run-now still to serve, as ``hunt_id, fire``, bound on ``{now:Int64}``.
@@ -769,9 +777,7 @@ class ChCoordinator:
             # The executions list tells a failed attempt from a queued one by its error.
             error = error or "failed"
         if alert is None:
-            owed = ", ".join(
-                f"anyIf({column}, alert_status = {{waiting:String}})" for column in _ALERT_COLUMNS
-            )
+            owed = _KEPT_ALERT
             bound: dict[str, str | int] = {"waiting": AlertStatus.WAITING.value}
         else:
             owed = (
@@ -851,9 +857,8 @@ class ChCoordinator:
             # Keeps the FINAL read to the keys that ever waited.
             f"WHERE (hunt_id, fire) IN (SELECT hunt_id, fire FROM {self._qdb}.hunt_run "
             "WHERE alert_status = {waiting:String}) AND alert_status = {waiting:String} "
-            "AND JSONExtractInt(alert_owed, 'next_try') <= {now:Int64} "
-            "ORDER BY since, hunt_id, fire",
-            parameters={"waiting": AlertStatus.WAITING.value, "now": self.now()},
+            f"AND {_DUE} ORDER BY since, hunt_id, fire",
+            parameters={"waiting": AlertStatus.WAITING.value},
             settings=READ_SETTINGS,
         ).result_rows
         return [
@@ -863,16 +868,25 @@ class ChCoordinator:
 
     def owed_alert(self, hunt_id: str, fire: int) -> RunAlert | None:
         """The alert the fire's row still waits on, or None."""
+        read = self._read_alert(hunt_id, fire)
+        return read[0] if read else None
+
+    def due_alert(self, hunt_id: str, fire: int) -> tuple[RunAlert, int] | None:
+        """The alert the fire's row waits on and ClickHouse's time, or None where none is due."""
+        return self._read_alert(hunt_id, fire, f"AND {_DUE}")
+
+    def _read_alert(self, hunt_id: str, fire: int, only: str = "") -> tuple[RunAlert, int] | None:
         rows = self._ch.query(
-            f"SELECT alert_tries, alert_error, alert_owed FROM {self._qdb}.hunt_run FINAL "  # noqa: S608 - quoted configured database, values bound
-            "WHERE hunt_id = {h:String} AND fire = {f:Int64} AND alert_status = {waiting:String}",
+            "SELECT alert_tries, alert_error, alert_owed, toInt64(now()) "  # noqa: S608 - quoted configured database, values bound
+            f"FROM {self._qdb}.hunt_run FINAL WHERE hunt_id = {{h:String}} "
+            f"AND fire = {{f:Int64}} AND alert_status = {{waiting:String}} {only}",
             parameters={"h": hunt_id, "f": fire, "waiting": AlertStatus.WAITING.value},
             settings=READ_SETTINGS,
         ).result_rows
         if not rows:
             return None
-        tries, error, owed = rows[0]
-        return RunAlert.waiting(int(tries), str(error), str(owed))
+        tries, error, owed, now = rows[0]
+        return RunAlert.waiting(int(tries), str(error), str(owed)), int(now)
 
     def fire_held(self, hunt_id: str, fire: int) -> bool:
         """Whether any runner's marker on the hunt is live for *fire*.
@@ -925,13 +939,24 @@ class ChCoordinator:
         """Mark a hunt due at *fire*, for the running runner to claim on its next poll.
 
         This is the whole of run-now: no push, no listener. The runner reads these
-        with the same never-double-run machinery it uses for a scheduled fire.
+        with the same never-double-run machinery it uses for a scheduled fire. An alert
+        that an earlier fire of the same second still waits on stays on the row.
         """
-        self._ch.insert(
-            "hunt_run",
-            [[hunt_id, fire, "requested", 0]],
-            column_names=["hunt_id", "fire", "status", "rows_written"],
-            database=self._db,
+        self._with_quorum(
+            lambda: self._ch.command(
+                f"INSERT INTO {self._qdb}.hunt_run "  # noqa: S608 - quoted configured database, values bound
+                f"(hunt_id, fire, status, rows_written, {', '.join(_ALERT_COLUMNS)}, updated) "
+                f"SELECT {{hunt_id:String}}, {{fire:Int64}}, 'requested', 0, {_KEPT_ALERT}, "
+                "greatest(now64(3), max(updated) + toIntervalMillisecond(1)) "
+                f"FROM {self._qdb}.hunt_run FINAL "
+                "WHERE hunt_id = {hunt_id:String} AND fire = {fire:Int64}",
+                parameters={
+                    "hunt_id": hunt_id,
+                    "fire": fire,
+                    "waiting": AlertStatus.WAITING.value,
+                },
+                settings={**self._lease_writes(), **READ_SETTINGS},
+            )
         )
 
     def pending_runs(self, now: int | None = None) -> dict[str, int]:

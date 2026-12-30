@@ -483,7 +483,7 @@ class HuntRunner:
                     error=text[:2000],
                     duration_ms=duration_s * 1000,
                     run_now=run_now,
-                    alert=alert,
+                    alert=alert and self._worker.joined_alert(spec, fire, alert),
                 )
                 return
             except Exception as record_exc:

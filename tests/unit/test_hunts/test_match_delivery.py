@@ -102,6 +102,9 @@ class _Coordinator:
     def owed_alerts(self) -> list:
         return []
 
+    def owed_alert(self, hunt_id: str, fire: int) -> None:
+        return None
+
     def now(self) -> int:
         return 0
 
@@ -259,13 +262,20 @@ _REMOVED_CHANNEL = "hunt channel 1 (00000000)"
             Miss("was not found"),
             id="a_name_the_hunt_still_has_is_kept",
         ),
-        pytest.param("late", {}, Miss("was not found", gone=True), id="a_name_the_hunt_dropped"),
+        pytest.param(
+            "up", {}, Miss("is no longer on the hunt", gone=True), id="a_name_the_hunt_dropped"
+        ),
         pytest.param("late", None, Miss("was not found"), id="a_name_with_the_hunt_unread"),
-        pytest.param("off", {}, Miss("is disabled", gone=True), id="a_disabled_destination"),
+        pytest.param(
+            "off",
+            {"destinations": ["off"]},
+            Miss("is disabled", gone=True),
+            id="a_disabled_destination",
+        ),
         pytest.param(
             _REMOVED_CHANNEL,
             {"channels": ["json://example.invalid/x"]},
-            Miss("is no longer configured", gone=True),
+            Miss("is no longer on the hunt", gone=True),
             id="a_removed_channel",
         ),
         pytest.param(
@@ -280,6 +290,7 @@ def test_a_destination_that_cannot_be_sent_to_is_kept_or_given_up(tmp_path, name
     secrets = SecretsSettings(provider="file", path=str(tmp_path / "secrets"))
     registry = AlertDestinationRegistry(secrets=build_secrets(secrets))
     registry.add(AlertDestination(name="off", url="json://example.invalid/x", enabled=False))
+    registry.add(AlertDestination(name="up", url="json://example.invalid/y"))
 
     assert MatchNotifier(registry).send(name, alerts, "title", "body") == want
 

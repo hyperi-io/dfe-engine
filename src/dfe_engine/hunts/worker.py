@@ -956,7 +956,9 @@ class HuntWorker:
         # Timed before the estimate, which is a preview read and not part of the fire.
         elapsed = time.monotonic() - began
         window_minutes, estimate = self._execution_cost(spec, batched_per_minute)
-        alert = self._alerts.start(spec, written, matched) if self._alerts else None
+        alert = (
+            self._alerts.start(spec, scheduled_start, written, matched) if self._alerts else None
+        )
         self._coord.check_lease(spec.hunt_id)
         # Past the watermark no fire would find these matches again, so their alert is stored first.
         self._coord.record_run(
@@ -1006,7 +1008,13 @@ class HuntWorker:
         stored = self._stored.pop(spec.hunt_id, None) or _Stored()
         if self._alerts is None or (stored.on_row and stopped is None):
             return None
-        return self._alerts.failed(spec, stored.rows, stored.matched, stopped)
+        # The matches on the row are joined from there.
+        found = _Stored() if stored.on_row else stored
+        return self._alerts.failed(spec, found.rows, found.matched, stopped)
+
+    def joined_alert(self, spec: HuntSpec, fire: int, alert: RunAlert) -> RunAlert:
+        """*alert* with the message the fire's row still waits on, for the row to hold both."""
+        return self._alerts.joined(spec.hunt_id, fire, alert) if self._alerts else alert
 
     def send_unrecorded(self, spec: HuntSpec, alert: RunAlert) -> None:
         """Send an alert no run row holds, once to each destination."""

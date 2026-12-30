@@ -25,7 +25,7 @@ from scalo.logger import logger
 from dfe_engine.hunts.ch_coordinator import ALERT_MARK, ChCoordinator, OwedAlert
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntSpec
-from dfe_engine.hunts.run_alert import Miss, RunAlert
+from dfe_engine.hunts.run_alert import AlertStatus, Miss, RunAlert
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 
 # Retries run between ticks, so one tick spends no longer than this on them.
@@ -69,17 +69,23 @@ class RunAlerts:
         self._monotonic = monotonic
 
     def start(
-        self, spec: HuntSpec, rows_written: int, matched: Mapping[str, int] | None
+        self, spec: HuntSpec, fire: int, rows_written: int, matched: Mapping[str, int] | None
     ) -> RunAlert | None:
-        """The fire's alert with its first try begun, for the run row to hold before it is sent."""
+        """The fire's alert with a try begun, for the run row to hold before it is sent."""
         now = self._coord.now()
         alert = self._notifier.compose(spec, rows_written, matched, now)
-        return alert.started(now, self._limit) if alert else None
+        return self.joined(spec.hunt_id, fire, alert).started(now, self._limit) if alert else None
+
+    def joined(self, hunt_id: str, fire: int, alert: RunAlert) -> RunAlert:
+        """*alert* with the message the fire's row still waits on from an earlier try."""
+        waiting = self._coord.owed_alert(hunt_id, fire)
+        return waiting.joined(alert) if waiting else alert
 
     def send(self, spec: HuntSpec, fire: int, alert: RunAlert) -> None:
         """Send a fire's alert under the hunt's own lease. It never raises."""
         try:
-            self._deliver(spec.hunt_id, fire, alert, spec.alerts, spec.hunt_id, {})
+            now = self._coord.now()
+            self._deliver(spec.hunt_id, fire, alert, spec.alerts, spec.hunt_id, {}, {}, now)
         except Exception as exc:  # the row says it is waiting, so a later tick takes it up
             logger.warning(
                 "hunt alert left for a later tick",
@@ -127,7 +133,7 @@ class RunAlerts:
             logger.warning("waiting hunt alerts unreadable this tick", error=str(exc))
             return
         began = self._monotonic()
-        # A destination that misses one is not tried again this tick.
+        # A destination found down is sent nothing more this tick.
         down: dict[str, Miss] = {}
         by_hunt = sorted(due, key=lambda owed: owed.hunt_id)
         hunts = [list(group) for _, group in groupby(by_hunt, key=lambda owed: owed.hunt_id)]
@@ -139,18 +145,12 @@ class RunAlerts:
             except Exception as exc:  # one hunt's alerts don't hold back another's
                 logger.warning("hunt alert retry failed", hunt_id=owed[0].hunt_id, error=str(exc))
 
-    def _expired(self, since: int) -> bool:
-        return self._coord.now() >= since + self._limit
-
     def _retry_hunt(self, owed: Sequence[OwedAlert], down: dict[str, Miss], began: float) -> None:
-        worth = [o for o in owed if self._expired(o.since) or not set(o.names) <= down.keys()]
-        if not worth:
-            return
-        hunt_id = worth[0].hunt_id
+        hunt_id = owed[0].hunt_id
         key = f"{hunt_id}{ALERT_MARK}"
-        if not self._coord.try_claim(key, worth[0].fire):
+        if not self._coord.try_claim(key, owed[0].fire):
             return
-        with self._coord.held(key, worth[0].fire):
+        with self._coord.held(key, owed[0].fire):
             alerts: Mapping[str, Any] | None = None
             try:
                 alerts = self._alerts_of(hunt_id)
@@ -158,22 +158,62 @@ class RunAlerts:
             except Exception as exc:  # unread is not deleted: each destination stays owed
                 logger.warning("hunt alerts unreadable", hunt_id=hunt_id, error=str(exc))
                 deleted = False
-            for one in worth:
+            for one in owed:
                 if self._monotonic() - began > _TICK_SECONDS:
                     return
-                # The fire that wrote it may still be sending it.
-                if self._coord.fire_held(hunt_id, one.fire):
-                    continue
-                kept = self._coord.owed_alert(hunt_id, one.fire)
-                if kept is None or kept.next_try > self._coord.now():
-                    continue
-                if deleted:
-                    self._save(hunt_id, one.fire, kept.dropped("the hunt was deleted"))
-                    continue
-                trying = kept.started(self._coord.now(), self._limit)
-                # Stored first, so a runner that stops mid-send leaves it waiting its turn.
-                self._save(hunt_id, one.fire, trying, count=False)
-                self._deliver(hunt_id, one.fire, trying, alerts, key, down)
+                try:
+                    self._retry_one(hunt_id, one.fire, alerts, down, deleted=deleted)
+                except _LostTurnError as exc:  # the hunt's other alerts are still this sender's
+                    logger.warning(
+                        "hunt alert left to its later sender",
+                        hunt_id=hunt_id,
+                        fire=one.fire,
+                        error=str(exc),
+                    )
+
+    def _retry_one(
+        self,
+        hunt_id: str,
+        fire: int,
+        alerts: Mapping[str, Any] | None,
+        down: dict[str, Miss],
+        *,
+        deleted: bool,
+    ) -> None:
+        # The fire that wrote it may still be sending it.
+        if self._coord.fire_held(hunt_id, fire):
+            return
+        due = self._coord.due_alert(hunt_id, fire)
+        if due is None:
+            return
+        kept, now = due
+        if deleted:
+            self._save(hunt_id, fire, kept.dropped("the hunt was deleted"))
+            return
+        known = self._known_misses(kept.owed, alerts, down)
+        if len(known) == len(kept.owed):
+            left = kept.put_off(known, now, self._limit)
+            self._save(hunt_id, fire, left, count=left.status is not AlertStatus.WAITING)
+            return
+        trying = kept.started(now, self._limit)
+        # Stored first, so a runner that stops mid-send leaves it waiting its turn.
+        self._save(hunt_id, fire, trying, count=False)
+        self._deliver(hunt_id, fire, trying, alerts, f"{hunt_id}{ALERT_MARK}", known, down, now)
+
+    def _known_misses(
+        self, owed: Sequence[str], alerts: Mapping[str, Any] | None, down: Mapping[str, Miss]
+    ) -> dict[str, Miss]:
+        """Why each of *owed* would miss a send, read only where one of them is *down*."""
+        if down.keys().isdisjoint(owed):
+            return {}
+        misses = {}
+        for name in owed:
+            miss = self._notifier.unsendable(name, alerts)
+            if miss is None and name in down:
+                miss = Miss(f"{down[name].reason} just before, so this was not sent", down=True)
+            if miss:
+                misses[name] = miss
+        return misses
 
     def _deliver(
         self,
@@ -182,19 +222,26 @@ class RunAlerts:
         alert: RunAlert,
         alerts: Mapping[str, Any] | None,
         lease: str,
+        known: Mapping[str, Miss],
         down: dict[str, Miss],
+        now: int,
     ) -> None:
-        """Send *alert* to each destination owed it, under the lease *lease* holds."""
+        """Send *alert* to each destination owed it that isn't in *known*, under *lease*.
+
+        One found down is added to *down*. An alert past its limit at *now* ends here.
+        """
         misses: dict[str, Miss] = {}
         alert = left = replace(alert, row_tries=alert.tries)
         stores = True
         for position, name in enumerate(alert.owed, 1):
             self._coord.check_lease(lease)
-            miss = down.get(name) or self._notifier.send(name, alerts, alert.title, alert.body)
+            miss = known.get(name)
+            if miss is None:
+                miss = self._notifier.send(name, alerts, alert.title, alert.body)
+                if miss and miss.down:
+                    down[name] = miss
             if miss:
                 misses[name] = miss
-                if not miss.gone:
-                    down[name] = miss
                 continue
             left = left.taken_by(name)
             # Kept as each takes it, so it isn't sent again to one that answered.
@@ -208,7 +255,7 @@ class RunAlerts:
                     logger.warning(
                         "hunt alert progress not stored", hunt_id=hunt_id, error=str(exc)
                     )
-        self._save(hunt_id, fire, alert.ended(misses, self._coord.now(), self._limit))
+        self._save(hunt_id, fire, alert.ended(misses, now, self._limit))
 
     def _save(self, hunt_id: str, fire: int, alert: RunAlert, *, count: bool = True) -> None:
         if not self._coord.record_alert(hunt_id, fire, alert):

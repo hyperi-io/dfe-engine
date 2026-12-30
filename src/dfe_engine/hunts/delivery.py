@@ -47,6 +47,11 @@ _GLOBAL_CHANNEL = "global channel"
 # The HTTP status as Apprise's webhook services log a refusal.
 _STATUS = re.compile(r"error=(\d{3})\b")
 
+# How Apprise's services log a connection that was refused, dropped or timed out.
+_NO_ANSWER = re.compile(r"connection (error|timeout)|exception( received|:)", re.IGNORECASE)
+
+_TOO_MANY_REQUESTS = 429
+
 DispatcherFactory = Callable[[AlertConfig], AlertDispatcher]
 """Builds the dispatcher for one config."""
 
@@ -175,8 +180,17 @@ class MatchNotifier:
             return Miss("did not take it")
         if sent:
             return None
-        status = _STATUS.search(said.getvalue())
-        return Miss(f"answered {status[1]}" if status else "did not take it")
+        words = said.getvalue()
+        if status := _STATUS.search(words):
+            code = int(status[1])
+            return Miss(f"answered {code}", down=code >= 500 or code == _TOO_MANY_REQUESTS)
+        if _NO_ANSWER.search(words):
+            return Miss("did not answer", down=True)
+        return Miss("did not take it")
+
+    def unsendable(self, name: str, alerts: Mapping[str, Any] | None) -> Miss | None:
+        """Why nothing can be sent to *name* as it is configured now, or None."""
+        return self._url_of(name, alerts)[1]
 
     def _owed(self, spec: HuntSpec) -> tuple[str, ...]:
         """The names of the destinations the hunt's alert goes to, one for each URL."""
@@ -220,15 +234,17 @@ class MatchNotifier:
             for url in channels:
                 if name.endswith(f"({_digest(url)})"):
                     return url, None
-            return "", Miss("is no longer configured", gone=True)
+            where = "configured" if name.startswith(_GLOBAL_CHANNEL) else "on the hunt"
+            return "", Miss(f"is no longer {where}", gone=True)
+        if alerts is not None and name not in map(str, alerts.get("destinations") or []):
+            return "", Miss("is no longer on the hunt", gone=True)
         if self._registry is None:
             return "", Miss("was not found", gone=True)
         try:
             destination = self._registry.get(name)
         except KeyError:
             # A mirrored Secret can reach the runner late, so a name the hunt still has is kept.
-            named = alerts is None or name in (alerts.get("destinations") or [])
-            return "", Miss("was not found", gone=not named)
+            return "", Miss("was not found")
         except Exception as exc:
             logger.warning("alert destination not read", destination=name, error=type(exc).__name__)
             return "", Miss("could not be read")

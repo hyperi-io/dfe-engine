@@ -107,7 +107,7 @@ def test_queueing_a_run_needs_the_execute_grant(client, viewer_headers, created_
 class _RefusingDriver:
     """Driver-shaped client that refuses the connection, like a ClickHouse that is down."""
 
-    def insert(self, *args, **kwargs):
+    def query(self, *args, **kwargs):
         raise ConnectionError("[Errno 111] Connection refused")
 
     def close(self) -> None:
@@ -117,8 +117,8 @@ class _RefusingDriver:
 class _BrokenDriver:
     """Driver-shaped client with a programming fault - reachable, but the call is wrong."""
 
-    def insert(self, *args, **kwargs):
-        raise TypeError("insert() got an unexpected keyword argument 'column_names'")
+    def query(self, *args, **kwargs):
+        raise TypeError("query() got an unexpected keyword argument 'column_names'")
 
     def close(self) -> None:
         return None

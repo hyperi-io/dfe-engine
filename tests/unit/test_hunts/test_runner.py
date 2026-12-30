@@ -1059,6 +1059,9 @@ class _LimitWorker(_Worker):
     def failed_alert(self, spec, stopped: str | None) -> object | None:
         return stopped and f"stopped: {stopped}"
 
+    def joined_alert(self, spec, fire: int, alert: object) -> object:
+        return alert
+
 
 def test_an_auto_disabled_hunt_in_hunt_state_is_never_fired():
     from dfe_engine.hunts.hunt_spec import HuntSpec

@@ -40,7 +40,7 @@ class _RecordingConnectClient:
         self.inserts.append((table, data, kwargs))
         return None
 
-    def query(self, sql, **_kwargs):
+    def query(self, _query, *_args, **_kwargs):
         return SimpleNamespace(result_rows=[])
 
     def command(self, sql, parameters=None, **_kwargs):
@@ -87,11 +87,10 @@ def test_the_api_client_can_insert_rows(wrapper_over_recorder):
 def test_a_coordinator_over_the_api_client_queues_a_run(wrapper_over_recorder):
     client, recorder = wrapper_over_recorder
     ChCoordinator(client, database="dfe").request_run("visible_hunt", 1_700_000_000)
-    table, data, kwargs = recorder.inserts[0]
-    assert table == "hunt_run"
-    assert data == [["visible_hunt", 1_700_000_000, "requested", 0]]
-    assert kwargs["column_names"] == ["hunt_id", "fire", "status", "rows_written"]
-    assert kwargs["database"] == "dfe"
+    [(sql, bound)] = recorder.commands
+    assert sql.startswith("INSERT INTO `dfe`.hunt_run ")
+    assert "'requested'" in sql
+    assert (bound["hunt_id"], bound["fire"]) == ("visible_hunt", 1_700_000_000)
 
 
 def test_a_coordinator_over_the_api_client_records_a_completed_run(wrapper_over_recorder):

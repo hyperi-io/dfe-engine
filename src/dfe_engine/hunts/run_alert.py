@@ -35,10 +35,12 @@ class Miss:
     Attributes:
         reason: Fixed words that follow the destination's name.
         gone: Whether the destination is no longer configured, so it isn't tried again.
+        down: Whether it would have missed any message, so it is sent no other this tick.
     """
 
     reason: str
     gone: bool = False
+    down: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +55,7 @@ class RunAlert:
         next_try: When it is due again, in epoch seconds.
         status: Waiting, sent or failed.
         tries: How many times it was tried.
+        waits: How many waits it has begun, which sets how long the next one is.
         error: Why a destination last missed it.
         lost: The destinations given up on, each with why.
         row_tries: The tries its run row shows, which a rewrite must find there.
@@ -65,15 +68,41 @@ class RunAlert:
     next_try: int
     status: AlertStatus = AlertStatus.WAITING
     tries: int = 0
+    waits: int = 0
     error: str = ""
     lost: tuple[str, ...] = ()
     row_tries: int = 0
 
     def started(self, now: int, limit: int) -> RunAlert:
         """The alert as a try begins, due again after a wait that ends no later than *limit*."""
+        return replace(self._waiting_on(now, limit), tries=self.tries + 1)
+
+    def put_off(self, misses: Mapping[str, Miss], now: int, limit: int) -> RunAlert:
+        """The alert with no try made, as every destination owed it is in *misses*.
+
+        It is due again after the wait a try would have begun, and past *limit* it ends.
+        """
+        return self.ended(misses, now, limit)._waiting_on(now, limit)
+
+    def joined(self, later: RunAlert) -> RunAlert:
+        """This alert and *later* in one message, owed to the destinations of both."""
+        title = self.title if later.title in self.title else f"{self.title}; {later.title}"
+        return replace(
+            later,
+            title=title,
+            body=f"{self.body}\n\n{later.body}",
+            owed=tuple(dict.fromkeys(self.owed + later.owed)),
+            # A sender of the earlier message alone must not find this row to be its own.
+            since=max(later.since, self.since + 1),
+            tries=self.tries,
+            error=self.error,
+            lost=self.lost,
+        )
+
+    def _waiting_on(self, now: int, limit: int) -> RunAlert:
         # The exponent stops growing long after the cap holds.
-        wait = min(_FIRST_WAIT * 2 ** min(self.tries, 16), _LONGEST_WAIT)
-        return replace(self, tries=self.tries + 1, next_try=min(now + wait, self.since + limit))
+        wait = min(_FIRST_WAIT * 2 ** min(self.waits, 16), _LONGEST_WAIT)
+        return replace(self, waits=self.waits + 1, next_try=min(now + wait, self.since + limit))
 
     def taken_by(self, name: str) -> RunAlert:
         """The alert once destination *name* has it."""
@@ -117,6 +146,7 @@ class RunAlert:
                     "owed": self.owed,
                     "since": self.since,
                     "next_try": self.next_try,
+                    "waits": self.waits,
                     "lost": self.lost,
                 }
             )
@@ -138,6 +168,7 @@ class RunAlert:
             since=int(kept["since"]),
             next_try=int(kept["next_try"]),
             tries=tries,
+            waits=int(kept["waits"]),
             error=error,
             lost=tuple(kept["lost"]),
             row_tries=tries,

@@ -44,6 +44,7 @@ from scalo.logger import logger
 
 from dfe_engine.clickhouse.quoting import plain_column_name
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
+from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import ORG_LISTS, hunt_customers, hunt_tenant_ids
 from dfe_engine.hunts.delivery import alerts_block
@@ -229,8 +230,8 @@ def hunt_alerts(hunt_dir: str | Path, hunt_id: str) -> dict[str, Any] | None:
         The block, empty where the file has none, or None when the hunt has no file.
 
     Raises:
-        CheckoutMovingError: The hunts directory is gone or has moved on, so a missing
-            file doesn't mean the hunt was deleted.
+        CheckoutMovingError: The checkout is gone or has moved on, so a missing file
+            doesn't mean the hunt was deleted.
         yaml.YAMLError: The file doesn't parse.
     """
     directory = Path(hunt_dir).resolve()
@@ -239,9 +240,19 @@ def hunt_alerts(hunt_dir: str | Path, hunt_id: str) -> dict[str, Any] | None:
         definition = yaml_load(path)
         return alerts_block(definition) if isinstance(definition, dict) else {}
     # git-sync empties the old checkout only after its link has moved.
-    if not directory.is_dir() or Path(hunt_dir).resolve() != directory:
+    if not _is_whole(directory) or Path(hunt_dir).resolve() != directory:
         raise CheckoutMovingError(f"the hunts directory moved on while {hunt_id} was read")
     return None
+
+
+def _is_whole(hunts: Path) -> bool:
+    """Whether *hunts* is there, or gone from a checkout that is."""
+    stored = Path(default_registry().get("hunts").directory).parts
+    if hunts.is_dir() or hunts.parts[-len(stored) :] != stored:
+        return hunts.is_dir()
+    # Git keeps no empty directory, so deleting the last hunt takes the directory with it.
+    root = hunts.parents[len(stored) - 1]
+    return root.is_dir() and any(root.iterdir())
 
 
 def _one_revision(hunt_dir: str | Path, rules_dir: str | Path) -> tuple[Path, Path]:
