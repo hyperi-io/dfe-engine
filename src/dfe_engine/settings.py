@@ -3225,6 +3225,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_CLICKHOUSE_SECURE": "clickhouse.secure",
             "DFE_ENGINE_CLICKHOUSE_CLOUD_AUTOWAKE": "clickhouse.cloud.autowake",
             "DFE_ENGINE_HUNTS_SAFE_HORIZON": "hunts.safe_horizon",
+            "DFE_ENGINE_HUNTS_MEASURE_FIRE_COST": "hunts.measure_fire_cost",
             "DFE_ENGINE_DETECTION_GUARD_ENABLED": "hunts.detection_guard.enabled",
             "DFE_ENGINE_HUNTS_AUTODISABLE_ENABLED": "hunts.autodisable.enabled",
             "DFE_ENGINE_KAFKA_ENSURE_TOPICS": "kafka.ensure_topics",

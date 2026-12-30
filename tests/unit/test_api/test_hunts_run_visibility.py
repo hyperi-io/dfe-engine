@@ -12,6 +12,7 @@ and a queued run reports 503 only where trying again can help, 500 for anything 
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 import pytest
 from clickhouse_connect.driver.exceptions import DatabaseError
@@ -106,12 +107,15 @@ def test_queueing_a_run_needs_the_execute_grant(client, viewer_headers, created_
 
 
 class _RefusingDriver:
-    """Driver-shaped client that raises *fault*, like a ClickHouse that is down."""
+    """Driver-shaped client whose writes raise *fault*, like a ClickHouse that can't take one."""
 
     def __init__(self, fault: Exception) -> None:
         self._fault = fault
 
     def query(self, *args, **kwargs):
+        return SimpleNamespace(result_rows=[])
+
+    def command(self, *args, **kwargs):
         raise self._fault
 
     def close(self) -> None:
@@ -119,10 +123,13 @@ class _RefusingDriver:
 
 
 class _BrokenDriver:
-    """Driver-shaped client with a programming fault - reachable, but the call is wrong."""
+    """Driver-shaped client with a programming fault - reachable, but the write is wrong."""
 
     def query(self, *args, **kwargs):
-        raise TypeError("query() got an unexpected keyword argument 'column_names'")
+        return SimpleNamespace(result_rows=[])
+
+    def command(self, *args, **kwargs):
+        raise TypeError("command() got an unexpected keyword argument 'column_names'")
 
     def close(self) -> None:
         return None

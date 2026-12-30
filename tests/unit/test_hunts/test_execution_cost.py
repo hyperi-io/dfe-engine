@@ -7,12 +7,12 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The estimate stored on a fire is the preview of its compiled rules, read-only."""
 
-import time
 from types import SimpleNamespace
 
 import pytest
 from clickhouse_connect.driver.exceptions import DatabaseError
 
+from dfe_engine.hunts import execution_cost
 from dfe_engine.hunts.execution_cost import measure_hunt_cost
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.rule_creation_service import CostEstimate
@@ -114,19 +114,21 @@ def test_what_the_batches_matched_counts_towards_the_estimate():
     assert (estimate.estimated_rows, estimate.rows_in_window) == (30, 100)
 
 
-def test_counts_that_run_long_stop_and_leave_the_rest_unmeasured():
+def test_counts_that_run_long_stop_and_leave_the_rest_unmeasured(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(execution_cost, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
     class _Slow(_ClickHouse):
         def query(self, sql: str, settings: dict | None = None) -> SimpleNamespace:
-            time.sleep(0.02)
+            clock[0] += 31
             return super().query(sql, settings)
 
     client = _Slow([(10, 2), (10, 2)])
     rules = [_RULE, _RULE.model_copy(update={"where_clause": "b = 1"})]
     spec = HuntSpec(hunt_id="h", interval_seconds=60, tenant_ids=["acme"], queries=rules)
 
-    _window, raw = measure_hunt_cost(
-        client, spec, DetectionGuardSettings(preview_timeout_seconds=0.01)
-    )
+    guard = DetectionGuardSettings(preview_timeout_seconds=30)
+    _window, raw = measure_hunt_cost(client, spec, guard)
 
     estimate = CostEstimate.model_validate_json(raw)
     assert (len(client.queries), estimate.estimated_rows) == (1, 2)

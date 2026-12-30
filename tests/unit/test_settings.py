@@ -900,6 +900,8 @@ class TestEnvOverrides:
                 "3600",
                 3600,
             ),
+            ("hunts.alert_retry_seconds", "HUNTS_ALERT_RETRY_SECONDS", 86400, "0", 0),
+            ("hunts.measure_fire_cost", "HUNTS_MEASURE_FIRE_COST", False, "true", True),
             (
                 "transform_validation.dry_run_max_events",
                 "TRANSFORM_DRY_RUN_MAX_EVENTS",
@@ -973,6 +975,7 @@ class TestEnvOverrides:
     @pytest.mark.parametrize(
         "given",
         [
+            {"alert_retry_seconds": -1},
             {"phase_spread_fraction": 0},
             {"phase_spread_fraction": 1.5},
             {"autodisable": {"failures": 0}},
