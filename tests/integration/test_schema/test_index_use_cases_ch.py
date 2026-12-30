@@ -322,7 +322,8 @@ def _plan_indexes(client: Any, sql: str) -> list[dict[str, Any]]:
 
 def _pruning(client: Any, sql: str, index_names: set[str]) -> Pruning:
     entries = _plan_indexes(client, sql)
-    part_steps = [e for e in entries if e.get("Type") in ("MinMax", "Partition")]
+    # ClickHouse 26.3 names the first part step MinMax and 26.8 names it Min-Max.
+    part_steps = [e for e in entries if e.get("Type") in ("MinMax", "Min-Max", "Partition")]
     parts = (
         Layer(part_steps[0]["Initial Parts"], part_steps[-1]["Selected Parts"])
         if part_steps
