@@ -41,6 +41,7 @@ from dfe_engine.masking import (
     CREDENTIAL_MAP,
     CREDENTIAL_REFERENCE_PREFIXES,
     SECRET_GROUPS,
+    alert_channels,
     credential_name,
     hides_a_host,
     words,
@@ -1089,8 +1090,14 @@ def _require_unchanged_holder(
     if path in _DOCUMENT_ROOTS:
         return
     kept = stored if isinstance(stored, dict) else {}
+    holder = path.rpartition(".")[2]
     masked = {
-        key for key, item in value.items() if _holds_mask_near(item) and kept.get(key) is not None
+        key
+        for key, item in value.items()
+        if _holds_mask_near(item)
+        and kept.get(key) is not None
+        # An alert channel is a whole address, so no field beside it can point it elsewhere.
+        and not alert_channels(str(key), holder)
     }
     if not masked:
         return

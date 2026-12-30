@@ -102,6 +102,14 @@ beside its secret. A list of that name holds placements instead, and each entry'
 fields are judged by name.
 """
 
+ALERT_CHANNELS = frozenset({("alert", "channels"), ("alerts", "channels")})
+"""How a list of alert channels ends, under the name of the mapping holding it.
+
+A hunt's own ``alerts.channels`` and the engine's ``hunts.alert_channels`` hold Apprise
+addresses, and an address can carry its token in the path or the query, so each is
+masked whole.
+"""
+
 SECRET_GROUPS = ("secrets",)
 """The words of the chart mapping that switches each secret group on or off.
 
@@ -131,16 +139,30 @@ def _ends_in_any(parts: tuple[str, ...], endings: frozenset[tuple[str, ...]]) ->
     return any(parts[-len(ending) :] == ending for ending in endings)
 
 
+def alert_channels(name: str, parent: str = "") -> bool:
+    """Whether ``name``, in the mapping named ``parent``, is a list of alert channels or an entry.
+
+    An entry is spelled ``channels[0]``, as a flattened document spells it.
+    """
+    parts = words(name)
+    while parts and parts[-1].isdigit():
+        parts = parts[:-1]
+    return (*words(parent), *parts)[-2:] in ALERT_CHANNELS
+
+
 def credential_name(name: str, parent: str = "") -> bool:
     """Whether a field called ``name``, in the mapping named ``parent``, holds a credential.
 
     scalo's :func:`~scalo.logger.filters.is_credential_name` decides, after the engine's
-    rules: a last word in :data:`SETTING_WORDS` or an ending in :data:`SHOWN_ENDINGS`
-    holds a setting, and the words in :data:`OVERMATCHED_WORDS` are left out of the name
-    and of ``parent``. The name is judged again without a trailing word in
-    :data:`FORM_WORDS`, so ``key_pem`` under ``tls`` is the TLS key. ``parent`` qualifies
-    only a bare ``key`` or ``value``, as scalo reads it.
+    rules: :func:`alert_channels` are credentials, a last word in :data:`SETTING_WORDS`
+    or an ending in :data:`SHOWN_ENDINGS` holds a setting, and the words in
+    :data:`OVERMATCHED_WORDS` are left out of the name and of ``parent``. The name is
+    judged again without a trailing word in :data:`FORM_WORDS`, so ``key_pem`` under
+    ``tls`` is the TLS key. ``parent`` qualifies only a bare ``key`` or ``value``, as
+    scalo reads it.
     """
+    if alert_channels(name, parent):
+        return True
     parts = words(name)
     if not parts or parts[-1] in SETTING_WORDS or _ends_in_any(parts, SHOWN_ENDINGS):
         return False

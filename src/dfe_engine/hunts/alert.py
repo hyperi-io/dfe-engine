@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 import apprise
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scalo.expression import (
     evaluate_condition,
 )
@@ -339,12 +339,15 @@ class AlertDestinationRegistry:
         Skips unknown or disabled destinations with a warning.
         """
         urls: list[str] = []
-        for name in names:
+        for index, name in enumerate(names):
             url = self.resolve(name)
             if url:
                 urls.append(url)
-            else:
+            elif is_destination_name(name):
                 logger.warning(f"Alert destination '{name}' not found or disabled, skipping")
+            else:
+                # An address written in place of a name would show here.
+                logger.warning("Alert destination is not a valid name, skipping", index=index)
         return urls
 
     def close(self) -> None:
@@ -375,6 +378,8 @@ class AlertTrigger(BaseModel):
         AlertTrigger(when="result_count >= 10")
     """
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     when: str = Field(..., description="CEL condition expression")
 
     @field_validator("when")
@@ -382,12 +387,15 @@ class AlertTrigger(BaseModel):
     def _validate_when(cls, v: str) -> str:
         errors = validate_expression(v)
         if errors:
-            raise ValueError(f"Invalid alert trigger expression: {'; '.join(errors)}")
+            raise ValueError("Invalid alert trigger expression")
         return v
 
 
 class AlertConfig(BaseModel):
     """Alert configuration for a hunt or globally."""
+
+    # An address can sit in the wrong field, and pydantic quotes a refused value in its error.
+    model_config = ConfigDict(hide_input_in_errors=True)
 
     channels: list[str] = Field(default_factory=list, description="Apprise notification URLs")
     triggers: list[AlertTrigger] = Field(
@@ -587,7 +595,9 @@ def build_alert_config(
     if destination_names and destination_registry is not None:
         channels.extend(destination_registry.resolve_many(destination_names))
     elif destination_names:
-        logger.warning(f"Hunt references destinations {destination_names} but no registry provided")
+        logger.warning(
+            "Hunt references destinations but no registry provided", count=len(destination_names)
+        )
 
     # Raw channel URLs (backward compat)
     raw_channels = alerts_section.get("channels", [])

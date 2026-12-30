@@ -127,10 +127,10 @@ def shown_vars(request: Request, user: Any, gc: GitCrud, cls: str, name: str) ->
     Raises:
         ResourceNotFoundError: The resource does not exist. The caller maps it.
     """
-    doc = gc.get(cls, name)
     if cls == ACTION_CLASS:
-        sites = sees_relays(request, user, "org_read")
-        doc = ActionStore(gc).shown_doc(name, doc, sites=sites)
+        doc = ActionStore(gc).shown_doc(name, sites=sees_relays(request, user, "org_read"))
+    else:
+        doc = gc.get(cls, name)
     try:
         shown = contract.redact_resource(shown_bindings(request, user, doc))
     except contract.ContractError as exc:

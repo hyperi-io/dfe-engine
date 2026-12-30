@@ -19,6 +19,7 @@ from .actions import (
     CredentialInActionError,
     InvalidDocumentError,
     InvalidParamsError,
+    UnloadableActionError,
     resolve_params,
 )
 from .models import ActionDef, ParamSpec, ProtectedPolicy, VarChange, is_unset, param_ref
@@ -36,6 +37,7 @@ __all__ = [
     "PolicyStore",
     "ProtectedPolicy",
     "ProtectedVarError",
+    "UnloadableActionError",
     "VarChange",
     "is_unset",
     "param_ref",
