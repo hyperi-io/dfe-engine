@@ -52,6 +52,7 @@ from dfe_engine.api.deps import (
     get_clickhouse_client,
     get_interactive_clickhouse_client,
     held_tenant_ids,
+    reads_every_org,
     refuse_unheld_orgs,
     refuse_unknown_orgs,
     registered_orgs,
@@ -63,6 +64,7 @@ from dfe_engine.api.errors import ErrorCode, backend_failure
 from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
+from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.governance.actions import hunt_as_written
@@ -99,7 +101,9 @@ from dfe_engine.hunts.rule_names import (
 )
 from dfe_engine.hunts.rule_registry import RuleNotFoundError
 from dfe_engine.hunts.rule_rewriter import RuleRewriter
+from dfe_engine.hunts.run_alert import AlertStatus, reasons_alone
 from dfe_engine.hunts.run_status import (
+    AlertState,
     HuntExecutionRow,
     RunStatus,
     clear_auto_disable,
@@ -755,6 +759,35 @@ class HuntCreateRequest(HuntWriteRequest):
         return v
 
 
+class ExecutionAlert(BaseModel):
+    """What became of the alert a fire owed."""
+
+    state: AlertStatus = Field(
+        description=(
+            "waiting to be tried again, sent to every destination, or failed: at least one "
+            "destination was given up on"
+        )
+    )
+    tries: int = Field(description="How many times it was tried")
+    error: str | None = Field(
+        default=None,
+        description=(
+            "Why a destination last missed it, in fixed words, each after the destination's "
+            "name where the caller may see it (alert:read). Null when there is none"
+        ),
+    )
+    waiting_for: list[str] = Field(
+        description=(
+            "The destinations that haven't taken it yet. Empty once it is sent or failed, "
+            "and for a caller without alert:read"
+        )
+    )
+    next_try_time: int | None = Field(
+        default=None,
+        description="Epoch seconds when it is next tried. Null unless it is waiting",
+    )
+
+
 class HuntExecution(BaseModel):
     """One finished fire of a hunt, as it went for a rule where one is asked about.
 
@@ -783,6 +816,14 @@ class HuntExecution(BaseModel):
         description="Lookback the alert-volume estimate counted over, 0 when it was not measured"
     )
     cost_estimate: CostEstimate
+    alert: ExecutionAlert | None = Field(
+        default=None,
+        description=(
+            "The alert of the whole hunt fire, or null where it owed none. One message covers "
+            "every rule of the hunt that matched, so a rule's list can show an alert for a "
+            "fire in which that rule matched nothing"
+        ),
+    )
 
 
 class HuntRunQueued(BaseModel):
@@ -1175,14 +1216,37 @@ def _execution_cost(row: HuntExecutionRow) -> CostEstimate:
     )
 
 
+def _shown_alert(alert: AlertState | None, *, named: bool) -> ExecutionAlert | None:
+    """The stored alert as a caller sees it, with destination names only if *named*."""
+    if alert is None:
+        return None
+    error = alert.error if named else reasons_alone(alert.error)
+    return ExecutionAlert(
+        state=alert.state,
+        tries=alert.tries,
+        error=error or None,
+        waiting_for=list(alert.waiting_for) if named else [],
+        next_try_time=alert.next_try_time,
+    )
+
+
 def executions_page[T: HuntExecution](
-    shown: type[T], query: Any, read: Callable[..., tuple[list[HuntExecutionRow], int]]
+    shown: type[T],
+    query: Any,
+    read: Callable[..., tuple[list[HuntExecutionRow], int]],
+    *,
+    request: Request,
+    user: AuthContext,
 ) -> Page[T]:
     """One page of the finished fires *read* returns, each as *shown*.
 
     Raises:
         ProblemError: 503 where ClickHouse can't be reached, 500 for any other failure.
     """
+    # The check the destination list makes of a caller who asks for a hunt's destinations.
+    named = not request.app.state.settings.auth.enabled or reads_every_org(
+        request, user, scopes_dict["alert_read"]
+    )
     start = decode_page_token(query) + query.skip
     end = start + query.page_size
     try:
@@ -1211,6 +1275,7 @@ def executions_page[T: HuntExecution](
                 "hunt_name": row.hunt_id,
                 "error": row.error or None,
                 "cost_estimate": _execution_cost(row),
+                "alert": _shown_alert(row.alert, named=named),
             }
         )
         for row in rows
@@ -1225,7 +1290,12 @@ def executions_page[T: HuntExecution](
     dependencies=[Depends(require_platform_action(scopes_dict["hunt_read"]))],
 )
 def list_hunt_executions(
-    name: str, registry: HuntConfigReg, query: ListParams, settings: Settings
+    name: str,
+    registry: HuntConfigReg,
+    query: ListParams,
+    settings: Settings,
+    user: CurrentUser,
+    request: Request,
 ) -> Page[HuntExecution]:
     """List one hunt's finished fires, newest first.
 
@@ -1246,6 +1316,8 @@ def list_hunt_executions(
         HuntExecution,
         query,
         lambda **page: read_hunt_executions(*_data_database_client(settings), name, **page),
+        request=request,
+        user=user,
     )
 
 

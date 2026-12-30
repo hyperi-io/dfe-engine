@@ -41229,6 +41229,16 @@
         "title": "AlertDestinationSummary",
         "description": "An alert destination in a listing, without its URL."
       },
+      "AlertStatus": {
+        "type": "string",
+        "enum": [
+          "waiting",
+          "sent",
+          "failed"
+        ],
+        "title": "AlertStatus",
+        "description": "What a run shows for its alert."
+      },
       "AlertsDestinationsOrderBy": {
         "type": "string",
         "enum": [
@@ -45610,6 +45620,59 @@
         "title": "DryRunResponse",
         "description": "A dry run's per-event outcomes and totals."
       },
+      "ExecutionAlert": {
+        "properties": {
+          "state": {
+            "$ref": "#/components/schemas/AlertStatus",
+            "description": "waiting to be tried again, sent to every destination, or failed: at least one destination was given up on"
+          },
+          "tries": {
+            "type": "integer",
+            "title": "Tries",
+            "description": "How many times it was tried"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why a destination last missed it, in fixed words, each after the destination's name where the caller may see it (alert:read). Null when there is none"
+          },
+          "waiting_for": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Waiting For",
+            "description": "The destinations that haven't taken it yet. Empty once it is sent or failed, and for a caller without alert:read"
+          },
+          "next_try_time": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Try Time",
+            "description": "Epoch seconds when it is next tried. Null unless it is waiting"
+          }
+        },
+        "type": "object",
+        "required": [
+          "state",
+          "tries",
+          "waiting_for"
+        ],
+        "title": "ExecutionAlert",
+        "description": "What became of the alert a fire owed."
+      },
       "ExternalConnectionModel": {
         "properties": {
           "role": {
@@ -47676,6 +47739,17 @@
           },
           "cost_estimate": {
             "$ref": "#/components/schemas/CostEstimate"
+          },
+          "alert": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionAlert"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The alert of the whole hunt fire, or null where it owed none. One message covers every rule of the hunt that matched, so a rule's list can show an alert for a fire in which that rule matched nothing"
           }
         },
         "type": "object",
@@ -57028,6 +57102,17 @@
           },
           "cost_estimate": {
             "$ref": "#/components/schemas/CostEstimate"
+          },
+          "alert": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionAlert"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The alert of the whole hunt fire, or null where it owed none. One message covers every rule of the hunt that matched, so a rule's list can show an alert for a fire in which that rule matched nothing"
           },
           "hunt_name": {
             "type": "string",

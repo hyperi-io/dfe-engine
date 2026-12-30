@@ -347,3 +347,125 @@ def test_a_direct_query_hunt_with_no_rules_is_a_detail_not_a_500():
     assert detail.rules == []
     assert detail.query == "SELECT 1 WHERE {window}"
     assert detail.enabled is True
+
+
+class _RunRowsClient:
+    """A ClickHouse client whose one finished fire carries the given alert columns."""
+
+    def __init__(self, hunt_id: str, alert: list) -> None:
+        self._row = [hunt_id, 1700000000, "completed", 3, "", 12.0, 5, "", *alert]
+
+    def query(self, sql: str, parameters: dict | None = None):
+        rows = [[1]] if sql.startswith("SELECT count()") else [self._row]
+        return type("Result", (), {"result_rows": rows})()
+
+
+@pytest.fixture
+def hunt_only_headers(app, client, admin_headers) -> dict[str, str]:
+    """A caller who reads every hunt and rule, and holds no alert:read."""
+    role = {"name": "run_reader", "permissions": ["hunt:read", "rule:read"]}
+    assert client.post("/api/v1/auth/roles", json=role, headers=admin_headers).status_code == 201
+    app.state.group_store.create("run-readers", roles=["run_reader"], members=["reader"])
+    account = {
+        "name": "Run Reader",
+        "username": "reader",
+        "password": "pw-reader-123456",
+        "groups": ["run-readers"],
+    }
+    made = client.post("/api/v1/auth/accounts", json=account, headers=admin_headers)
+    assert made.status_code == 201, made.text
+    login = client.post(
+        "/api/v1/auth/login", json={"username": "reader", "password": account["password"]}
+    )
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+@pytest.fixture
+def listed_rule(client, admin_headers, created_hunt) -> str:
+    """A second rule of the hunt, saved through the API so the rule routes read it."""
+    rule = {
+        "name": "listed",
+        "display_name": "Listed",
+        "severity": "high",
+        "source": "main",
+        "where_clause": "severity = 'high'",
+        "estimate_cost": False,
+    }
+    made = client.post("/api/v1/rules", json=rule, headers=admin_headers)
+    assert made.status_code == 201, made.text
+    saved = client.put(
+        f"/api/v1/hunts/{created_hunt}",
+        json=_update_body(rules=["certutil", "listed"]),
+        headers=admin_headers,
+    )
+    assert saved.status_code == 200, saved.text
+    return rule["name"]
+
+
+_MISSED = "ops answered 503; hunt channel 1 (0a1b2c3d) did not answer"
+
+
+@pytest.mark.parametrize(
+    ("caller", "columns", "shown"),
+    [
+        pytest.param(
+            "viewer_headers",
+            ["waiting", 2, _MISSED, ["ops", "hunt channel 1 (0a1b2c3d)"], 1700000060],
+            {
+                "state": "waiting",
+                "tries": 2,
+                "error": _MISSED,
+                "waiting_for": ["ops", "hunt channel 1 (0a1b2c3d)"],
+                "next_try_time": 1700000060,
+            },
+            id="waiting",
+        ),
+        pytest.param(
+            "viewer_headers",
+            ["sent", 1, "", [], 0],
+            {"state": "sent", "tries": 1, "error": None, "waiting_for": [], "next_try_time": None},
+            id="sent",
+        ),
+        pytest.param(
+            "viewer_headers",
+            ["failed", 5, "ops is disabled", [], 0],
+            {
+                "state": "failed",
+                "tries": 5,
+                "error": "ops is disabled",
+                "waiting_for": [],
+                "next_try_time": None,
+            },
+            id="failed",
+        ),
+        pytest.param(
+            "hunt_only_headers",
+            ["waiting", 2, _MISSED, ["ops", "hunt channel 1 (0a1b2c3d)"], 1700000060],
+            {
+                "state": "waiting",
+                "tries": 2,
+                "error": "answered 503; did not answer",
+                "waiting_for": [],
+                "next_try_time": 1700000060,
+            },
+            id="a_caller_who_may_not_see_destinations",
+        ),
+        pytest.param("viewer_headers", ["", 0, "", [], 0], None, id="no_alert_owed_or_old_row"),
+    ],
+)
+def test_both_run_lists_show_what_became_of_the_alert(
+    request, client, created_hunt, listed_rule, monkeypatch, caller, columns, shown
+):
+    from dfe_engine.api.v1 import hunts, rulesV2
+
+    ch = _RunRowsClient(created_hunt, columns)
+    for module in (hunts, rulesV2):
+        monkeypatch.setattr(module, "_data_database_client", lambda _settings: (ch, "dfe"))
+    headers = request.getfixturevalue(caller)
+    for url in (
+        f"/api/v1/hunts/{created_hunt}/executions",
+        f"/api/v1/rules-v2/{listed_rule}/executions",
+    ):
+        resp = client.get(url, headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert [item["alert"] for item in resp.json()["items"]] == [shown], url

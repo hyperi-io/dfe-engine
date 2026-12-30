@@ -36,7 +36,7 @@ from dfe_engine.hunts.alert import (
 )
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.rule_model import SEVERITY_ORDER
-from dfe_engine.hunts.run_alert import MOST_NAMED, Miss, RunAlert
+from dfe_engine.hunts.run_alert import MOST_NAMED, Miss, Reason, RunAlert
 
 # A channel has no name, so it is owed by its place in its list and a digest of its URL.
 _HUNT_CHANNEL = "hunt channel"
@@ -175,7 +175,7 @@ class MatchNotifier:
                 sent = self._dispatcher_factory(AlertConfig(channels=[url])).send(title, body)
         except Exception as exc:
             logger.error("hunt alert send failed", destination=name, error=type(exc).__name__)
-            return Miss("did not take it")
+            return Miss(Reason.REFUSED)
         if sent:
             return None
         words = said.getvalue()
@@ -183,8 +183,8 @@ class MatchNotifier:
             code = int(status[1])
             return Miss(f"answered {code}", down=code >= 500 or code == _TOO_MANY_REQUESTS)
         if _NO_ANSWER.search(words):
-            return Miss("did not answer", down=True)
-        return Miss("did not take it")
+            return Miss(Reason.SILENT, down=True)
+        return Miss(Reason.REFUSED)
 
     def unsendable(self, name: str, alerts: Mapping[str, Any] | None) -> Miss | None:
         """Why nothing can be sent to *name* as it is configured now, or None."""
@@ -227,27 +227,27 @@ class MatchNotifier:
             elif alerts is not None:
                 channels = alerts.get("channels") or []
             else:
-                return "", Miss("could not be read")
+                return "", Miss(Reason.UNREAD)
             # Matched on the digest, so a channel that moved in its list is still the same one.
             for url in channels:
                 if name.endswith(f"({_digest(url)})"):
                     return url, None
-            where = "configured" if name.startswith(_GLOBAL_CHANNEL) else "on the hunt"
-            return "", Miss(f"is no longer {where}", gone=True)
+            is_global = name.startswith(_GLOBAL_CHANNEL)
+            return "", Miss(Reason.UNCONFIGURED if is_global else Reason.OFF_HUNT, gone=True)
         if alerts is not None and name not in map(str, alerts.get("destinations") or []):
-            return "", Miss("is no longer on the hunt", gone=True)
+            return "", Miss(Reason.OFF_HUNT, gone=True)
         if self._registry is None:
-            return "", Miss("was not found", gone=True)
+            return "", Miss(Reason.NOT_FOUND, gone=True)
         try:
             destination = self._registry.get(name)
         except KeyError:
             # A mirrored Secret can reach the runner late, so a name the hunt still has is kept.
-            return "", Miss("was not found")
+            return "", Miss(Reason.NOT_FOUND)
         except Exception as exc:
             logger.warning("alert destination not read", destination=name, error=type(exc).__name__)
-            return "", Miss("could not be read")
+            return "", Miss(Reason.UNREAD)
         if not destination.enabled:
-            return "", Miss("is disabled", gone=True)
+            return "", Miss(Reason.DISABLED, gone=True)
         return destination.url, None
 
 

@@ -25,7 +25,7 @@ from scalo.logger import logger
 from dfe_engine.hunts.ch_coordinator import ALERT_MARK, ChCoordinator, OwedAlert
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntSpec
-from dfe_engine.hunts.run_alert import AlertStatus, Miss, RunAlert
+from dfe_engine.hunts.run_alert import AlertStatus, Miss, Reason, RunAlert
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 
 # Retries run between ticks, so one tick spends no longer than this on them.
@@ -188,7 +188,7 @@ class RunAlerts:
             return
         kept, now = due
         if deleted:
-            self._save(hunt_id, fire, kept.dropped("the hunt was deleted"))
+            self._save(hunt_id, fire, kept.dropped(Reason.HUNT_DELETED))
             return
         known = self._known_misses(kept.owed, alerts, down)
         if len(known) == len(kept.owed):

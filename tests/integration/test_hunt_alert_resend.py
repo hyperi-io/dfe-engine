@@ -28,9 +28,11 @@ from dfe_engine.hunts.alert import (
     AlertDispatcher,
 )
 from dfe_engine.hunts.alert_resend import RunAlerts
-from dfe_engine.hunts.ch_coordinator import ALERT_MARK, ChCoordinator
+from dfe_engine.hunts.ch_coordinator import ALERT_MARK, RULE_MARK, ChCoordinator
 from dfe_engine.hunts.delivery import DispatcherFactory, MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntStatement
+from dfe_engine.hunts.run_alert import AlertStatus
+from dfe_engine.hunts.run_status import AlertState, read_rule_executions
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import current_fire, due_count
@@ -295,6 +297,39 @@ def test_a_destination_down_for_two_fires_gets_each_alert_once_when_it_is_back(l
     runs = lab.runs()
     assert [(r.status, r.rows_written) for r in runs] == [("completed", 1), ("completed", 2)]
     assert [(r.alert_status, r.tries, r.owed) for r in runs] == [("sent", 3, ""), ("sent", 2, "")]
+
+
+def test_a_run_list_reads_each_fires_alert_from_its_row(lab):
+    with Webhook() as hook:
+        hook.status = 503
+        lab.hunt(hook.url)
+        runner = lab.runner()
+        fire = lab.fire
+        lab.run_fire(runner, rows=1)
+        # The next fire is past the first try's wait, so its pass sends again.
+        lab.run_fire(runner, rows=0)
+        due = lab.next_try()
+    # A rule's own miss of the first fire carries no alert columns.
+    lab.ch.insert(
+        f"{lab.db}.hunt_run",
+        [[f"{HUNT}{RULE_MARK}r1", fire, "failed", 0]],
+        column_names=["hunt_id", "fire", "status", "rows_written"],
+    )
+
+    (later, first), _ = read_rule_executions(lab.ch, lab.db, "r1", [HUNT], limit=10, offset=0)
+
+    assert first.alert is not None
+    (channel,) = first.alert.waiting_for
+    assert re.fullmatch(r"hunt channel 1 \([0-9a-f]{8}\)", channel)
+    assert first.status == "failed"
+    assert first.alert == AlertState(
+        state=AlertStatus.WAITING,
+        tries=2,
+        error=f"{channel} answered 503",
+        waiting_for=(channel,),
+        next_try_time=due,
+    )
+    assert later.alert is None
 
 
 @pytest.mark.parametrize(

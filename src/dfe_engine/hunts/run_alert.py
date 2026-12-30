@@ -11,6 +11,7 @@ Destinations are held by name, so neither the row nor a reason ever carries a UR
 """
 
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -29,6 +30,27 @@ class AlertStatus(StrEnum):
     WAITING = "waiting"
     SENT = "sent"
     FAILED = "failed"
+
+
+class Reason(StrEnum):
+    """The fixed words for why an alert didn't arrive, besides an HTTP status."""
+
+    REFUSED = "did not take it"
+    SILENT = "did not answer"
+    UNCONFIGURED = "is no longer configured"
+    OFF_HUNT = "is no longer on the hunt"
+    NOT_FOUND = "was not found"
+    UNREAD = "could not be read"
+    DISABLED = "is disabled"
+    HUNT_DELETED = "the hunt was deleted"
+
+
+_REASONS = re.compile("|".join([*map(re.escape, Reason), r"answered \d{3}"]))
+
+
+def reasons_alone(error: str) -> str:
+    """The fixed words in *error*, without the destination names they follow."""
+    return "; ".join(dict.fromkeys(_REASONS.findall(error)))
 
 
 @dataclass(frozen=True, slots=True)
