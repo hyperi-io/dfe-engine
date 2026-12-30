@@ -48777,7 +48777,7 @@
               }
             ],
             "title": "Apps Sync Error",
-            "description": "Why the app overlays were not brought into step, or after an edit or a rotate the receiver's bearer secrets, if not"
+            "description": "Why the app overlays were not brought into step, or after an edit or a rotate the receiver's bearer secrets, if not. After a create, also that no dfe-receiver is deployed to take the credential"
           },
           "restart_required": {
             "items": {
