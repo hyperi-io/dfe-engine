@@ -19,8 +19,8 @@ with an overlap of 0 to show the row the horizon-less, overlap-less runner skipp
 
 import time
 import uuid
+from collections.abc import Generator
 from contextlib import contextmanager
-from types import SimpleNamespace
 
 import clickhouse_connect
 import pytest
@@ -43,25 +43,9 @@ from tests.support.batch_rules import HUNT, batch_rule, batch_spec
 from tests.support.clickhouse_cleanup import drop_database_and_policies
 from tests.support.hunt_client import hunt_user
 from tests.support.recording_metrics import RecordingManager
+from tests.support.webhook import Webhook
 
 _INTERVAL = 60  # write_hunt's "* * * * *"
-
-
-class _Notifications:
-    """Stands in for Apprise: records the result count of every notification sent."""
-
-    def __init__(self) -> None:
-        self.counts: list[int] = []
-
-    def __call__(self, _config):
-        return SimpleNamespace(message=self._message, send=self._send)
-
-    def _message(self, **kwargs) -> tuple[str, str]:
-        self.counts.append(int(kwargs["result_count"]))
-        return "title", "body"
-
-    def _send(self, title: str, body: str) -> bool:
-        return True
 
 
 @pytest.fixture
@@ -127,8 +111,14 @@ def _detected(reader, db: str, hunt: str) -> tuple[int, int, int]:
     return int(row[0]), int(row[1]), int(row[2])
 
 
-def _worker(reader, coord, notifications, **kwargs) -> HuntWorker:
-    notifier = MatchNotifier(global_channels=["json://localhost"], dispatcher_factory=notifications)
+@pytest.fixture
+def hook() -> Generator[Webhook]:
+    with Webhook() as listening:
+        yield listening
+
+
+def _worker(reader, coord, hook: Webhook, **kwargs) -> HuntWorker:
+    notifier = MatchNotifier(global_channels=[hook.url])
     return HuntWorker(reader, coord, notifier=notifier, **kwargs)
 
 
@@ -140,14 +130,13 @@ def _worker(reader, coord, notifications, **kwargs) -> HuntWorker:
     ],
 )
 def test_the_overlap_alone_detects_every_late_row_exactly_once(
-    cluster, tmp_path, overlap, detected
+    cluster, tmp_path, hook, overlap, detected
 ):
     db, writer, reader = cluster
     hunt, org, specs = _hunt(tmp_path, db)
     spec = specs[hunt]
     coord = ChCoordinator(reader, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
-    notifications = _Notifications()
-    worker = _worker(reader, coord, notifications, overlap_seconds=overlap, safe_horizon=False)
+    worker = _worker(reader, coord, hook, overlap_seconds=overlap, safe_horizon=False)
     fire = int(time.time()) // _INTERVAL * _INTERVAL
 
     reader.command(f"SYSTEM STOP FETCHES `{db}`.`main`")
@@ -160,21 +149,20 @@ def test_the_overlap_alone_detects_every_late_row_exactly_once(
     worker.run(spec, fire + 2 * _INTERVAL)
 
     assert _detected(reader, db, hunt) == (detected, detected, 0)
-    assert notifications.counts == ([detected] if detected else [])
+    assert hook.detected == ([detected] if detected else [])
 
 
 def test_a_fire_waits_for_the_safe_horizon_then_the_cap_and_the_overlap_finish_the_job(
-    cluster, tmp_path
+    cluster, tmp_path, hook
 ):
     db, writer, reader = cluster
     hunt, org, specs = _hunt(tmp_path, db)
     coord = ChCoordinator(reader, database=db, sleep=lambda _s: None, monotonic=lambda: 0.0)
     manager = RecordingManager()
-    notifications = _Notifications()
     worker = _worker(
         reader,
         coord,
-        notifications,
+        hook,
         overlap_seconds=300,
         max_deferral_seconds=15,
         metrics=HuntRunnerMetrics(manager),
@@ -211,7 +199,7 @@ def test_a_fire_waits_for_the_safe_horizon_then_the_cap_and_the_overlap_finish_t
     assert runner.tick(int(time.time())) == 1
 
     assert _detected(reader, db, hunt) == (50, 50, 0)
-    assert notifications.counts == [30, 20]
+    assert hook.detected == [30, 20]
     assert len(manager.observed("hunt_safe_horizon_deferrals_total")) == 2
     skipped = [o.value for o in manager.observed("hunt_duplicates_skipped_total")]
     assert skipped == [0, 30, 30]
@@ -240,7 +228,7 @@ def _sleep_until(epoch: int) -> None:
 
 @pytest.mark.parametrize("hunt_of", [_hunt, _batched], ids=["hand-written", "sigma"])
 def test_rows_a_capped_fire_could_not_read_are_detected_once_by_the_next_fire(
-    cluster, tmp_path, hunt_of
+    cluster, tmp_path, hook, hunt_of
 ):
     """The cap lets a fire run short of the horizon, and the next fire re-reads from there.
 
@@ -255,7 +243,7 @@ def test_rows_a_capped_fire_could_not_read_are_detected_once_by_the_next_fire(
     worker = _worker(
         reader,
         coord,
-        _Notifications(),
+        hook,
         overlap_seconds=10,
         max_deferral_seconds=300,
         metrics=HuntRunnerMetrics(manager),
@@ -282,6 +270,7 @@ def test_rows_a_capped_fire_could_not_read_are_detected_once_by_the_next_fire(
     worker.run(spec, fire + 2 * _INTERVAL)
 
     assert _detected(reader, db, hunt) == (20, 20, 0)
+    assert hook.detected == [20]
     assert coord.get_safe_horizon_mark(hunt, "safe_from") is None
     assert coord.get_safe_horizon_mark(hunt, "deferred_since") is None
     assert len(manager.observed("hunt_safe_horizon_cap_reached_total")) == 1

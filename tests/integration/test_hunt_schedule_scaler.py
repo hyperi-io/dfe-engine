@@ -117,9 +117,19 @@ def test_a_hunt_removed_then_added_back_is_scheduled_again(ch_client, dfe_db):
     assert due_count(ch_client, dfe_db) == 2
 
 
-def test_due_count_counts_an_owed_alert_only_once_it_is_due(ch_client, dfe_db):
-    """A runner scaled to zero sends nothing, so a due alert alone has to wake one."""
-    coord = ChCoordinator(ch_client, database=dfe_db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+@pytest.mark.parametrize("skew", [0, 7200, -7200], ids=["in_step", "fast", "slow"])
+def test_due_count_counts_an_owed_alert_only_once_it_is_due(ch_client, dfe_db, skew):
+    """A runner scaled to zero sends nothing, so a due alert alone has to wake one.
+
+    A runner whose clock is wrong finds the same alerts due as KEDA's query counts.
+    """
+    coord = ChCoordinator(
+        ch_client,
+        database=dfe_db,
+        clock=lambda: time.time() + skew,
+        sleep=lambda _s: None,
+        monotonic=lambda: 0.0,
+    )
     coord.ensure_schema()
     server_now = int(ch_client.query("SELECT toInt64(now())").result_rows[0][0])
     later = RunAlert("t", "b", ("ops",), since=server_now, next_try=server_now + 3600)
@@ -127,10 +137,14 @@ def test_due_count_counts_an_owed_alert_only_once_it_is_due(ch_client, dfe_db):
     ch_client.command(f"SYSTEM STOP MERGES `{dfe_db}`.hunt_run")
     coord.record_run("h", server_now, 1, alert=later)
     assert due_count(ch_client, dfe_db) == 0
+    assert (coord.owed_alerts(), coord.due_alert("h", server_now)) == ([], None)
 
     assert coord.record_alert("h", server_now, replace(later, next_try=server_now - 1))
     assert due_count(ch_client, dfe_db) == 1
     assert [(a.hunt_id, a.fire) for a in coord.owed_alerts()] == [("h", server_now)]
+    due = coord.due_alert("h", server_now)
+    assert due is not None
+    assert abs(due[1] - server_now) < 600
 
     assert coord.record_alert("h", server_now, replace(later, status=AlertStatus.SENT, owed=()))
     older = f"SELECT count() FROM `{dfe_db}`.hunt_run WHERE alert_status = 'waiting'"

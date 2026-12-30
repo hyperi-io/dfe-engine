@@ -27,11 +27,13 @@ from dfe_engine.hunts.alert import (
     AlertDestinationRegistry,
     AlertDispatcher,
 )
+from dfe_engine.hunts.alert_resend import RunAlerts
 from dfe_engine.hunts.ch_coordinator import ALERT_MARK, ChCoordinator
 from dfe_engine.hunts.delivery import DispatcherFactory, MatchNotifier
 from dfe_engine.hunts.hunt_spec import HuntStatement
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
-from dfe_engine.hunts.schedule import current_fire
+from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
+from dfe_engine.hunts.schedule import current_fire, due_count
 from dfe_engine.hunts.spec_loader import hunt_alerts, load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.secrets import build_secrets
@@ -79,6 +81,26 @@ class _FaultyClient:
         return self._send(self._ch.query, sql, sql, **kwargs)
 
 
+class _LabClock:
+    """The real client, with the lab's time wherever a statement asks ClickHouse for its own."""
+
+    def __init__(self, ch: Any, now: Callable[[], int]) -> None:
+        self._ch = ch
+        self._now = now
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ch, name)
+
+    def command(self, sql: str, **kwargs: Any) -> Any:
+        return self._ch.command(self._timed(sql), **kwargs)
+
+    def query(self, sql: str, **kwargs: Any) -> Any:
+        return self._ch.query(self._timed(sql), **kwargs)
+
+    def _timed(self, sql: str) -> str:
+        return sql.replace("toInt64(now())", f"toInt64({self._now()})")
+
+
 # What each write is told by: the hunt's watermark, a fire's row, that row's alert, a stop.
 _WATERMARK = f"hunt_watermark [['{HUNT}',"
 _RUN = ".hunt_run ("
@@ -118,10 +140,11 @@ class _Lab:
         *channels: str,
         destinations: tuple[str, ...] = (),
         enabled: bool = True,
+        name: str = HUNT,
     ) -> None:
-        """Write the hunt's file."""
+        """Write the file of the hunt *name*."""
         query = f"INSERT INTO `{self.db}`.tgt SELECT ev FROM `{self.db}`.src WHERE {{window}}"
-        (self.hunt_dir / f"{HUNT}.yaml").write_text(
+        (self.hunt_dir / f"{name}.yaml").write_text(
             f"schedule: {{interval: {INTERVAL}s}}\n"
             f'query: "{query}"\n'
             "timestamp_field: timestamp_load\n"
@@ -132,6 +155,13 @@ class _Lab:
             encoding="utf-8",
         )
 
+    def fails(self) -> str:
+        """A statement that raises on any event of the window."""
+        return (
+            f"INSERT INTO `{self.db}`.tgt SELECT toString(throwIf(1)) "
+            f"FROM `{self.db}`.src WHERE {{window}}"
+        )
+
     def copies(self, tail: str = "") -> str:
         """A statement that copies each event of the window the target doesn't hold."""
         return (
@@ -139,9 +169,12 @@ class _Lab:
             f"WHERE {{window}} AND ev NOT IN (SELECT ev FROM `{self.db}`.tgt){tail}"
         )
 
+    def timed(self, ch: Any) -> _LabClock:
+        return _LabClock(ch, lambda: self.now)
+
     def coordinator(self, worker_id: str, ch: Any = None) -> ChCoordinator:
         return ChCoordinator(
-            ch or self.ch,
+            self.timed(ch or self.ch),
             database=self.db,
             worker_id=worker_id,
             clock=lambda: self.now,
@@ -174,11 +207,12 @@ class _Lab:
             specs[HUNT] = specs[HUNT].model_copy(update={"queries": statements})
         return HuntRunner(coord, worker, specs, failures=failures)
 
-    def match(self, rows: int) -> None:
+    def match(self, rows: int, ev: str = "logon") -> None:
         """Put *rows* records in the window of the hunt's next fire."""
         self.ch.command(
-            f"INSERT INTO `{self.db}`.src SELECT {{at:Int64}}, 'logon' FROM numbers({{n:UInt64}})",
-            parameters={"at": self.fire - 10, "n": rows},
+            f"INSERT INTO `{self.db}`.src "
+            "SELECT {at:Int64}, {ev:String} FROM numbers({n:UInt64})",
+            parameters={"at": self.fire - 10, "ev": ev, "n": rows},
         )
 
     def tick(self, runner: HuntRunner, at: int) -> None:
@@ -204,25 +238,38 @@ class _Lab:
 
     def next_try(self) -> int:
         """When the last of the waiting alerts is due."""
+        return self._latest("next_try")
+
+    def since(self) -> int:
+        """When the last of the waiting alerts was written."""
+        return self._latest("since")
+
+    def _latest(self, field: str) -> int:
         return int(
             self.ch.query(
-                "SELECT max(JSONExtractInt(alert_owed, 'next_try')) "
-                f"FROM `{self.db}`.hunt_run FINAL WHERE alert_status = 'waiting'"
+                "SELECT max(JSONExtractInt(alert_owed, {field:String})) "
+                f"FROM `{self.db}`.hunt_run FINAL WHERE alert_status = 'waiting'",
+                parameters={"field": field},
             ).result_rows[0][0]
         )
+
+    def wakes_a_runner(self) -> bool:
+        """Whether KEDA's query counts anything due."""
+        return due_count(self.timed(self.ch), self.db) > 0
+
+    def two_waiting(self, hook: Webhook) -> HuntRunner:
+        """A runner whose last two fires *hook* answered 503, their alerts of 1 and 2 results."""
+        hook.status = 503
+        self.hunt(hook.url)
+        runner = self.runner()
+        self.run_fire(runner, rows=1)
+        self.run_fire(runner, rows=2)
+        return runner
 
 
 @pytest.fixture
 def lab(ch_client, dfe_db, tmp_path: Path) -> _Lab:
     return _Lab(ch_client, dfe_db, tmp_path)
-
-
-def _detected(hook: Webhook) -> list[str]:
-    """The result count each accepted alert names, in the order they arrived."""
-    counts = []
-    for body in hook.bodies:
-        counts += re.findall(r"detected \*\*(\d+)\*\*", body["message"])
-    return counts
 
 
 def test_a_destination_down_for_two_fires_gets_each_alert_once_when_it_is_back(lab):
@@ -244,21 +291,30 @@ def test_a_destination_down_for_two_fires_gets_each_alert_once_when_it_is_back(l
         lab.tick(runner, back)
         lab.tick(runner, back + 3600)
 
-    assert _detected(hook) == ["1", "2"]
+    assert hook.detected == [1, 2]
     runs = lab.runs()
     assert [(r.status, r.rows_written) for r in runs] == [("completed", 1), ("completed", 2)]
     assert [(r.alert_status, r.tries, r.owed) for r in runs] == [("sent", 3, ""), ("sent", 2, "")]
 
 
 @pytest.mark.parametrize(
-    ("enabled", "kept", "want_status", "want_sent"),
+    ("enabled", "becomes", "want_status", "want_error"),
     [
-        pytest.param(True, True, "sent", 1, id="the_alert_arrives"),
-        pytest.param(False, True, "sent", 1, id="a_disabled_hunt_still_gets_it"),
-        pytest.param(True, False, "failed", 0, id="a_deleted_hunts_is_dropped"),
+        pytest.param(True, "kept", "sent", "", id="the_alert_arrives"),
+        pytest.param(False, "kept", "sent", "", id="a_disabled_hunt_still_gets_it"),
+        pytest.param(
+            True, "deleted", "failed", "the hunt was deleted", id="a_deleted_hunts_is_dropped"
+        ),
+        pytest.param(
+            True,
+            "taken_off",
+            "failed",
+            "is no longer on the hunt",
+            id="a_destination_taken_off_is_given_up",
+        ),
     ],
 )
-def test_an_alert_outlives_the_runner_that_fired_it(lab, enabled, kept, want_status, want_sent):
+def test_an_alert_outlives_the_runner_that_fired_it(lab, enabled, becomes, want_status, want_error):
     with Webhook() as hook:
         hook.status = 503
         lab.hunt(hook.url)
@@ -266,16 +322,16 @@ def test_an_alert_outlives_the_runner_that_fired_it(lab, enabled, kept, want_sta
         assert [r.alert_status for r in lab.runs()] == ["waiting"]
 
         hook.status = 200
-        lab.hunt(hook.url, enabled=enabled)
-        if not kept:
+        lab.hunt(*[hook.url] * (becomes != "taken_off"), enabled=enabled)
+        if becomes == "deleted":
             (lab.hunt_dir / f"{HUNT}.yaml").unlink()
         lab.tick(lab.runner("w2"), lab.next_try())
 
-    assert len(hook.bodies) == want_sent
+    assert len(hook.bodies) == (want_status == "sent")
     (run,) = lab.runs()
     assert (run.alert_status, run.owed) == (want_status, "")
-    if not kept:
-        assert run.error == "the hunt was deleted"
+    if want_error:
+        assert run.error.endswith(want_error)
 
 
 @pytest.mark.parametrize("taken", [0, 1], ids=["before_the_first", "before_the_second"])
@@ -376,7 +432,7 @@ def test_a_runner_stopped_before_the_watermark_leaves_its_alert_and_its_window(l
 
         lab.tick(lab.runner("w2", queries=[lab.copies()]), lab.next_try())
 
-    assert _detected(hook) == ["1"]
+    assert hook.detected == [1]
     assert lab.watermark() == lab.fire
     # The second read found nothing new, and its row kept the first one's alert.
     assert [r[:4] for r in lab.runs()] == [("completed", 0, "sent", 2)]
@@ -410,11 +466,12 @@ def test_a_failed_fire_holds_its_window_and_alerts_what_it_stored(lab, marker, s
 
         lab.tick(runner, lab.now + 3600)
 
-    assert _detected(hook) == ["1"]
+    assert hook.detected == [1]
 
 
-def test_a_peers_record_of_the_same_fire_keeps_the_waiting_alert(lab):
-    reason = "it's a \\ fault\tof\ntwo lines"
+@pytest.mark.parametrize("run_now", [False, True], ids=["a_peers_record", "a_run_now"])
+def test_another_write_of_the_same_fire_keeps_the_waiting_alert(lab, run_now):
+    reason = "" if run_now else "it's a \\ fault\tof\ntwo lines"
     with Webhook() as hook:
         hook.status = 503
         lab.hunt(hook.url)
@@ -422,9 +479,14 @@ def test_a_peers_record_of_the_same_fire_keeps_the_waiting_alert(lab):
         lab.run_fire(lab.runner(), rows=1)
         (before,) = lab.runs()
         assert before.alert_status == "waiting"
-        lab.coordinator("peer").record_run(HUNT, fire, 0, status="failed", error=reason)
+        peer = lab.coordinator("peer")
+        if run_now:
+            peer.request_run(HUNT, fire)
+        else:
+            peer.record_run(HUNT, fire, 0, status="failed", error=reason)
 
-    assert lab.runs() == [before._replace(status="failed", rows_written=0)]
+    status = "requested" if run_now else "failed"
+    assert lab.runs() == [before._replace(status=status, rows_written=0)]
     stored = lab.ch.query(f"SELECT error FROM `{lab.db}`.hunt_run FINAL WHERE fire = {fire}")
     assert stored.result_rows == [(reason,)]
 
@@ -442,12 +504,12 @@ def test_an_alert_goes_to_every_destination_with_clickhouse_gone(lab, marker, ro
         lab.hunt(first.url, second.url)
         lab.run_fire(lab.runner(ch=gone), rows=1)
 
-    assert (_detected(first), _detected(second)) == (["1"], ["1"])
+    assert (first.detected, second.detected) == ([1], [1])
     assert [r.alert_status for r in lab.runs()] == ["waiting"] * row
 
 
-@pytest.mark.parametrize("same_try", [False, True], ids=["a_later_try", "another_alert"])
-def test_a_sender_that_lost_its_turn_stops_and_leaves_the_row_alone(lab, same_try):
+@pytest.mark.parametrize("holds", ["a_later_try", "another_alert", "a_joined_message"])
+def test_a_sender_that_lost_its_turn_stops_and_leaves_the_row_alone(lab, holds):
     other = lab.coordinator("other")
     fire = lab.fire
     taken: list[list[_Row]] = []
@@ -457,10 +519,12 @@ def test_a_sender_that_lost_its_turn_stops_and_leaves_the_row_alone(lab, same_tr
             if config.channels == [first.url]:
                 held = other.owed_alert(HUNT, fire)
                 assert held is not None
-                if same_try:
+                if holds == "a_later_try":
+                    assert other.record_alert(HUNT, fire, held.started(lab.now, 3600))
+                elif holds == "another_alert":
                     other.record_run(HUNT, fire, 1, alert=replace(held, since=held.since + 1))
                 else:
-                    assert other.record_alert(HUNT, fire, held.started(lab.now, 3600))
+                    other.record_run(HUNT, fire, 1, alert=held.joined(held))
                 taken.append(lab.runs())
             return AlertDispatcher(config)
 
@@ -499,7 +563,7 @@ def test_a_rivals_dropped_claim_does_not_hide_the_runner_that_is_sending(lab):
         sender.release(HUNT, fire)
         lab.tick(runner, lab.now)
 
-    assert _detected(hook) == ["1"]
+    assert hook.detected == [1]
 
 
 @pytest.mark.parametrize("stored", [False, True], ids=["it_stored_nothing", "it_stored_matches"])
@@ -520,5 +584,145 @@ def test_an_auto_disable_alert_is_in_the_one_write_of_the_failed_fires_row(lab, 
         lab.tick(lab.runner("w2", queries=queries), lab.now)
 
     assert [body["title"] for body in hook.bodies] == [f"DFE hunt {HUNT} auto-disabled"]
-    assert _detected(hook) == ["2"] * stored
+    assert hook.detected == [2] * stored
     assert [(r.status, r.alert_status) for r in lab.runs()] == [("failed", "sent")]
+
+
+@pytest.mark.parametrize(
+    ("status", "past_limit", "want_asked", "want"),
+    [
+        pytest.param(503, False, 1, "waiting", id="a_5xx_is_down"),
+        pytest.param(429, False, 1, "waiting", id="a_429_is_down"),
+        pytest.param(400, False, 3, "waiting", id="a_message_turned_away_is_not"),
+        pytest.param(503, True, 1, "failed", id="down_past_the_limit"),
+        pytest.param(400, True, 3, "failed", id="turned_away_past_the_limit"),
+        pytest.param(200, True, 3, "sent", id="the_last_try_past_the_limit_arrives"),
+    ],
+)
+def test_a_destination_found_down_is_sent_nothing_more_that_tick(
+    lab, status, past_limit, want_asked, want
+):
+    with Webhook() as hook:
+        runner = lab.two_waiting(hook)
+        coord = lab.coordinator("w1")
+        # Another hunt's alert to the same destination, which this runner has no spec for.
+        lab.hunt(hook.url, name="other")
+        waiting = coord.owed_alert(HUNT, lab.fire - INTERVAL)
+        coord.record_run("other", lab.fire, 1, alert=waiting)
+        before, asked = lab.runs(), hook.asked
+
+        hook.status = status
+        lab.now = lab.next_try() + 2 * ALERT_RETRY_SECONDS * past_limit
+        # No fire is due, so only the alerts can wake a runner.
+        coord.set_watermark(HUNT, lab.now)
+        assert lab.wakes_a_runner()
+        lab.tick(runner, lab.now)
+
+        after = lab.runs()
+        assert hook.asked - asked == want_asked
+        assert [r.alert_status for r in after] == [want] * 3
+        unsent = [r for r, was in zip(after, before, strict=True) if r.tries == was.tries]
+        assert len(unsent) == 3 - want_asked
+        assert all(r.error.endswith("just before, so this was not sent") for r in unsent)
+
+        assert not lab.wakes_a_runner()
+        lab.tick(runner, lab.now)
+        assert (lab.runs(), hook.asked - asked) == (after, want_asked)
+
+
+@pytest.mark.parametrize("hunt_id", [HUNT, "other"], ids=["the_same_hunts", "another_hunts"])
+def test_a_slow_destination_leaves_the_rest_to_the_next_tick(lab, hunt_id):
+    clock = [0.0]
+
+    def slow(config: AlertConfig) -> AlertDispatcher:
+        clock[0] += 31
+        return AlertDispatcher(config)
+
+    with Webhook() as hook:
+        coord = lab.coordinator("w1")
+        for name in {HUNT, hunt_id}:
+            lab.hunt(hook.url, name=name)
+        alert = MatchNotifier().compose(load_specs(lab.hunt_dir)[HUNT], 1, None, lab.now)
+        assert alert is not None
+        coord.record_run(HUNT, 1, 1, alert=alert)
+        coord.record_run(hunt_id, 2, 1, alert=replace(alert, since=alert.since + 1))
+        alerts = RunAlerts(
+            coord,
+            MatchNotifier(dispatcher_factory=slow),
+            HuntRunnerMetrics(),
+            limit_seconds=ALERT_RETRY_SECONDS,
+            alerts_of=partial(hunt_alerts, lab.hunt_dir),
+            monotonic=lambda: clock[0],
+        )
+
+        alerts.retry()
+        assert [r.alert_status for r in lab.runs()] == ["sent", "waiting"]
+        alerts.retry()
+
+    assert [r.alert_status for r in lab.runs()] == ["sent", "sent"]
+    assert hook.asked == 2
+
+
+def test_an_alert_another_sender_took_up_ends_alone(lab):
+    with Webhook() as hook:
+        lab.two_waiting(hook)
+        hook.status = 200
+        first = lab.fire - 2 * INTERVAL
+        other = lab.coordinator("other")
+        taken: list[bool] = []
+
+        def loses(config: AlertConfig) -> AlertDispatcher:
+            if not taken:
+                held = other.owed_alert(HUNT, first)
+                assert held is not None
+                taken.append(other.record_alert(HUNT, first, held.started(lab.now, 3600)))
+            return AlertDispatcher(config)
+
+        lab.tick(lab.runner("w2", dispatcher=loses), lab.next_try())
+
+    assert taken == [True]
+    assert hook.detected == [1, 2]
+    assert [r.alert_status for r in lab.runs()] == ["waiting", "sent"]
+
+
+@pytest.mark.parametrize(
+    ("then", "want_status"),
+    [
+        pytest.param("succeeds", "completed", id="it_succeeds"),
+        pytest.param("fails", "failed", id="it_fails_again"),
+        pytest.param("is_stopped", "failed", id="the_runner_stops_the_hunt"),
+    ],
+)
+def test_a_fire_run_again_joins_its_matches_to_the_message_still_waiting(lab, then, want_status):
+    stopped = then == "is_stopped"
+    second = {
+        "succeeds": [],
+        "fails": [lab.fails()],
+        "is_stopped": [lab.copies(" SETTINGS max_rows_to_read = 1")],
+    }
+    failures = HuntFailures(
+        initial_seconds=0, max_seconds=0, jitter=lambda w: 0.0, autodisable_failures=int(stopped)
+    )
+    with Webhook() as down, Webhook() as up:
+        down.status = 503
+        lab.hunt(down.url)
+        lab.match(1, "first")
+        lab.tick(lab.runner(queries=[lab.copies(), lab.fails()]), lab.fire + 1)
+        since = lab.since()
+
+        lab.match(2, "second")
+        lab.hunt(down.url, up.url)
+        runner = lab.runner("w2", queries=[lab.copies(), *second[then]], failures=failures)
+        lab.tick(runner, lab.fire + 2)
+        assert [r.alert_status for r in lab.runs()] == ["waiting"]
+        assert lab.since() == since
+
+        down.status = 200
+        lab.tick(runner, lab.next_try())
+
+    for hook in (down, up):
+        assert hook.detected == [1, 2]
+        (body,) = hook.bodies
+        assert ("auto-disabled" in body["title"]) is stopped
+        assert ("The hunt runner stopped" in body["message"]) is stopped
+    assert [(r.status, r.alert_status) for r in lab.runs()] == [(want_status, "sent")]
