@@ -13,6 +13,7 @@ listener standing in for the webhook. Only ClickHouse is faked, because the
 delivery depends on the rows a fire reports and not on where they went.
 """
 
+import hashlib
 import socket
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -252,6 +253,8 @@ def test_global_channels_alert_a_hunt_with_no_alerts_block():
 
 
 _REMOVED_CHANNEL = "hunt channel 1 (00000000)"
+_NOT_A_NAME = "json://example.invalid/z"
+_LABEL = f"hunt destination 1 ({hashlib.sha256(_NOT_A_NAME.encode()).hexdigest()[:8]})"
 
 
 @pytest.mark.parametrize(
@@ -285,6 +288,27 @@ _REMOVED_CHANNEL = "hunt channel 1 (00000000)"
             Miss("could not be read"),
             id="a_channel_with_the_hunt_unread",
         ),
+        pytest.param(
+            _REMOVED_CHANNEL,
+            {"channels": [None, 5]},
+            Miss("is no longer on the hunt", gone=True),
+            id="a_removed_channel_beside_some_that_are_not_text",
+        ),
+        pytest.param(
+            _LABEL,
+            {"destinations": ["up", _NOT_A_NAME]},
+            Miss("was not found"),
+            id="text_that_is_no_name_still_on_the_hunt",
+        ),
+        pytest.param(
+            _LABEL,
+            {"destinations": ["up"]},
+            Miss("is no longer on the hunt", gone=True),
+            id="text_that_is_no_name_taken_off",
+        ),
+        pytest.param(
+            _LABEL, None, Miss("could not be read"), id="text_that_is_no_name_with_the_hunt_unread"
+        ),
     ],
 )
 def test_a_destination_that_cannot_be_sent_to_is_kept_or_given_up(tmp_path, name, alerts, want):
@@ -294,6 +318,44 @@ def test_a_destination_that_cannot_be_sent_to_is_kept_or_given_up(tmp_path, name
     registry.add(AlertDestination(name="up", url="json://example.invalid/y"))
 
     assert MatchNotifier(registry).send(name, alerts, "title", "body") == want
+
+
+def test_an_alert_is_owed_by_name_or_by_place_and_digest(tmp_path):
+    secrets = SecretsSettings(provider="file", path=str(tmp_path / "secrets"))
+    registry = AlertDestinationRegistry(secrets=build_secrets(secrets))
+    registry.add(AlertDestination(name="up", url="json://example.invalid/y"))
+    url = "json://example.invalid/x"
+    alerts = {"destinations": [_NOT_A_NAME, "up", "up", _NOT_A_NAME], "channels": [None, 5, url]}
+    spec = HuntSpec(hunt_id="h", interval_seconds=60, alerts=alerts)
+
+    alert = MatchNotifier(registry).compose(spec, 1, None, 0)
+
+    assert alert is not None
+    channel = f"hunt channel 3 ({hashlib.sha256(url.encode()).hexdigest()[:8]})"
+    assert alert.owed == (_LABEL, "up", channel)
+
+
+@pytest.mark.parametrize(
+    ("misses", "untried", "now", "want"),
+    [
+        pytest.param({}, (), 50, ("sent", (), ""), id="all_took_it"),
+        pytest.param({"a": Miss("x")}, (), 50, ("waiting", ("a",), "a x"), id="one_missed_it"),
+        pytest.param({"a": Miss("x")}, (), 100, ("failed", (), "a x"), id="past_the_limit"),
+        pytest.param(
+            {"a": Miss("x")}, ("b",), 50, ("waiting", ("b", "a"), "a x"), id="the_untried_go_first"
+        ),
+        pytest.param(
+            {"a": Miss("x")}, ("b",), 100, ("waiting", ("b",), "a x"), id="only_the_untried_go_on"
+        ),
+        pytest.param({}, ("b",), 100, ("waiting", ("b",), "a was down"), id="why_it_waited_stays"),
+    ],
+)
+def test_a_try_leaves_an_alert_sent_waiting_or_failed(misses, untried, now, want):
+    alert = RunAlert("t", "b", ("a", "b"), since=0, next_try=0, error="a was down")
+
+    left = alert.ended(misses, now, 100, untried)
+
+    assert (left.status, left.owed, left.error) == want
 
 
 @pytest.mark.parametrize(

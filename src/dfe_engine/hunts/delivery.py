@@ -21,7 +21,7 @@ name, so the run row holds what is left without holding a URL.
 import hashlib
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,6 +33,7 @@ from dfe_engine.hunts.alert import (
     AlertDestinationRegistry,
     AlertDispatcher,
     build_alert_config,
+    is_destination_name,
 )
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.rule_model import SEVERITY_ORDER
@@ -41,6 +42,8 @@ from dfe_engine.hunts.run_alert import MOST_NAMED, Miss, Reason, RunAlert
 # A channel has no name, so it is owed by its place in its list and a digest of its URL.
 _HUNT_CHANNEL = "hunt channel"
 _GLOBAL_CHANNEL = "global channel"
+# Text that can't be a destination's name may be a URL, so it is shown the same way.
+_NOT_A_NAME = "hunt destination"
 
 # The HTTP status as Apprise's webhook services log a refusal.
 _STATUS = re.compile(r"error=(\d{3})\b")
@@ -194,10 +197,14 @@ class MatchNotifier:
         """The names of the destinations the hunt's alert goes to, one for each URL."""
         names: list[str] = []
         urls: set[str] = set()
-        for name in dict.fromkeys(map(str, spec.alerts.get("destinations") or [])):
+        listed = _names(spec.alerts)
+        for name in dict.fromkeys(listed):
             if self._registry is None:
                 logger.warning("hunt names destinations but no registry", hunt_id=spec.hunt_id)
                 break
+            if not is_destination_name(name):
+                names.append(f"{_NOT_A_NAME} {listed.index(name) + 1} ({_digest(name)})")
+                continue
             try:
                 destination = self._registry.get(name)
             except Exception as exc:  # it may read by a later try, so it stays owed
@@ -213,7 +220,7 @@ class MatchNotifier:
             (_HUNT_CHANNEL, spec.alerts.get("channels") or []),
             (_GLOBAL_CHANNEL, self._global_channels),
         ):
-            for place, url in enumerate(channels, 1):
+            for place, url in _text_channels(channels):
                 if url not in urls:
                     urls.add(url)
                     names.append(f"{kind} {place} ({_digest(url)})")
@@ -229,12 +236,18 @@ class MatchNotifier:
             else:
                 return "", Miss(Reason.UNREAD)
             # Matched on the digest, so a channel that moved in its list is still the same one.
-            for url in channels:
+            for _, url in _text_channels(channels):
                 if name.endswith(f"({_digest(url)})"):
                     return url, None
             is_global = name.startswith(_GLOBAL_CHANNEL)
             return "", Miss(Reason.UNCONFIGURED if is_global else Reason.OFF_HUNT, gone=True)
-        if alerts is not None and name not in map(str, alerts.get("destinations") or []):
+        if name.startswith(f"{_NOT_A_NAME} "):
+            if alerts is None:
+                return "", Miss(Reason.UNREAD)
+            if any(name.endswith(f"({_digest(text)})") for text in _names(alerts)):
+                return "", Miss(Reason.NOT_FOUND)
+            return "", Miss(Reason.OFF_HUNT, gone=True)
+        if alerts is not None and name not in _names(alerts):
             return "", Miss(Reason.OFF_HUNT, gone=True)
         if self._registry is None:
             return "", Miss(Reason.NOT_FOUND, gone=True)
@@ -249,6 +262,15 @@ class MatchNotifier:
         if not destination.enabled:
             return "", Miss(Reason.DISABLED, gone=True)
         return destination.url, None
+
+
+def _names(alerts: Mapping[str, Any]) -> list[str]:
+    return [str(name) for name in alerts.get("destinations") or []]
+
+
+def _text_channels(channels: Sequence[object]) -> list[tuple[int, str]]:
+    """Each channel that is text, with its place in the list."""
+    return [(place, url) for place, url in enumerate(channels, 1) if isinstance(url, str)]
 
 
 def _digest(url: str) -> str:

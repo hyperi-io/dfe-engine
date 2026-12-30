@@ -11,6 +11,7 @@ Each runner is built as the runner CLI builds it, over a hunt file on disk. Only
 clock is the test's, so a wait of an hour or a day is a step of it.
 """
 
+import json
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import replace
@@ -628,18 +629,19 @@ def test_an_auto_disable_alert_is_in_the_one_write_of_the_failed_fires_row(lab, 
 
 
 @pytest.mark.parametrize(
-    ("status", "past_limit", "want_asked", "want"),
+    ("status", "past_limit", "tries", "want_asked", "want"),
     [
-        pytest.param(503, False, 1, "waiting", id="a_5xx_is_down"),
-        pytest.param(429, False, 1, "waiting", id="a_429_is_down"),
-        pytest.param(400, False, 3, "waiting", id="a_message_turned_away_is_not"),
-        pytest.param(503, True, 1, "failed", id="down_past_the_limit"),
-        pytest.param(400, True, 3, "failed", id="turned_away_past_the_limit"),
-        pytest.param(200, True, 3, "sent", id="the_last_try_past_the_limit_arrives"),
+        pytest.param(503, False, 1, 1, "waiting", id="a_5xx_is_down"),
+        pytest.param(429, False, 1, 1, "waiting", id="a_429_is_down"),
+        pytest.param(400, False, 1, 3, "waiting", id="a_message_turned_away_is_not"),
+        pytest.param(503, True, 1, 1, "failed", id="down_past_the_limit"),
+        pytest.param(503, True, 0, 2, "failed", id="never_tried_and_past_the_limit"),
+        pytest.param(400, True, 1, 3, "failed", id="turned_away_past_the_limit"),
+        pytest.param(200, True, 1, 3, "sent", id="the_last_try_past_the_limit_arrives"),
     ],
 )
 def test_a_destination_found_down_is_sent_nothing_more_that_tick(
-    lab, status, past_limit, want_asked, want
+    lab, status, past_limit, tries, want_asked, want
 ):
     with Webhook() as hook:
         runner = lab.two_waiting(hook)
@@ -647,7 +649,9 @@ def test_a_destination_found_down_is_sent_nothing_more_that_tick(
         # Another hunt's alert to the same destination, which this runner has no spec for.
         lab.hunt(hook.url, name="other")
         waiting, _ = coord.waiting_alert(HUNT, lab.fire - INTERVAL)
+        assert waiting is not None
         coord.record_run("other", lab.fire, 1, alert=waiting)
+        coord.record_run(HUNT, lab.fire - INTERVAL, 2, alert=replace(waiting, tries=tries))
         before, asked = lab.runs(), hook.asked
 
         hook.status = status
@@ -659,10 +663,21 @@ def test_a_destination_found_down_is_sent_nothing_more_that_tick(
 
         after = lab.runs()
         assert hook.asked - asked == want_asked
-        assert [r.alert_status for r in after] == [want] * 3
-        unsent = [r for r, was in zip(after, before, strict=True) if r.tries == was.tries]
-        assert len(unsent) == 3 - want_asked
+        assert [r.alert_status for r in after[:2]] == [want] * 2
+        unsent = [r for r, was in zip(after[:2], before[:2], strict=True) if r.tries == was.tries]
+        assert len(unsent) == max(2 - want_asked, 0)
         assert all(r.error.endswith("just before, so this was not sent") for r in unsent)
+
+        # The other hunt is left to a later tick where the destination was found down.
+        left = want_asked < 3
+        assert (after[2] == before[2]) is left
+        assert (coord.current_lease(f"other{ALERT_MARK}") is None) is left
+        assert lab.wakes_a_runner() is left
+        if left:
+            lab.tick(runner, lab.now)
+            after, want_asked = lab.runs(), want_asked + 1
+            assert hook.asked - asked == want_asked
+        assert [r.alert_status for r in after] == [want] * 3
 
         assert not lab.wakes_a_runner()
         lab.tick(runner, lab.now)
@@ -701,6 +716,46 @@ def test_a_slow_destination_leaves_the_rest_to_the_next_tick(lab, hunt_id):
 
     assert [r.alert_status for r in lab.runs()] == ["sent", "sent"]
     assert hook.asked == 2
+
+
+@pytest.mark.parametrize("past_limit", [False, True], ids=["within_the_limit", "past_the_limit"])
+def test_a_destination_a_tick_had_no_time_for_goes_first_at_the_next_try(lab, past_limit):
+    clock = [0.0]
+
+    def slow(config: AlertConfig) -> AlertDispatcher:
+        clock[0] += 31
+        return AlertDispatcher(config)
+
+    with Webhook() as down, Webhook() as up:
+        down.status = 503
+        lab.hunt(down.url, up.url)
+        coord = lab.coordinator("w1")
+        alert = MatchNotifier().compose(load_specs(lab.hunt_dir)[HUNT], 1, None, lab.now)
+        assert alert is not None
+        first, second = alert.owed
+        coord.record_run(HUNT, 1, 1, alert=alert)
+        alerts = RunAlerts(
+            coord,
+            MatchNotifier(dispatcher_factory=slow),
+            HuntRunnerMetrics(),
+            limit_seconds=600,
+            alerts_of=partial(hunt_alerts, lab.hunt_dir),
+            monotonic=lambda: clock[0],
+        )
+        lab.now += 600 * past_limit
+
+        alerts.retry()
+        (run,) = lab.runs()
+        assert (down.asked, up.asked, run.alert_status) == (1, 0, "waiting")
+        assert json.loads(run.owed)["owed"] == ([second] if past_limit else [second, first])
+
+        lab.now = max(lab.now, lab.next_try())
+        alerts.retry()
+        (run,) = lab.runs()
+
+    assert (down.asked, up.asked) == (1, 1)
+    assert run.alert_status == ("failed" if past_limit else "waiting")
+    assert run.error == f"{first} answered 503"
 
 
 def test_an_alert_another_sender_took_up_ends_alone(lab):

@@ -12,7 +12,7 @@ Destinations are held by name, so neither the row nor a reason ever carries a UR
 
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -162,27 +162,32 @@ class RunAlert:
         """The alert given up on as a whole."""
         return replace(self, status=AlertStatus.FAILED, owed=(), error=reason)
 
-    def ended(self, misses: Mapping[str, Miss], now: int, limit: int) -> RunAlert:
+    def ended(
+        self, misses: Mapping[str, Miss], now: int, limit: int, untried: Sequence[str] = ()
+    ) -> RunAlert:
         """The alert after a try in which *misses* didn't get it, by destination name.
 
         It waits while a destination is owed and *limit* seconds haven't passed since it
-        was written. One given up on, or still owed past that, leaves it failed.
+        was written. One given up on, or missed past that, leaves it failed. The *untried*
+        had no turn, so they stay owed whatever the time and go first at the next try.
         """
-        owed = tuple(name for name, miss in misses.items() if not miss.gone)
+        past = now >= self.since + limit
+        missed = [name for name, miss in misses.items() if not (miss.gone or past)]
         lost = self.lost + tuple(
-            f"{name} {miss.reason}" for name, miss in misses.items() if miss.gone
+            f"{name} {miss.reason}" for name, miss in misses.items() if miss.gone or past
         )
-        missing = [*lost, *(f"{name} {misses[name].reason}" for name in owed)]
-        if owed and now < self.since + limit:
+        missing = [*lost, *(f"{name} {misses[name].reason}" for name in missed)]
+        owed = (*untried, *missed)
+        if owed:
             status = AlertStatus.WAITING
         else:
-            status = AlertStatus.FAILED if owed or lost else AlertStatus.SENT
+            status = AlertStatus.FAILED if lost else AlertStatus.SENT
         return replace(
             self,
             owed=owed,
             lost=lost,
             status=status,
-            error="; ".join(missing) or self.error,
+            error="; ".join(missing) or (self.error if owed else ""),
         )
 
     def columns(self) -> dict[str, str | int]:
