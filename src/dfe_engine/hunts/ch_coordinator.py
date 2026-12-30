@@ -86,7 +86,7 @@ from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.hunts.rule_batches import HuntFaultError
 from dfe_engine.hunts.run_alert import AlertStatus, RunAlert
 from dfe_engine.hunts.schedule import due_count, read_schedule
-from dfe_engine.schema.require import require_objects
+from dfe_engine.schema.require import require_columns, require_objects
 
 _QUORUM_WAITS = (0.25, 0.5, 1.0, 2.0)
 """Seconds between tries of a write or read ClickHouse turns away for want of a quorum."""
@@ -289,17 +289,26 @@ class ChCoordinator:
     # ---- schema -------------------------------------------------------
 
     def ensure_schema(self) -> None:
-        """Assert the coordination tables exist. The engine's schema phase makes them.
+        """Assert the coordination tables and a run's alert columns exist.
 
-        A read, not an apply. This worker is a separate pod, and its own applier
-        would race an engine replica on ``ALTER TABLE ADD COLUMN``. Absent means the phase has not converged here, and that is
-        worth failing loudly rather than papering over with a create.
+        The engine's schema phase makes them. This worker is a separate pod, and its own
+        applier would race an engine replica on ``ALTER TABLE ADD COLUMN``.
+
+        Raises:
+            SchemaNotAppliedError: The phase has not converged here.
         """
         require_objects(
             self._ch,
             database=self._db,
             object_ids=_COORDINATION_IDS,
             what="hunt-runner coordination",
+        )
+        require_columns(
+            self._ch,
+            database=self._db,
+            object_id="data.hunt_run",
+            columns=_ALERT_COLUMNS,
+            what="hunt-runner alerts",
         )
 
     # ---- lease (claim) ------------------------------------------------

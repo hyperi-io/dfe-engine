@@ -230,19 +230,26 @@ def hunt_alerts(hunt_dir: str | Path, hunt_id: str) -> dict[str, Any] | None:
         The block, empty where the file has none, or None when the hunt has no file.
 
     Raises:
-        CheckoutMovingError: The checkout is gone or has moved on, so a missing file
-            doesn't mean the hunt was deleted.
+        CheckoutMovingError: The checkout is gone, or moved on during both reads, so
+            neither the block nor a missing file is the hunt's latest.
+        ValueError: The file isn't a mapping.
         yaml.YAMLError: The file doesn't parse.
     """
-    directory = Path(hunt_dir).resolve()
-    path = directory / f"{hunt_id}.yaml"
-    if path.is_file():
-        definition = yaml_load(path)
-        return alerts_block(definition) if isinstance(definition, dict) else {}
-    # git-sync empties the old checkout only after its link has moved.
-    if not _is_whole(directory) or Path(hunt_dir).resolve() != directory:
-        raise CheckoutMovingError(f"the hunts directory moved on while {hunt_id} was read")
-    return None
+    for _ in range(2):
+        directory = Path(hunt_dir).resolve()
+        path = directory / f"{hunt_id}.yaml"
+        found = path.is_file()
+        definition = yaml_load(path) if found else None
+        # git-sync empties the old checkout only after its link has moved.
+        emptied = not found and not _is_whole(directory)
+        if emptied or Path(hunt_dir).resolve() != directory:
+            continue
+        if not found:
+            return None
+        if not isinstance(definition, dict):
+            raise ValueError(f"the file of hunt {hunt_id} is not a mapping")
+        return alerts_block(definition)
+    raise CheckoutMovingError(f"the hunts directory moved on while {hunt_id} was read")
 
 
 def _is_whole(hunts: Path) -> bool:
