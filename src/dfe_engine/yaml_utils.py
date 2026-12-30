@@ -27,6 +27,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -265,6 +266,32 @@ def yaml_load_scoped(source: str | Path) -> Any:
     data = yaml_load_bytes(raw, str(path))
     parses[raw] = copy.deepcopy(data)
     return data
+
+
+# A deployment's schema tree is a few dozen files, so this holds them all.
+@lru_cache(maxsize=256)
+def _kept_parse(raw: bytes, name: str) -> Any:
+    return yaml_load_bytes(raw, name)
+
+
+def yaml_load_kept(source: str | Path) -> Any:
+    """Load YAML from a file of any size, keeping the parse for as long as its bytes.
+
+    For the few files an engine reads on most requests, such as its schema tree.
+    Each caller gets its own copy.
+
+    Args:
+        source: Path to the YAML file
+
+    Returns:
+        Parsed YAML content
+
+    Raises:
+        YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
+        FileNotFoundError: If the file doesn't exist
+    """
+    path = Path(source)
+    return copy.deepcopy(_kept_parse(path.read_bytes(), str(path)))
 
 
 def yaml_load_string_scoped(content: str) -> Any:

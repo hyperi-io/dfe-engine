@@ -1485,6 +1485,35 @@ def parsed(monkeypatch) -> list[str]:
     return names
 
 
+def test_a_read_parses_a_schema_file_only_after_it_changes(
+    api, api_settings, sample_source, parsed
+):
+    add_source(api, api_settings, sample_source)
+    schemas = Path(api_settings.schemas.schemas_dir)
+    decisions = "/api/v1/rule-decisions"
+
+    def of_the_schema() -> list[str]:
+        folders = {"registries", "common-header"}
+        return [
+            name
+            for name in parsed
+            if Path(name).is_relative_to(schemas) or folders & set(Path(name).parts)
+        ]
+
+    assert api.get(decisions).status_code == 200
+    parsed.clear()
+    assert [api.get(url).status_code for url in (decisions, FEEDS)] == [200, 200]
+    assert of_the_schema() == []
+
+    events = schemas / "meta" / "events.yaml"
+    events.write_text(
+        "columns:\n  - {name: event_name, type: string}\n  - {name: event_code, type: string}\n",
+        encoding="utf-8",
+    )
+    assert api.get(decisions).status_code == 200
+    assert of_the_schema() == [str(events)]
+
+
 def test_a_feed_the_size_of_sigmahq_is_read_again_without_parsing_it(api, app, parsed):
     add_feed(api)
     add_group(api)

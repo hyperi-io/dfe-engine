@@ -26,6 +26,7 @@ from dfe_engine.yaml_utils import (
     yaml_fault,
     yaml_load,
     yaml_load_cached,
+    yaml_load_kept,
     yaml_load_scoped,
     yaml_load_string,
     yaml_parse_scope,
@@ -615,6 +616,28 @@ class TestYamlLoadCached:
         for _ in range(2):
             with pytest.raises(YAMLError, match=str(path)):
                 yaml_load_cached(path)
+
+
+class TestYamlLoadKept:
+    """A parse is reused for as long as the file holds the same bytes."""
+
+    def test_a_file_is_parsed_once_until_it_is_edited(self, tmp_path, monkeypatch):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: one\n", encoding="utf-8")
+        parsed = _count_parses(monkeypatch)
+
+        assert [yaml_load_kept(path), yaml_load_kept(path)] == [{"k": "one"}] * 2
+        path.write_text("k: two\n", encoding="utf-8")
+        assert yaml_load_kept(path) == {"k": "two"}
+
+        assert parsed == [str(path)] * 2
+
+    def test_a_caller_cannot_change_what_the_next_caller_gets(self, tmp_path):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: [1, 2]\n", encoding="utf-8")
+        yaml_load_kept(path)["k"].append(3)
+        yaml_load_kept(path)["k"].append(4)
+        assert yaml_load_kept(path) == {"k": [1, 2]}
 
 
 class TestYamlLoadScoped:

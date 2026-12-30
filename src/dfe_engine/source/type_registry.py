@@ -15,15 +15,13 @@ Usage:
     # ResolvedType(ch_type='LowCardinality(Nullable(String))', codec='ZSTD(1)')
 """
 
-from __future__ import annotations
-
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from dfe_engine.yaml_utils import yaml_load
+from dfe_engine.yaml_utils import yaml_load, yaml_load_kept
 
 # How many distinct values a column holds. One declaration, because it decides
 # both the LowCardinality wrapper and whether exact_match can hold every value.
@@ -257,7 +255,7 @@ class TypeRegistry:
         """Load the type registry dfe-schemas ships as ``registries/types.yaml``."""
         from dfe_engine.schema.schema_loader import resolve_registry_path
 
-        return cls(yaml_load(resolve_registry_path("types.yaml")))
+        return cls(yaml_load_kept(resolve_registry_path("types.yaml")))
 
     @classmethod
     def from_file(cls, path: str | Path) -> TypeRegistry:
