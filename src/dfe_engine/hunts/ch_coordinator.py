@@ -868,26 +868,28 @@ class ChCoordinator:
             for hunt, fire, names, since in rows
         ]
 
-    def owed_alert(self, hunt_id: str, fire: int) -> RunAlert | None:
-        """The alert the fire's row still waits on, or None."""
-        read = self._read_alert(hunt_id, fire)
-        return read[0] if read else None
+    def waiting_alert(self, hunt_id: str, fire: int) -> tuple[RunAlert | None, int]:
+        """The alert the fire's row still waits on, or None, and ClickHouse's time."""
+        return self._read_alert(hunt_id, fire)
 
     def due_alert(self, hunt_id: str, fire: int) -> tuple[RunAlert, int] | None:
         """The alert the fire's row waits on and ClickHouse's time, or None where none is due."""
-        return self._read_alert(hunt_id, fire, f"AND {_DUE}")
+        alert, now = self._read_alert(hunt_id, fire, f"AND {_DUE}")
+        return (alert, now) if alert else None
 
-    def _read_alert(self, hunt_id: str, fire: int, only: str = "") -> tuple[RunAlert, int] | None:
+    def _read_alert(self, hunt_id: str, fire: int, only: str = "") -> tuple[RunAlert | None, int]:
+        # With no GROUP BY the time comes back even where no alert waits.
         rows = self._ch.query(
-            "SELECT alert_tries, alert_error, alert_owed, toInt64(now()) "  # noqa: S608 - quoted configured database, values bound
+            "SELECT toInt64(now()), groupArray((alert_tries, alert_error, alert_owed)) "  # noqa: S608 - quoted configured database, values bound
             f"FROM {self._qdb}.hunt_run FINAL WHERE hunt_id = {{h:String}} "
             f"AND fire = {{f:Int64}} AND alert_status = {{waiting:String}} {only}",
             parameters={"h": hunt_id, "f": fire, "waiting": AlertStatus.WAITING.value},
             settings=READ_SETTINGS,
         ).result_rows
-        if not rows:
-            return None
-        tries, error, owed, now = rows[0]
+        now, waiting = rows[0]
+        if not waiting:
+            return None, int(now)
+        tries, error, owed = waiting[0]
         return RunAlert.waiting(int(tries), str(error), str(owed)), int(now)
 
     def fire_held(self, hunt_id: str, fire: int) -> bool:
@@ -898,8 +900,8 @@ class ChCoordinator:
         rows = self._ch.query(
             f"SELECT count() FROM {self._qdb}.hunt_lease FINAL "  # noqa: S608 - quoted configured database, values bound
             "WHERE startsWith(hunt_id, {prefix:String}) AND fire = {f:Int64} "
-            "AND lease_until > {now:Int64}",
-            parameters={"prefix": f"{hunt_id}{_MARKER}", "f": fire, "now": self.now()},
+            "AND lease_until > toInt64(now())",
+            parameters={"prefix": f"{hunt_id}{_MARKER}", "f": fire},
             settings=READ_SETTINGS,
         ).result_rows
         return int(rows[0][0]) > 0

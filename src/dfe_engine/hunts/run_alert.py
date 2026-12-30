@@ -87,6 +87,7 @@ class RunAlert:
         joins: How many later messages joined it, which a rewrite must find there too.
         cut: How many of those the body leaves out.
         notice: Whether it says the runner stopped the hunt, so it is never left out.
+        began: When this try of it began, in epoch seconds, which its row doesn't hold.
     """
 
     title: str
@@ -103,6 +104,7 @@ class RunAlert:
     joins: int = 0
     cut: int = 0
     notice: bool = False
+    began: int = 0
 
     @property
     def text(self) -> str:
@@ -113,7 +115,7 @@ class RunAlert:
 
     def started(self, now: int, limit: int) -> RunAlert:
         """The alert as a try begins, due again after a wait that ends no later than *limit*."""
-        return replace(self._waiting_on(now, limit), tries=self.tries + 1)
+        return replace(self._waiting_on(now, limit), tries=self.tries + 1, began=now)
 
     def put_off(self, misses: Mapping[str, Miss], now: int, limit: int) -> RunAlert:
         """The alert with no try made, as every destination owed it is in *misses*.

@@ -103,8 +103,8 @@ class _Coordinator:
     def owed_alerts(self) -> list:
         return []
 
-    def owed_alert(self, hunt_id: str, fire: int) -> None:
-        return None
+    def waiting_alert(self, hunt_id: str, fire: int) -> tuple[None, int]:
+        return None, 0
 
     def now(self) -> int:
         return 0

@@ -174,12 +174,13 @@ class _Lab:
     def timed(self, ch: Any) -> _LabClock:
         return _LabClock(ch, lambda: self.now)
 
-    def coordinator(self, worker_id: str, ch: Any = None) -> ChCoordinator:
+    def coordinator(self, worker_id: str, ch: Any = None, skew: int = 0) -> ChCoordinator:
+        """A runner's coordinator, its own clock *skew* seconds ahead of ClickHouse's."""
         return ChCoordinator(
             self.timed(ch or self.ch),
             database=self.db,
             worker_id=worker_id,
-            clock=lambda: self.now,
+            clock=lambda: self.now + skew,
             sleep=lambda _s: None,
             monotonic=lambda: 0.0,
         )
@@ -193,8 +194,9 @@ class _Lab:
         failures: HuntFailures | None = None,
         queries: Sequence[str] = (),
         ch: Any = None,
+        skew: int = 0,
     ) -> HuntRunner:
-        coord = self.coordinator(worker_id, ch)
+        coord = self.coordinator(worker_id, ch, skew)
         coord.ensure_schema()
         worker = HuntWorker(
             ch or self.ch,
@@ -410,11 +412,12 @@ def test_a_destination_that_is_up_gets_it_once_while_another_is_down(lab):
     assert [(r.alert_status, r.tries) for r in lab.runs()] == [("sent", 4)]
 
 
-def test_an_alert_never_taken_is_shown_failed_after_the_limit_with_no_url(lab):
+@pytest.mark.parametrize("skew", [0, 7200, -7200], ids=["in_step", "fast", "slow"])
+def test_an_alert_never_taken_is_shown_failed_after_the_limit_with_no_url(lab, skew):
     with Webhook() as hook:
         hook.status = 503
         lab.hunt(hook.url)
-        runner = lab.runner(limit=600)
+        runner = lab.runner(limit=600, skew=skew)
         lab.run_fire(runner, rows=1)
         since = lab.now
         tried = [0]
@@ -552,7 +555,7 @@ def test_a_sender_that_lost_its_turn_stops_and_leaves_the_row_alone(lab, holds):
 
         def loses(config: AlertConfig) -> AlertDispatcher:
             if config.channels == [first.url]:
-                held = other.owed_alert(HUNT, fire)
+                held, _ = other.waiting_alert(HUNT, fire)
                 assert held is not None
                 if holds == "a_later_try":
                     assert other.record_alert(HUNT, fire, held.started(lab.now, 3600))
@@ -570,11 +573,12 @@ def test_a_sender_that_lost_its_turn_stops_and_leaves_the_row_alone(lab, holds):
     assert [lab.runs()] == taken
 
 
-def test_a_rivals_dropped_claim_does_not_hide_the_runner_that_is_sending(lab):
+@pytest.mark.parametrize("skew", [0, 600], ids=["in_step", "fast"])
+def test_a_rivals_dropped_claim_does_not_hide_the_runner_that_is_sending(lab, skew):
     with Webhook() as hook:
         hook.status = 503
         lab.hunt(hook.url)
-        runner = lab.runner()
+        runner = lab.runner(skew=skew)
         fire = lab.fire
         lab.run_fire(runner, rows=1)
         hook.status = 200
@@ -642,7 +646,7 @@ def test_a_destination_found_down_is_sent_nothing_more_that_tick(
         coord = lab.coordinator("w1")
         # Another hunt's alert to the same destination, which this runner has no spec for.
         lab.hunt(hook.url, name="other")
-        waiting = coord.owed_alert(HUNT, lab.fire - INTERVAL)
+        waiting, _ = coord.waiting_alert(HUNT, lab.fire - INTERVAL)
         coord.record_run("other", lab.fire, 1, alert=waiting)
         before, asked = lab.runs(), hook.asked
 
@@ -709,7 +713,7 @@ def test_an_alert_another_sender_took_up_ends_alone(lab):
 
         def loses(config: AlertConfig) -> AlertDispatcher:
             if not taken:
-                held = other.owed_alert(HUNT, first)
+                held, _ = other.waiting_alert(HUNT, first)
                 assert held is not None
                 taken.append(other.record_alert(HUNT, first, held.started(lab.now, 3600)))
             return AlertDispatcher(config)

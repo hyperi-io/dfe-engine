@@ -151,7 +151,7 @@ def test_due_count_counts_an_owed_alert_only_once_it_is_due(ch_client, dfe_db, s
     assert ch_client.query(older).result_rows[0][0] == 2
     assert due_count(ch_client, dfe_db) == 0
     assert coord.owed_alerts() == []
-    assert coord.owed_alert("h", server_now) is None
+    assert coord.waiting_alert("h", server_now)[0] is None
 
 
 def test_an_alert_for_a_fire_with_no_run_row_is_not_recorded(ch_client, dfe_db):

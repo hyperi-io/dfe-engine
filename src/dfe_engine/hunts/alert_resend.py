@@ -72,20 +72,22 @@ class RunAlerts:
         self, spec: HuntSpec, fire: int, rows_written: int, matched: Mapping[str, int] | None
     ) -> RunAlert | None:
         """The fire's alert with a try begun, for the run row to hold before it is sent."""
-        now = self._coord.now()
-        alert = self._notifier.compose(spec, rows_written, matched, now)
-        return self.joined(spec.hunt_id, fire, alert).started(now, self._limit) if alert else None
+        found = self._notifier.compose(spec, rows_written, matched, self._coord.now())
+        if found is None:
+            return None
+        alert = self.joined(spec.hunt_id, fire, found)
+        return alert.started(alert.next_try, self._limit)
 
     def joined(self, hunt_id: str, fire: int, alert: RunAlert) -> RunAlert:
-        """*alert* with the message the fire's row still waits on from an earlier try."""
-        waiting = self._coord.owed_alert(hunt_id, fire)
+        """*alert*, due now by ClickHouse's time, with the message the fire's row still waits on."""
+        waiting, now = self._coord.waiting_alert(hunt_id, fire)
+        alert = replace(alert, since=now, next_try=now)
         return waiting.joined(alert) if waiting else alert
 
     def send(self, spec: HuntSpec, fire: int, alert: RunAlert) -> None:
         """Send a fire's alert under the hunt's own lease. It never raises."""
         try:
-            now = self._coord.now()
-            self._deliver(spec.hunt_id, fire, alert, spec.alerts, spec.hunt_id, {}, {}, now)
+            self._deliver(spec.hunt_id, fire, alert, spec.alerts, spec.hunt_id, {}, {})
         except Exception as exc:  # the row says it is waiting, so a later tick takes it up
             logger.warning(
                 "hunt alert left for a later tick",
@@ -198,7 +200,7 @@ class RunAlerts:
         trying = kept.started(now, self._limit)
         # Stored first, so a runner that stops mid-send leaves it waiting its turn.
         self._save(hunt_id, fire, trying, count=False)
-        self._deliver(hunt_id, fire, trying, alerts, f"{hunt_id}{ALERT_MARK}", known, down, now)
+        self._deliver(hunt_id, fire, trying, alerts, f"{hunt_id}{ALERT_MARK}", known, down)
 
     def _known_misses(
         self, owed: Sequence[str], alerts: Mapping[str, Any] | None, down: Mapping[str, Miss]
@@ -224,11 +226,10 @@ class RunAlerts:
         lease: str,
         known: Mapping[str, Miss],
         down: dict[str, Miss],
-        now: int,
     ) -> None:
         """Send *alert* to each destination owed it that isn't in *known*, under *lease*.
 
-        One found down is added to *down*. An alert past its limit at *now* ends here.
+        One found down is added to *down*. An alert past its limit as the try began ends here.
         """
         misses: dict[str, Miss] = {}
         alert = left = replace(alert, row_tries=alert.tries)
@@ -255,7 +256,7 @@ class RunAlerts:
                     logger.warning(
                         "hunt alert progress not stored", hunt_id=hunt_id, error=str(exc)
                     )
-        self._save(hunt_id, fire, alert.ended(misses, now, self._limit))
+        self._save(hunt_id, fire, alert.ended(misses, alert.began, self._limit))
 
     def _save(self, hunt_id: str, fire: int, alert: RunAlert, *, count: bool = True) -> None:
         if not self._coord.record_alert(hunt_id, fire, alert):
