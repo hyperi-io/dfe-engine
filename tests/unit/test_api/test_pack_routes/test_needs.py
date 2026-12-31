@@ -461,7 +461,11 @@ def test_a_dfe_with_no_console_still_refuses_what_none_could_show(bench: Bench) 
 
     refused = bench.act(BAKERY, "update")
 
-    assert [warning for warning in installed["warnings"] if "no console" in warning]
+    assert [
+        warning
+        for warning in installed["warnings"]
+        if "dashboard service isn't deployed" in warning
+    ]
     assert (refused.status_code, refused.json()["code"]) == (422, "pack_content_refused")
 
 

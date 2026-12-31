@@ -414,7 +414,7 @@ def yaml_load_scoped(source: str | Path) -> Any:
     raw = path.read_bytes()
     if raw in parses:
         return copy.deepcopy(parses[raw])
-    data = yaml_load_bytes(raw, str(path))
+    data = yaml_load_stored(raw, str(path))
     parses[raw] = copy.deepcopy(data)
     return data
 
