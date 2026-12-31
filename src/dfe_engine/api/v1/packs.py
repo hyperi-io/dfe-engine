@@ -17,7 +17,7 @@ POST /api/v1/packs/{name}/remove   -> Remove it, leaving its tables
 
 import contextlib
 import functools
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -47,6 +47,7 @@ from dfe_engine.api.middleware.console_reads import (
 from dfe_engine.api.pack_content import HUNTS, SOURCES, pack_content, results_tables
 from dfe_engine.api.review import (
     ReviewFields,
+    open_review_url,
     review_audit_detail,
     set_review_headers,
 )
@@ -68,6 +69,7 @@ from dfe_engine.clickhouse.clickhouse_manager import console_read
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud, ResourceExistsError
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.governance.ch.models import org_user_name
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.ingest.store import ORDER_SETTING, SETTINGS_CLASS
@@ -97,6 +99,7 @@ from dfe_engine.packs.record import (
     scan_records,
     shared_objects,
 )
+from dfe_engine.packs.reviews import ChangeName, open_reviews
 from dfe_engine.source.deployment import SourceDeploymentStore
 from dfe_engine.source.models import Source
 from dfe_engine.source.registry import SourceNotFoundError, SourceUnreadableError
@@ -106,8 +109,6 @@ router = APIRouter(prefix="/packs", tags=["Packs"], dependencies=[WRITE_TURN])
 
 _READ = scopes_dict["packs_read"]
 _WRITE = scopes_dict["packs_write"]
-
-type ChangeName = Literal["install", "update", "remove"]
 
 
 def shipped_packs_directory() -> Path:
@@ -216,6 +217,17 @@ class PackChangeResponse(ReviewFields):
     )
 
 
+class PackReview(BaseModel):
+    """The open review that holds a change of a pack."""
+
+    branch: str = Field(description="The review branch")
+    change: ChangeName = Field(description="What merging it does to the pack")
+    url: str | None = Field(
+        default=None,
+        description="The review PR. Null in the list, and where the forge gives no open one",
+    )
+
+
 class PackSummary(BaseModel):
     """One pack, shipped or installed."""
 
@@ -232,6 +244,13 @@ class PackSummary(BaseModel):
     problem: str | None = Field(
         default=None,
         description="Why the shipped folder or the install record can't be used",
+    )
+    review: PackReview | None = Field(
+        default=None,
+        description=(
+            "The newest review not yet merged that changes the pack, null where there is none. "
+            "One closed without merging counts until its branch is deleted"
+        ),
     )
 
 
@@ -403,6 +422,25 @@ def _visible(
     return shown
 
 
+def _add_reviews(request: Request, packs: Sequence[PackSummary]) -> None:
+    """Give each pack its open review, from one look at the deploy repo's branches.
+
+    Call it outside ``reading()``, because the fetch waits for a write that wants that lock.
+    """
+    gc = getattr(request.app.state, "gitcrud", None)
+    posture = WritePosture.from_settings(request.app.state.settings)
+    if gc is None or not packs or not posture.holds_for_review:
+        return
+    try:
+        waiting = open_reviews(gc, gc.repo.branch_heads(bound="read"))
+    except GitopsRemoteError as exc:
+        logger.warning("pack review branches unreadable", error=str(exc))
+        return
+    for pack in packs:
+        if (found := waiting.get(pack.name)) is not None:
+            pack.review = PackReview(branch=found.branch, change=found.change)
+
+
 @router.get(
     "", response_model=Page[PackSummary], dependencies=[Depends(require_own_org_action(_READ))]
 )
@@ -413,7 +451,9 @@ def list_packs(
 
     A caller held to its orgs sees the packs installed for them, and nothing else.
     """
-    return paginate(_visible(request, user, directory, _stored(request)), query)
+    shown = _visible(request, user, directory, _stored(request))
+    _add_reviews(request, shown)
+    return paginate(shown, query)
 
 
 @router.get(
@@ -436,10 +476,9 @@ def get_pack(
         if not found:
             raise ProblemError(404, f"Pack {name!r} not found", code="not_found")
         detail = PackDetail(**found[0].model_dump())
-        if not reads_every_org(request, user, _READ):
-            return detail
+        everything = reads_every_org(request, user, _READ)
         record = stored.good.get(name)
-        if detail.version is not None:
+        if everything and detail.version is not None:
             pack = load_pack(directory / name)
             manifest = pack.manifest
             detail.contents = [PackContent(kind=i.kind, name=i.name) for i in pack.items]
@@ -451,8 +490,13 @@ def get_pack(
                 PackParameter(name=key, value=values.get(key), **parameter.model_dump())
                 for key, parameter in manifest.parameters.items()
             ]
-        detail.objects = _object_states(request, record) if record is not None else []
-    detail.unfinished = getattr(request.app.state, "packs_unfinished", None)
+        if everything:
+            detail.objects = _object_states(request, record) if record is not None else []
+    if everything:
+        detail.unfinished = getattr(request.app.state, "packs_unfinished", None)
+    _add_reviews(request, [detail])
+    if detail.review is not None:
+        detail.review.url = open_review_url(request, detail.review.branch)
     return detail
 
 

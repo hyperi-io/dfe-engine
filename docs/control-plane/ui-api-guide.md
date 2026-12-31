@@ -228,6 +228,12 @@ A feed or group answer's `pack` names the installed pack it came with. It is nul
 
 [Rule feeds and rule groups](../data-plane/sigma.md) says how they work.
 
+### Packs (`/api/v1/packs`)
+
+`GET /packs` and `GET /packs/{name}` give each pack a `review`: `{branch, change, url}` for a change waiting for review, where `change` is `install`, `update` or `remove`. It is null where none waits, and where the engine can't read the review branches. With several waiting, it is the newest.
+
+`url` is null in the list. The single read gives the open PR, or null where the forge has none. A review closed without merging still shows until its branch is deleted.
+
 ### Schemas (`/api/v1/schemas`)
 
 Meta schemas are YAML under `config/schemas/definitions/`.

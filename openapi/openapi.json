@@ -52237,6 +52237,17 @@
             "title": "Problem",
             "description": "Why the shipped folder or the install record can't be used"
           },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PackReview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest review not yet merged that changes the pack, null where there is none. One closed without merging counts until its branch is deleted"
+          },
           "contents": {
             "anyOf": [
               {
@@ -52566,6 +52577,38 @@
         "title": "PackPlanRequest",
         "description": "The change to plan."
       },
+      "PackReview": {
+        "properties": {
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "description": "The review branch"
+          },
+          "change": {
+            "$ref": "#/components/schemas/ChangeName",
+            "description": "What merging it does to the pack"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url",
+            "description": "The review PR. Null in the list, and where the forge gives no open one"
+          }
+        },
+        "type": "object",
+        "required": [
+          "branch",
+          "change"
+        ],
+        "title": "PackReview",
+        "description": "The open review that holds a change of a pack."
+      },
       "PackSummary": {
         "properties": {
           "name": {
@@ -52635,6 +52678,17 @@
             ],
             "title": "Problem",
             "description": "Why the shipped folder or the install record can't be used"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PackReview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest review not yet merged that changes the pack, null where there is none. One closed without merging counts until its branch is deleted"
           }
         },
         "type": "object",

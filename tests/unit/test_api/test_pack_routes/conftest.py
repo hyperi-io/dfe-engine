@@ -92,6 +92,9 @@ class RecordingForge:
         self.titles.append(title)
         return PullRequest(number=1, url="http://forge/pr/1", branch=head)
 
+    def find_open_pull_request(self, *, head, base) -> PullRequest:
+        return PullRequest(number=1, url="http://forge/pr/1", branch=head)
+
 
 @dataclass
 class Bench:
