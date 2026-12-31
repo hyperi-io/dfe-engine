@@ -179,6 +179,72 @@ def test_a_change_as_a_pass_ends_is_left_for_the_next(lab, change):
     assert lab.pass_.run().state is PassState.DONE
 
 
+def _turn_off(lab: Lab) -> None:
+    lab.put("rule_choices", "core/one", {"off": True})
+
+
+def _as_the_inputs_are_read(lab: Lab) -> list[threading.Thread]:
+    lab.counter.on_ready = lambda: _turn_off(lab)
+    return []
+
+
+def _during_a_trial(lab: Lab) -> list[threading.Thread]:
+    lab.counter.meanwhile = lambda: _turn_off(lab)
+    return []
+
+
+def _between_the_read_and_the_commit(lab: Lab) -> list[threading.Thread]:
+    put_many = lab.crud.put_many
+
+    def choose_first(*args, **kwargs):
+        lab.crud.put_many = put_many
+        _turn_off(lab)
+        return put_many(*args, **kwargs)
+
+    lab.crud.put_many = choose_first
+    return []
+
+
+def _during_the_pass_s_push(lab: Lab) -> list[threading.Thread]:
+    repo, chooser = lab.crud.repo, threading.Thread(target=_turn_off, args=(lab,))
+    push = repo._push_commit
+
+    def push_with_a_choice_waiting(refspec: bytes, sha: str):
+        repo._push_commit = push
+        chooser.start()
+        return push(refspec, sha)
+
+    repo._push_commit = push_with_a_choice_waiting
+    return [chooser]
+
+
+@pytest.mark.parametrize(
+    ("cross", "crosses_the_push"),
+    [
+        pytest.param(_as_the_inputs_are_read, False, id="as_the_inputs_are_read"),
+        pytest.param(_during_a_trial, False, id="during_a_trial"),
+        pytest.param(_between_the_read_and_the_commit, False, id="between_the_read_and_the_commit"),
+        pytest.param(_during_the_pass_s_push, True, id="during_the_pass_s_push"),
+    ],
+)
+def test_a_choice_that_crosses_a_pass_is_kept_and_counted(lab, cross, crosses_the_push):
+    lab.seed()
+    choosers = cross(lab)
+
+    assert lab.pass_.run().state is PassState.DONE
+    for chooser in choosers:
+        chooser.join(60)
+    if crosses_the_push:
+        # Skipped when the first pass looked again after the choice landed.
+        assert lab.pass_.run().state in {PassState.DONE, PassState.SKIPPED}
+
+    files = remote_files(lab.remote, (*_OUTPUTS, "config/rule_choices/"))
+    assert "config/rule_choices/core/one.yaml" in files
+    assert f"config/rules/{_RULE}.yaml" not in files
+    # A rule turned off before the pass committed it never reaches main.
+    assert any(f"on: {_RULE}" in message for message in lab.messages()) is crosses_the_push
+
+
 @pytest.mark.parametrize(
     ("when", "commits"),
     # After a count, beta's needs no other and goes in before acme's next one.

@@ -12,6 +12,7 @@ Or via CLI::
 
 import contextlib
 import functools
+import sys
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -661,6 +662,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     settings: DFESettings = app.state.settings
     health: HealthManager = app.state.health_manager
+
+    sys.setswitchinterval(settings.api.thread_switch_seconds)
 
     from dfe_engine.bootstrap import ensure_storage
 
