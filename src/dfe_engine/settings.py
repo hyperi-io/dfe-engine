@@ -2368,6 +2368,17 @@ class APISettings(BaseModel):
             "DFE_ENGINE_API_MAX_ACTIVE_TASKS."
         ),
     )
+    thread_switch_seconds: float = Field(
+        default=0.0001,
+        ge=0.000001,
+        le=0.005,
+        description=(
+            "Longest a thread that only computes keeps the interpreter from one that "
+            "waits. A rule pass computes for seconds, and at Python's own 0.005 every "
+            "request beside it waits that long after each file it reads. "
+            "DFE_ENGINE_API_THREAD_SWITCH_SECONDS."
+        ),
+    )
     max_request_body_bytes: int = Field(
         default=4 * 1024 * 1024,
         ge=1,
@@ -3187,6 +3198,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
     (
         float,
         {
+            "DFE_ENGINE_API_THREAD_SWITCH_SECONDS": "api.thread_switch_seconds",
             "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_WAIT_SECONDS": "clickhouse.bootstrap_wait_seconds",
             "DFE_ENGINE_CLICKHOUSE_REACHABILITY_INTERVAL_SECONDS": "clickhouse.reachability_interval_seconds",
             "DFE_ENGINE_DETECTION_GUARD_PREVIEW_TIMEOUT_SECONDS": "hunts.detection_guard.preview_timeout_seconds",
