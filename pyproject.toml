@@ -4,7 +4,8 @@ name = "dfe-engine"
 version = "0.0.0"
 description = "The DFE control plane: an API and CLI that turn operator changes into git commits a deployment runs from."
 authors = [{ name = "HYPERI PTY LIMITED", email = "engineering@hyperi.com.au" }]
-license = { text = "BUSL-1.1" }
+license = "LicenseRef-BUSL-1.1-HyperI"
+license-files = ["LICENSE", "COMMERCIAL.md", "AI-TRAINING-POLICY.md", "NOTICE"]
 requires-python = ">=3.15"
 readme = "README.md"
 
