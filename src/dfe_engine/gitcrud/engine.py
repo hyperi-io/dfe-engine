@@ -27,6 +27,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any
 
+from pydantic import ValidationError
 from scalo.logger import logger
 
 from dfe_engine.derived_files import DerivedFiles, Unreadable
@@ -67,6 +68,20 @@ class ResourceNotFoundError(FileNotFoundError):
 
 class UnreadableResourceError(ValueError):
     """A resource's file is there, but it can't be read as a YAML mapping."""
+
+
+def load_fault(exc: Exception) -> str:
+    """Why a stored file doesn't load, from the fault's kind and line, with no value from it."""
+    if isinstance(exc, UnreadableResourceError):
+        return str(exc)
+    if (mark := getattr(exc, "problem_mark", None)) is not None:
+        return f"line {mark.line + 1} is not valid"
+    if isinstance(exc, ValidationError):
+        first = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+        if key := ".".join(str(part) for part in first["loc"]):
+            fault = "missing" if first["type"] == "missing" else "not valid"
+            return f"the value of {key} is {fault}"
+    return "its content is not valid"
 
 
 class UnsafePathError(ValueError):
@@ -490,7 +505,7 @@ class GitCrud:
                     raise UnreadableResourceError(f"{rel} is not a YAML mapping")
                 return derive(name, doc)
             except STORED_YAML_ERRORS as exc:
-                return Unreadable(str(exc)[:200])
+                return Unreadable(load_fault(exc))
 
         with self.reading():
             contents = builtins.list(self._contents(cls, names))

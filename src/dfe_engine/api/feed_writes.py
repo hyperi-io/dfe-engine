@@ -23,7 +23,12 @@ from dfe_engine.feeds.models import RuleGroup
 from dfe_engine.feeds.rule_pass import PassStoppedError
 from dfe_engine.feeds.store import BrokenFileError, FeedFiles
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import GitCrud, ResourceExistsError, ResourceNotFoundError
+from dfe_engine.gitcrud.engine import (
+    GitCrud,
+    ResourceExistsError,
+    ResourceNotFoundError,
+    load_fault,
+)
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
 from dfe_engine.packs.record import canonical
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
@@ -135,7 +140,7 @@ def doc_at_head(gc: GitCrud, cls_name: str, name: str) -> tuple[dict[str, Any] |
         except ResourceNotFoundError:
             return None, head
         except STORED_YAML_ERRORS as exc:
-            raise unreadable(BrokenFileError(cls_name, name, str(exc)[:200]), None) from exc
+            raise unreadable(BrokenFileError(cls_name, name, load_fault(exc)), None) from exc
 
 
 def visible_orgs(request: Request, user: AuthContext, action: str) -> frozenset[str] | None:

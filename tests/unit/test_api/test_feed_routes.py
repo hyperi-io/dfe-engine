@@ -1436,6 +1436,48 @@ _FIRST = _item_text("one", "first")
 _OUTSIDE = Path("outside.yaml")
 
 
+_HELD = "hunter2pw"
+_ADDRESS = f"https://bot:{_HELD}@x.example/r.git"
+
+
+@pytest.mark.parametrize(
+    ("stored", "says"),
+    [
+        pytest.param(
+            f"location: {_ADDRESS}\nlocation: {_ADDRESS}\n", "line 2 is not valid", id="twice"
+        ),
+        pytest.param(
+            f"type: sigma\nfrom: git\nlocation: [{_ADDRESS}]\n",
+            "the value of location is not valid",
+            id="a_value_of_the_wrong_kind",
+        ),
+        pytest.param(
+            "type: sigma\nfrom: git\n", "the value of location is missing", id="a_key_missing"
+        ),
+        pytest.param(
+            f"type: sigma\nfrom: git\nlocation: {_ADDRESS}\n",
+            "its content is not valid",
+            id="the_whole_refused",
+        ),
+        pytest.param(f"every: !!int {_HELD}\n", "its content is not valid", id="unbuildable"),
+    ],
+)
+def test_a_feed_file_that_does_not_load_gives_its_reason_in_fixed_words(api, app, stored, says):
+    app.state.gitcrud.repo.publish({"config/feeds/held.yaml": stored}, "cfg: held")
+
+    one = api.get(f"{FEEDS}/held")
+    over = put(api, f"{FEEDS}/held", feed_body())
+    [swept] = read_feed_files(app.state.gitcrud).broken
+
+    # A file that parses is there for a create, whatever its model says of it.
+    assert (one.status_code, over.status_code) in ((409, 409), (409, 412)), one.text
+    given = [one.json()["detail"], str(swept)]
+    if over.status_code == 409:
+        given.append(over.json()["detail"])
+    assert all(says in text for text in given), given
+    assert _HELD not in " ".join([*given, over.text])
+
+
 @pytest.mark.parametrize(
     ("writes", "titles", "broken"),
     [

@@ -24,7 +24,7 @@ from dfe_engine.feeds.models import (
     RuleChoice,
     RuleGroup,
 )
-from dfe_engine.gitcrud.engine import GitCrud
+from dfe_engine.gitcrud.engine import GitCrud, UnreadableResourceError, load_fault
 from dfe_engine.hunts.customers import orgs_of
 from dfe_engine.hunts.rule_names import feed_origin, is_generated_hunt, rule_entries
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
@@ -58,14 +58,14 @@ def read[T: BaseModel](crud: GitCrud, cls_name: str, name: str, model: type[T]) 
     try:
         return _validated(cls_name, model, crud.get(cls_name, name))
     except STORED_YAML_ERRORS as exc:
-        raise BrokenFileError(cls_name, name, str(exc)[:200]) from exc
+        raise BrokenFileError(cls_name, name, load_fault(exc)) from exc
 
 
 def _validated[T: BaseModel](cls_name: str, model: type[T], doc: dict) -> T:
     found = model.model_validate(doc)
     # An emptied choice would read as one that overrules nothing, and run the rule again.
     if cls_name == CHOICES and not doc:
-        raise ValueError("it is empty")
+        raise UnreadableResourceError("it is empty")
     return found
 
 
