@@ -55,6 +55,7 @@ from dfe_engine.feeds.store import (
 )
 from dfe_engine.feeds.trial import Trials, TrialUnavailableError
 from dfe_engine.feeds.types import Binding, FeedType, Item, SourceView
+from dfe_engine.feeds.upstream import failure_reason
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud
 from dfe_engine.gitcrud.routing import WritePosture, route_write
@@ -293,7 +294,7 @@ class RulePass:
                     return
             deps.crud.repo.branch_heads(bound="read")
         except (GitopsRemoteError, PassStoppedError) as exc:
-            logger.warning("The feeds' review branches were not fetched", reason=str(exc))
+            logger.warning("The feeds' review branches were not fetched", reason=_reason(exc))
 
     def decisions(self) -> tuple[Decision, ...]:
         """What waits, worked out from main as it is. It blocks.
@@ -376,7 +377,7 @@ class RulePass:
                     last = _Read(snapshot.signature, day, ready, found)
                     self._read_last = last
         except BaseException as exc:  # unresolved, every later read would wait on it
-            logger.warning("The rules were not worked out for a read", reason=str(exc))
+            logger.warning("The rules were not worked out for a read", reason=_reason(exc))
             work.set_exception(exc)
         else:
             work.set_result(last)
@@ -653,6 +654,12 @@ class RulePass:
                 self._followed = (tree, time.monotonic())
         except Exception as exc:  # the next pass follows them again
             logger.warning("Generated hunts not followed", error=type(exc).__name__)
+
+
+def _reason(exc: BaseException) -> str:
+    """What a log line says of *exc*: the pass's own reason, or the kind of failure."""
+    own = isinstance(exc, PassStoppedError | TrialUnavailableError)
+    return str(exc) if own else failure_reason(exc)
 
 
 @contextmanager

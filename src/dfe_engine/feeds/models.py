@@ -154,7 +154,10 @@ class Feed(_Doc):
     def _a_plain_address(self) -> Self:
         if self.from_ is FeedFrom.FILES:
             return self
-        parts = urlsplit(self.location.strip())
+        try:
+            parts = urlsplit(self.location.strip())
+        except ValueError:
+            raise ValueError("location isn't a URL") from None
         if "@" in parts.netloc:
             raise ValueError("location may not hold a user or password, which secret_path is for")
         try:

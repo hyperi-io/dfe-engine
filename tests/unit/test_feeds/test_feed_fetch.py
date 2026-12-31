@@ -8,6 +8,7 @@
 """Fetches of a files feed over a real deploy repo, and the git reader over a real repository."""
 
 import asyncio
+import base64
 import contextlib
 import gzip
 import json
@@ -24,7 +25,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BufferedIOBase
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 import pytest
@@ -254,7 +255,7 @@ def test_a_fetch_commits_the_difference_as_one_change(lab):
         pytest.param(
             Lab.secret_not_stored,
             FetchState.FAILED,
-            "secret_path can't be read: No such file or directory",
+            "from the file backend: SecretNotFoundError, No such file or directory",
             id="no_secret_stored",
         ),
         pytest.param(lambda lab: setattr(lab, "held", None), FetchState.BUSY, "", id="leased"),
@@ -848,6 +849,10 @@ def test_one_feed_with_no_due_time_leaves_the_others_due(lab):
             {"location": "https://name:pa55/w0rd@host.example/x"}, "port", id="port_in_words"
         ),
         pytest.param({"location": "https://host.example:99999/r"}, "port", id="port_too_high"),
+        pytest.param({"location": "https://[pa55/host.example"}, "isn't a URL", id="no_url"),
+        pytest.param(
+            {"location": "https://n:pa55\u2100@host.example/r"}, "isn't a URL", id="no_plain_host"
+        ),
     ],
 )
 def test_a_feed_that_cannot_be_scheduled_or_holds_a_credential_is_refused(fields, says):
@@ -1130,7 +1135,7 @@ def _serving(answer: Callable[[BaseHTTPRequestHandler], None]) -> Generator[str]
             with contextlib.suppress(ConnectionError):
                 answer(self)
 
-        do_GET = do_POST = _answer  # noqa: N815 - the names http.server calls
+        do_GET = do_POST = do_CONNECT = _answer  # noqa: N815 - the names http.server calls
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
@@ -1211,19 +1216,31 @@ async def test_a_stalled_server_ends_the_fetch_at_its_deadline(
     assert not outlasted
 
 
-def test_a_stalled_feed_fails_and_the_next_one_is_fetched(lab):
+def _through(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """Send every request to *url* as its proxy, or straight to its host where it is empty."""
+    for name in ("all_proxy", "no_proxy", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    if url:
+        monkeypatch.setenv("http_proxy", url)
+        monkeypatch.setenv("https_proxy", url)
+
+
+def test_a_stalled_feed_fails_and_the_next_one_is_fetched(lab, monkeypatch: pytest.MonkeyPatch):
     lab.settings.feeds.fetch_seconds = 1
     lab.settings.feeds.allowed_hosts = []
     lab.upstream("a.yaml", {"id": "one"})
     silent = _Stalled()
     with _serving(silent) as url:
-        lab.put("feeds", "aaa", {"type": NAME, "from": "git", "location": f"{url}/r.git"})
+        _through(monkeypatch, url)
+        where = "http://feed.invalid/r.git"
+        lab.put("feeds", "aaa", {"type": NAME, "from": "git", "location": where})
         fetcher = FeedFetcher(lab.deps, retry_seconds=60)
         stalled = fetch_feed(lab.deps(), "aaa", actor="tester")
         silent.let_go.set()
     after = fetcher.fetch("core")
 
-    assert stalled.state is FetchState.FAILED
+    assert (stalled.state, stalled.detail) == (FetchState.FAILED, "the fetch took over 1 seconds")
     assert after.state is FetchState.FETCHED, after.detail
 
 
@@ -1274,7 +1291,7 @@ def test_a_feed_s_redirect_stays_on_its_own_address(asked: str, target: str, tak
 async def test_a_valhalla_feed_s_redirect_stays_on_its_own_address(location: str, taken: bool):
     with _redirecting(location, lambda handler: _reply(handler, 200, _RULES)) as url:
         if not taken:
-            with pytest.raises(UpstreamError, match=r"redirects to .*(127\.0\.0\.2|:9/|file)"):
+            with pytest.raises(UpstreamError, match="redirects to another address"):
                 await read_valhalla(url, ".yaml", known=None, bounds=ROOMY)
             return
         found = await read_valhalla(url, ".yaml", known=None, bounds=ROOMY)
@@ -1335,7 +1352,7 @@ def test_a_git_feed_s_redirect_stays_on_its_own_address(
 
     try:
         if not taken:
-            with pytest.raises(UpstreamError, match=r"redirects to http://127\.0\.0\.[12]:9"):
+            with pytest.raises(UpstreamError, match="redirects to another address"):
                 read()
             return
         found = read()
@@ -1489,7 +1506,7 @@ _NOT_A_SET = "Valhalla answered with something that isn't a set of rules"
         pytest.param(
             "valhalla",
             _at("https://bob:pa55/w0rd@git.invalid"),
-            "couldn't fetch from git.invalid: the fetch failed",
+            "couldn't fetch from the repository: an unexpected InvalidURL",
             id="slash_in_password",
         ),
         pytest.param(
@@ -1523,25 +1540,12 @@ _NOT_A_SET = "Valhalla answered with something that isn't a set of rules"
             f"{_FROM}it closed the connection without a full answer",
             id="dropped_valhalla",
         ),
-        pytest.param("git", _silent, f"{_FROM}it didn't answer in time", id="silent"),
-        pytest.param(
-            "valhalla",
-            _silent,
-            f"{_FROM}it didn't answer in time",
-            id="silent_valhalla",
-        ),
         pytest.param("git", _plain_as_tls, f"{_FROM}the TLS handshake failed", id="not_tls"),
         pytest.param(
             "git",
             _untrusted,
-            f"{_FROM}its certificate isn't trusted (unable to get local issuer certificate)",
+            f"{_FROM}its certificate isn't trusted (its issuer isn't known)",
             id="untrusted",
-        ),
-        pytest.param(
-            "git",
-            _status(401),
-            f"{_FROM}it asks for credentials, or refuses these",
-            id="401",
         ),
         pytest.param("git", _status(403), f"{_FROM}it answered HTTP 403", id="403"),
         pytest.param(
@@ -1550,7 +1554,6 @@ _NOT_A_SET = "Valhalla answered with something that isn't a set of rules"
             f"{_FROM}there is no git repository at that address",
             id="404",
         ),
-        pytest.param("git", _status(500), f"{_FROM}it answered HTTP 500", id="500"),
         pytest.param(
             "valhalla",
             _status(404),
@@ -1560,20 +1563,14 @@ _NOT_A_SET = "Valhalla answered with something that isn't a set of rules"
         pytest.param("valhalla", _status(200, b"<html>"), _NOT_A_SET, id="html"),
         pytest.param("valhalla", _status(200, b'"\xff"'), _NOT_A_SET, id="not_utf8"),
         pytest.param(
-            "git",
-            _git_says("see https://bob:hunter2@git.invalid/ for t0ken"),
-            "see https://***@git.invalid/ for [REDACTED]",
-            id="server_words",
-        ),
-        pytest.param(
             "valhalla",
             _at("http://127.0.0.1:99999"),
-            f"{_FROM}the fetch failed",
+            f"{_FROM}an unexpected OverflowError",
             id="anything_else",
         ),
     ],
 )
-def test_a_failed_fetch_says_why_and_quotes_no_secret(
+def test_a_failed_read_names_the_kind_of_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reader: str,
@@ -1590,7 +1587,14 @@ def test_a_failed_fetch_says_why_and_quotes_no_secret(
         with pytest.raises(UpstreamError) as failed:
             if reader == "valhalla":
                 asyncio.run(
-                    read_valhalla(url, ".yaml", known=None, bounds=ROOMY, deadline=Deadline(60))
+                    read_valhalla(
+                        url,
+                        ".yaml",
+                        known=None,
+                        bounds=ROOMY,
+                        api_key="t0ken",
+                        deadline=Deadline(60),
+                    )
                 )
             else:
                 read_git(
@@ -1607,8 +1611,162 @@ def test_a_failed_fetch_says_why_and_quotes_no_secret(
     logger.remove(sink)
 
     assert str(failed.value) == says
-    secrets = ("hunter2", "pa55", "t0ken")
+    secrets = ("hunter2", "pa55", "w0rd", "t0ken")
     assert not [line for line in logged for secret in secrets if secret in line]
+
+
+# What a feed is made of besides its host, each value unlike the rest.
+_PARTS = {
+    "token": "t0k/q9+v4lue",
+    "username": "us3r",
+    "address": "addr3ss",
+    "secret_path": "v4ult",
+    "header": "h3ader",
+    "target": "t4rget",
+    "words": "w0rds",
+    "file": "f1le",
+}
+
+
+def _spellings() -> set[str]:
+    """Each part as it is, in pieces, percent-encoded with a newline, and as a login is sent."""
+    logins = [f"{user}:{_PARTS['token']}" for user in (_PARTS["username"], "x-access-token")]
+    encoded = {base64.b64encode(login.encode()).decode() for login in logins}
+    ends = {quote(f"{part}{end}", safe="") for part in _PARTS.values() for end in ("", "\n")}
+    pieces = {piece for part in _PARTS.values() for piece in re.findall(r"\w+", part)}
+    return encoded | ends | pieces | set(_PARTS.values())
+
+
+_SPELT = " ".join(sorted(_spellings()))
+
+
+def _tunnel_to_no_tls(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_response(200)
+    handler.end_headers()
+    handler.wfile.write(_SPELT.encode())
+    handler.close_connection = True
+
+
+def _nowhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    return contextlib.nullcontext("")
+
+
+_HOST = "http://feed.invalid"
+_FEED = "couldn't fetch from feed.invalid: "
+_BOTH = ("git", "valhalla")
+_ASKS = _status(401, _SPELT.encode(), www_authenticate=f'Basic realm="{_SPELT}"')
+_MOVES = _status(302, location=f"http://other.invalid/{quote(_SPELT)}?key={quote(_SPELT)}")
+_ANSWERED = "the git server answered with an error, or with something that isn't git"
+_KINDS: list[tuple[str, tuple[str, ...], str, Callable[..., Any], str]] = [
+    ("address", _BOTH, "https://127.0.0.1", _nowhere, "from 127.0.0.1: the host is blocked"),
+    ("dns", _BOTH, _HOST, _nowhere, f"{_FEED}{_UNNAMED}"),
+    (
+        "tls",
+        _BOTH,
+        "https://feed.invalid",
+        _served(_tunnel_to_no_tls),
+        f"{_FEED}the TLS handshake failed",
+    ),
+    ("timeout", _BOTH, _HOST, _silent, f"{_FEED}it didn't answer in time"),
+    ("redirect", _BOTH, _HOST, _MOVES, "it redirects to another address, which isn't followed"),
+    ("401", ("git",), _HOST, _ASKS, f"{_FEED}it asks for credentials, or refuses these"),
+    ("401", ("valhalla",), _HOST, _ASKS, f"{_FEED}it answered HTTP 401"),
+    (
+        "500",
+        _BOTH,
+        _HOST,
+        _status(500, _SPELT.encode(), x_said=_SPELT),
+        f"{_FEED}it answered HTTP 500",
+    ),
+    ("git_error", ("git",), _HOST, _git_says(_SPELT), f"{_FEED}{_ANSWERED}"),
+    (
+        "file",
+        ("files",),
+        "",
+        _nowhere,
+        "part of the directory couldn't be read: Permission denied",
+    ),
+    (
+        "secret_backend",
+        _BOTH,
+        _HOST,
+        _nowhere,
+        "secret_path can't be read from the file backend: SecretNotFoundError, No such file",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("kind", "reader", "host", "server", "says"),
+    [
+        pytest.param(kind, reader, host, server, says, id=f"{kind}_{reader}")
+        for kind, readers, host, server, says in _KINDS
+        for reader in readers
+    ],
+)
+def test_a_failed_fetch_gives_its_reason_in_fixed_words(
+    lab,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    kind: str,
+    reader: str,
+    host: str,
+    server: Callable[..., Any],
+    says: str,
+):
+    lab.settings.feeds.allowed_hosts = []
+    lab.secrets = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
+    held = f"{SECRET_PREFIX}{_PARTS['secret_path']}"
+    if kind != "secret_backend":
+        lab.secrets.put(held, f"{_PARTS['token']}\n")
+    if reader == "files":
+        folder = lab.source / _PARTS["address"]
+        folder.mkdir()
+        (folder / f"{_PARTS['file']}.yaml").touch(mode=0)
+        lab.feed(location=f"upstream/{_PARTS['address']}")
+    else:
+        lab.feed(
+            **{"from": reader},
+            location=f"{host}/{_PARTS['address']}",
+            secret_path=held,
+            username=_PARTS["username"] if reader == "git" else "",
+        )
+
+    logged: list[str] = []
+    sink = logger.add(lambda line: logged.append(f"{line} {line.record['extra']}"), level="INFO")
+    fetcher = FeedFetcher(lab.deps, retry_seconds=60)
+    try:
+        with server(tmp_path, monkeypatch) as url, caplog.at_level("INFO"):
+            _through(monkeypatch, url)
+            answer = fetcher.fetch("core")
+    finally:
+        logger.remove(sink)
+
+    assert answer.state is FetchState.FAILED
+    assert says in answer.detail
+    stored = fetcher.last("core")
+    assert stored is not None
+    assert logged
+    given = " ".join([str(answer), str(stored.result), *logged, caplog.text])
+    assert not [spelling for spelling in _spellings() if spelling in given]
+
+
+@pytest.mark.parametrize(
+    ("url", "host"),
+    [
+        pytest.param("https://Feed.example:8443/r.git", "feed.example", id="host"),
+        pytest.param("https://[2001:db8::1]/r.git", "2001:db8::1", id="ipv6"),
+        pytest.param("https://a.example/b@c.example/r.git", None, id="at_sign_in_path"),
+        pytest.param("https://a.example/b%40c.example/r.git", None, id="encoded_at_sign"),
+        pytest.param("https://a.example?b@c.example", None, id="at_sign_in_query"),
+        pytest.param("https://a%2Fb/r.git", None, id="percent_sign"),
+        pytest.param("https://[a/r.git", None, id="not_a_url"),
+        pytest.param("", None, id="empty"),
+    ],
+)
+def test_a_reason_names_only_a_plain_host(url: str, host: str | None):
+    assert upstream.host_of(url) == (host or "the repository")
 
 
 def test_a_directory_that_cannot_be_listed_is_not_read(tmp_path):
@@ -1618,7 +1776,7 @@ def test_a_directory_that_cannot_be_listed_is_not_read(tmp_path):
     (closed / "b.yaml").write_text("b: 2\n", encoding="utf-8")
     closed.chmod(0)
     try:
-        with pytest.raises(UpstreamError, match="closed couldn't be read"):
+        with pytest.raises(UpstreamError, match="couldn't be read: Permission denied"):
             read_directory(tmp_path, "", (".yaml",), known=None, bounds=ROOMY)
     finally:
         closed.chmod(0o755)

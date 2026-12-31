@@ -81,9 +81,7 @@ class FeedFetcher:
             result = fetch_feed(self._deps(), name, actor=actor, confirm=confirm, dry_run=dry_run)
         except Exception as exc:  # one feed's failure is recorded, and the others are fetched
             logger.warning("A feed was not fetched", feed=name, error=type(exc).__name__)
-            why = failure_reason(exc)
-            said = f": {why}" if why else ""
-            result = FetchResult(FetchState.FAILED, f"the fetch failed{said}")
+            result = FetchResult(FetchState.FAILED, f"the fetch failed: {failure_reason(exc)}")
         if dry_run:
             return result
         with self._lock:

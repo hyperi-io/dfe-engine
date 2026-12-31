@@ -29,14 +29,13 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, NoReturn
-from urllib.parse import SplitResult, urljoin, urlsplit
+from urllib.parse import SplitResult, unquote, urljoin, urlsplit
 
 import httpx2
 from scalo.http import AsyncHttpClient
-from scalo.logger import logger
 
 from dfe_engine.feeds.pack_bounds import PackTooLargeError, check_pack
-from dfe_engine.gitops.dulwich_auth import authed_https_url, redact_credentials
+from dfe_engine.gitops.dulwich_auth import authed_https_url
 from dfe_engine.gitops.dulwich_transport import as_path_bytes, pool_manager, tls_context
 from dfe_engine.outbound_tls import OutboundTls
 
@@ -60,6 +59,19 @@ _YAML_UNSAFE = re.compile("[\x7f-\x9f\u2028\u2029]")
 _NOT_RULES = "Valhalla answered with something that isn't a set of rules"
 # How dulwich words a status it has no class for.
 _GIT_STATUS = re.compile(r"unexpected http resp (\d{3})\b")
+_PLAIN_HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f:.]+")
+_CLOSED = "it closed the connection without a full answer"
+# OpenSSL's X509_V_ERR numbers for the faults a person can put right.
+_CERTIFICATE_FAULTS = {
+    9: "it isn't valid yet",
+    10: "it has expired",
+    18: "it is self-signed",
+    19: "its chain ends in an unknown self-signed certificate",
+    20: "its issuer isn't known",
+    21: "its issuer isn't known",
+    62: "it is for another host",
+    64: "it is for another address",
+}
 # Why a fetch failed, by the first kind found anywhere behind its error.
 _REASONS: tuple[tuple[type[BaseException], str], ...] = (
     (socket.gaierror, "its name doesn't resolve"),
@@ -158,76 +170,58 @@ def _first[E: BaseException](chain: Sequence[BaseException], kind: type[E]) -> E
     return next((found for found in chain if isinstance(found, kind)), None)
 
 
-def failure_reason(exc: BaseException) -> str | None:
-    """Why a fetch failed, in the engine's words, None where it can't tell."""
+def failure_reason(exc: BaseException) -> str:
+    """Why a fetch failed: fixed words, a status, an errno's text or the error's class."""
     from dulwich.client import HTTPUnauthorized
-    from dulwich.errors import GitProtocolError, NotGitRepository
+    from dulwich.errors import GitProtocolError, HangupException, NotGitRepository
 
     chain = list(_behind(exc))
     if (refused := _first(chain, ssl.SSLCertVerificationError)) is not None:
-        return f"its certificate isn't trusted ({refused.verify_message})"
+        why = _CERTIFICATE_FAULTS.get(getattr(refused, "verify_code", 0))
+        return f"its certificate isn't trusted{f' ({why})' if why else ''}"
     for kind, words in _REASONS:
         if _first(chain, kind) is not None:
             return words
-    if strerror := next((e.strerror for e in chain if isinstance(e, OSError) and e.strerror), None):
-        return strerror
-    closed = _first(chain, ConnectionError) or _first(chain, httpx2.RemoteProtocolError)
-    if closed is not None:
-        return "it closed the connection without a full answer"
+    if number := next((e.errno for e in chain if isinstance(e, OSError) and e.errno), None):
+        return os.strerror(number)
+    if any(_first(chain, kind) for kind in (ConnectionError, httpx2.RemoteProtocolError)):
+        return _CLOSED
     if _first(chain, HTTPUnauthorized) is not None:
         return "it asks for credentials, or refuses these"
     if _first(chain, NotGitRepository) is not None:
         return "there is no git repository at that address"
     if (answered := _first(chain, httpx2.HTTPStatusError)) is not None:
         return f"it answered HTTP {answered.response.status_code}"
+    if _first(chain, HangupException) is not None:
+        return _CLOSED
     if (said := _first(chain, GitProtocolError)) is not None:
-        if status := _GIT_STATUS.search(str(said)):
+        if status := _GIT_STATUS.match(str(said)):
             return f"it answered HTTP {status[1]}"
-    return None
+        return "the git server answered with an error, or with something that isn't git"
+    fault = next(found for found in chain if not isinstance(found, BaseExceptionGroup))
+    return f"an unexpected {type(fault).__name__}"
 
 
-def _host(url: str) -> str | None:
-    """The host *url* names, None where part of a credential could be read as one."""
+def host_of(url: str) -> str:
+    """The host *url* names, or "the repository" where it could be part of a credential."""
+    unnamed = "the repository"
     try:
-        parts = urlsplit(redact_credentials(url))
+        parts = urlsplit(url)
     except ValueError:
-        return None
+        return unnamed
     # A secret holding a slash leaves its "@" past the host.
-    if "@" in parts.path + parts.query + parts.fragment:
-        return None
-    return parts.hostname
+    rest = unquote(parts.path + parts.query + parts.fragment)
+    host = parts.hostname or ""
+    return unnamed if "@" in rest or not _PLAIN_HOST.fullmatch(host) else host
 
 
-def _failure(exc: Exception, url: str, token: str = "") -> UpstreamError:
-    """What a fetch of *url* that ended in *exc* fails with, holding no credential."""
-    from dulwich.errors import GitProtocolError
-
-    def redacted(text: str) -> str:
-        text = redact_credentials(text)
-        return text.replace(token, "[REDACTED]") if token else text
-
-    # A refused pack, or what the git server itself said, is already the reason.
-    own_words = isinstance(exc, PackTooLargeError) or (
-        isinstance(exc, GitProtocolError)
-        and exc.__cause__ is None
-        and exc.__context__ is None
-        and not _GIT_STATUS.search(str(exc))
-    )
-    if own_words:
-        return UpstreamError(redacted(str(exc)))
+def _failure(exc: Exception, url: str) -> UpstreamError:
+    """What a fetch of *url* that ended in *exc* fails with."""
+    if isinstance(exc, PackTooLargeError):
+        return UpstreamError(str(exc))
     if isinstance(exc, json.JSONDecodeError | UnicodeDecodeError):
         return UpstreamError(_NOT_RULES)
-    why = failure_reason(exc)
-    if why is None:
-        # A library can quote part of an address's password, which redaction can't know.
-        detail = "" if redact_credentials(url) != url else redacted(str(exc))
-        logger.warning(
-            "A fetch failed with no reason to give",
-            error=type(exc).__name__,
-            detail=detail,
-        )
-        why = "the fetch failed"
-    return UpstreamError(redacted(f"couldn't fetch from {_host(url) or 'the repository'}: {why}"))
+    return UpstreamError(f"couldn't fetch from {host_of(url)}: {failure_reason(exc)}")
 
 
 def _within(path: str, suffixes: Sequence[str]) -> bool:
@@ -293,7 +287,7 @@ def read_git(
                 head = client.get_refs(path).refs.get(f"refs/heads/{branch}".encode())
                 deadline.check()
                 if head is None:
-                    raise UpstreamError(f"the repository has no branch {branch!r}")
+                    raise UpstreamError("the repository has no branch of the name the feed gives")
                 if head.decode() == known:
                     return None
                 _fetch(client, path, repo, head, bounds, deadline)
@@ -304,7 +298,7 @@ def read_git(
         # A connection cut at the deadline fails with whatever the read made of it.
         if deadline.expired:
             raise deadline.error() from None
-        raise _failure(exc, url, token) from None
+        raise _failure(exc, url) from None
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -341,8 +335,7 @@ def _same_place(url: str, target: str) -> None:
     )
     moved = given.hostname != asked.hostname or not (stepped_up or _port(given) == _port(asked))
     if given.scheme not in ("http", "https") or moved or downgraded:
-        named = redact_credentials(given._replace(query="", fragment="").geturl())
-        raise UpstreamError(f"it redirects to {named}, which isn't followed")
+        raise UpstreamError("it redirects to another address, which isn't followed")
 
 
 def _hold_replies(manager: Any, most: int, deadline: Deadline) -> None:
@@ -520,9 +513,9 @@ def _read_commit(
         try:
             _, tree_id = tree_lookup_path(repo.get_object, tree_id, subdir.encode())
         except KeyError:
-            raise UpstreamError(f"the repository has no directory {subdir!r}") from None
+            raise UpstreamError("the repository has no directory at the feed's subdir") from None
         if not isinstance(repo[tree_id], Tree):
-            raise UpstreamError(f"{subdir!r} isn't a directory")
+            raise UpstreamError("the feed's subdir isn't a directory")
     skipped: dict[str, str] = {}
     files: list[UpstreamFile] = []
     held = 0
@@ -544,7 +537,7 @@ def _read_commit(
 
 
 def _unreadable(exc: OSError) -> NoReturn:
-    raise UpstreamError(f"{exc.filename} couldn't be read: {exc.strerror}") from exc
+    raise UpstreamError(f"part of the directory couldn't be read: {failure_reason(exc)}") from None
 
 
 def _listed(root: Path, most: int, deadline: Deadline) -> list[tuple[Path, os.stat_result]]:
@@ -558,7 +551,7 @@ def _listed(root: Path, most: int, deadline: Deadline) -> list[tuple[Path, os.st
         deadline.check()
         seen += len(directories) + len(names)
         if seen > most:
-            raise UpstreamError(f"{root} holds over {most} files and directories")
+            raise UpstreamError(f"the directory holds over {most} files and directories")
         for name in names:
             path = Path(base, name)
             try:
@@ -580,7 +573,7 @@ def _read_listed(found: Path, listed: os.stat_result) -> bytes:
     except OSError as exc:
         _unreadable(exc)
     if (now.st_size, now.st_mtime_ns) != (listed.st_size, listed.st_mtime_ns):
-        raise UpstreamError(f"{found} changed while the directory was read")
+        raise UpstreamError("a file changed while the directory was read")
     return data
 
 
@@ -602,7 +595,7 @@ def read_directory(
     deadline = deadline or Deadline()
     root = (directory / subdir).resolve() if subdir else directory.resolve()
     if not root.is_relative_to(directory.resolve()) or not root.is_dir():
-        raise UpstreamError(f"there is no directory {root}")
+        raise UpstreamError("there is no directory at the feed's location and subdir")
     skipped: dict[str, str] = {}
     files: list[UpstreamFile] = []
     digest = hashlib.sha256()
@@ -718,7 +711,7 @@ async def read_valhalla(
     except Exception as exc:
         if deadline.expired:
             raise deadline.error() from None
-        raise _failure(exc, base_url, api_key) from None
+        raise _failure(exc, base_url) from None
     revision = hashlib.sha256(json.dumps(rules, sort_keys=True).encode()).hexdigest()
     if revision == known:
         return None
