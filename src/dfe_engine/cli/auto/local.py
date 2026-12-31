@@ -128,6 +128,24 @@ def _build_crud(repo: str | None) -> GitCrud:
     return crud
 
 
+def _build_writer(repo: str | None) -> GitCrud:
+    """Build GitCrud for a write, on a clone holding nothing a killed daemon left part done."""
+    crud = _build_crud(repo)
+    _recover(crud.repo)
+    return crud
+
+
+def _recover(repo: GitopsRepo) -> None:
+    """Undo the write a killed daemon left part done, and say what was put back."""
+    try:
+        put_back = repo.recover_unfinished()
+    except Exception as exc:  # dulwich raises its own types for a clone it can't use
+        fail(f"this clone holds an unfinished write that can't be undone: {exc}")
+    if put_back:
+        more = f" and {len(put_back) - 5} more" if len(put_back) > 5 else ""
+        typer.echo(f"put back what a killed daemon left: {', '.join(put_back[:5])}{more}", err=True)
+
+
 def _read_orgs(crud: GitCrud) -> None:
     """Give the write check the orgs, where the engine's config directory is on this host."""
     from dfe_engine.orgs.home import HomeOrgStore
@@ -316,6 +334,7 @@ def _do_push(repo_path: str) -> None:
     )
     try:
         repo.ensure()
+        _recover(repo)
         result = repo.push_local_commits()
     except GitopsDivergedError as exc:
         fail(
@@ -616,7 +635,7 @@ def set_cmd(
 
     dfe local set helmvars receiver-default keda.maxReplicaCount 0 --reason "rogue pod"
     """
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     val = _parse_value(value)
     try:
@@ -647,7 +666,7 @@ def unset_cmd(
     push: Push = None,
 ) -> None:
     """Remove a dot-path via GitCrud.delete_key (revert a helm var to its default)."""
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     before = crud.get(cls, name)
     after = copy.deepcopy(before)
@@ -673,7 +692,7 @@ def rm_cmd(
     push: Push = None,
 ) -> None:
     """Delete a whole resource via GitCrud.delete (e.g. remove a helm overlay)."""
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     before = crud.get(cls, name)  # ResourceNotFoundError if absent
     reason = _resolve_reason(reason, allow_prompt=not yes)
@@ -704,7 +723,7 @@ def revert_cmd(
     from dulwich.objects import Blob, Commit
     from dulwich.repo import Repo
 
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     repo_path = crud.repo_path
 
@@ -809,7 +828,7 @@ def restore_cmd(
     Points ``current`` at the version and keeps the immutable version envelope intact,
     in a BREAK-GLASS-marked commit that carries the reason trailer.
     """
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     versions = list_versions(crud, cls, name)  # ValueError if not versioned
     if version not in versions:

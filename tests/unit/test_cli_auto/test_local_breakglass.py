@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from dulwich import porcelain
+from dulwich.diff_tree import tree_changes
 from dulwich.objects import Commit
 from dulwich.refs import Ref
 from dulwich.repo import Repo
@@ -40,6 +41,7 @@ from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.settings import get_settings, reset_settings
 from dfe_engine.source.registry import SourceRegistry, read_tenancy_from
+from tests.support.killed_write import kill_a_write
 
 _HELM = "keda:\n  minReplicas: 1\n  maxReplicas: 5\nother: keep\n"
 _HELM_KEDA_DISABLED = "keda:\n  enabled: false\n  minReplicaCount: 1\n  maxReplicaCount: 5\nreplicaCount: 3\nother: keep\n"
@@ -618,6 +620,76 @@ def test_push_refuses_a_moved_remote_and_keeps_the_commits(
     assert _remote_head(bare, branch) == moved
     with Repo(str(repo)) as r:
         assert r.head() == break_glass
+
+
+@pytest.mark.parametrize("point", ["staged", "locked", "review"])
+def test_a_write_puts_back_what_a_killed_daemon_left(repo: Path, point: str):
+    with Repo(str(repo)) as r:
+        seed = r.head()
+    kill_a_write(repo, porcelain.active_branch(str(repo)).decode(), point)
+    left = {path.name for path in repo.glob("governance/policies/*")}
+
+    result = _run(
+        repo,
+        ["set", "helmvars", "receiver-default", "keda.maxReplicas", "0"]
+        + ["--reason", "rogue pod", "--yes", "--no-push"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert left == {"killed.yaml"}
+    put_back = [line for line in result.stderr.splitlines() if line.startswith("put back ")]
+    assert len(put_back) == 1
+    assert "governance/policies/killed.yaml" in put_back[0]
+    assert (".git/index.lock" in put_back[0]) == (point == "locked")
+    with Repo(str(repo)) as r:
+        head = r[r.head()]
+        assert isinstance(head, Commit)
+        assert head.parents == [seed]
+        before = r[seed]
+        assert isinstance(before, Commit)
+        changes = tree_changes(r.object_store, before.tree, head.tree)
+        assert [c.new.path for c in changes if c.new] == [b"values/receiver-default.yaml"]
+
+
+def test_push_leaves_out_what_a_killed_daemon_left(repo: Path, remote: tuple[Path, str]):
+    bare, branch = remote
+    _break_glass_set(repo, "0")
+    with Repo(str(repo)) as r:
+        break_glass = r.head()
+    kill_a_write(repo, branch, "review")
+
+    result = _run(repo, ["push"])
+
+    assert result.exit_code == 0, result.output
+    assert "governance/policies/killed.yaml" in result.stderr
+    assert _remote_head(bare, branch) == break_glass
+
+
+def test_a_read_leaves_what_a_write_in_progress_staged(repo: Path):
+    kill_a_write(repo, porcelain.active_branch(str(repo)).decode(), "locked")
+
+    result = _run(repo, ["ls", "helmvars"])
+
+    assert result.exit_code == 0, result.output
+    assert (repo / ".git" / "index.lock").is_file()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only directory")
+def test_a_clone_that_cannot_be_put_right_takes_no_write(repo: Path):
+    kill_a_write(repo, porcelain.active_branch(str(repo)).decode(), "staged")
+    (repo / ".git").chmod(0o500)
+    try:
+        result = _run(
+            repo,
+            ["set", "helmvars", "receiver-default", "keda.maxReplicas", "0"]
+            + ["--reason", "rogue pod", "--yes", "--no-push"],
+        )
+    finally:
+        (repo / ".git").chmod(0o700)
+
+    assert result.exit_code == 1, result.output
+    assert "Error: this clone holds an unfinished write" in result.stderr
+    assert _head_message(repo).startswith("seed:")
 
 
 def _pack_count(repo: Path) -> int:

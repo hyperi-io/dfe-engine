@@ -605,13 +605,14 @@ class GitopsRepo:
         attach_retry_seconds: float = 10.0,
         attach_retry_max_seconds: float = 300.0,
     ) -> None:
-        # Set while what a killed process left may still be in the tree.
+        # Set while what a killed process or a failed rollback left may still be in the tree.
         self._unrecovered = False
         #: The first and longest waits between tries to take up a repo that failed at start.
         self.attach_retry_seconds = attach_retry_seconds
         self.next_attach_seconds = attach_retry_seconds
         self.attach_retry_max_seconds = attach_retry_max_seconds
-        self._path = Path(local_path)
+        # dulwich reads a relative path given to it as one below the repo.
+        self._path = Path(local_path).absolute()
         self._repo_url = repo_url
         # Minted once here because each context loads the trust store.
         self._ssl_context = tls_context(repo_url, tls, connection="forge")
@@ -720,13 +721,36 @@ class GitopsRepo:
         Raises:
             GitopsUnavailableError: The deploy repo is not cloned, or not yet taken up.
         """
-        if self.attached:
-            return
-        exc = GitopsUnavailableError("gitops deploy repo is not attached yet")
+        if not self.attached:
+            raise self._not_serving("gitops deploy repo is not attached yet")
+
+    def _not_serving(self, message: str) -> GitopsUnavailableError:
+        """The 503 for a repo the engine can't use yet."""
+        exc = GitopsUnavailableError(message)
         exc.remote = redact_credentials(self._repo_url)
         exc.cloned = (self._path / ".git").exists()
         exc.retry_after_seconds = math.ceil(self.next_attach_seconds)
-        raise exc
+        return exc
+
+    def _require_recovered(self) -> None:
+        """Put right what a failed rollback left, before another write goes in.
+
+        Caller holds the writer lock.
+
+        Raises:
+            GitopsUnavailableError: It can't be put right yet.
+        """
+        if not self._unrecovered:
+            return
+        try:
+            self.recover_unfinished()
+        except Exception as exc:
+            logger.error(
+                "Deploy repo clone not recovered: every write to it answers 503 until it is",
+                path=str(self._path),
+                error=str(exc),
+            )
+            raise self._not_serving("the gitops clone holds a write not yet undone") from exc
 
     @property
     def branch(self) -> str:
@@ -1689,7 +1713,9 @@ class GitopsRepo:
             except BaseException:
                 with self._lock:
                     batch, self._batch = self._batch, None
-                    self._discard_staged(batch.artifacts)
+                    # HEAD may be the commit a failed rollback left, which recovery takes off.
+                    if not self._unrecovered:
+                        self._discard_staged(batch.artifacts)
                 self._metrics.batch("discarded")
                 raise
             batch, self._batch = self._batch, None
@@ -1712,9 +1738,10 @@ class GitopsRepo:
         replica re-applies all of them on the remote's new head.
         """
         with self._lock:
-            if not self._has_staged():
-                return PublishResult(changed=False)
+            self._require_recovered()
             with self._discarding_on_failure(batch.artifacts):
+                if not self._has_staged():
+                    return PublishResult(changed=False)
                 sha = self._commit(batch.commit_message(), unpushed=self.pushes())
             self._pushing = self.pushes()
         written = sorted([*batch.artifacts, *batch.deletions])
@@ -1745,6 +1772,7 @@ class GitopsRepo:
         from dulwich.objectspec import parse_tree
         from dulwich.repo import Repo
 
+        self._unrecovered = True
         head = self.head_revision()
         if head is not None:
             porcelain.reset(str(self._path), "hard", head.encode())
@@ -1788,8 +1816,8 @@ class GitopsRepo:
                 self._discard_staged(written)
             except Exception as exc:
                 logger.error(
-                    "Could not drop a failed gitops write's staged changes: the next "
-                    "write on this clone commits them too",
+                    "Could not drop a failed gitops write's staged changes: no other write "
+                    "goes in until they are dropped",
                     error=type(exc).__name__,
                 )
             raise
@@ -1892,6 +1920,7 @@ class GitopsRepo:
         # The tree lock is taken inside for the local work only, so a read waits for
         # the commit and never for the fetch or the push.
         with self._write_outcome():
+            self._require_recovered()
             try:
                 result = self._publish_locked(
                     artifacts,
@@ -1913,8 +1942,8 @@ class GitopsRepo:
                 if scope is not None:
                     scope.discard(self)
 
-    def recover_unfinished(self) -> None:
-        """Put right what a process killed part way through a write left behind.
+    def recover_unfinished(self) -> list[str]:
+        """Put right what a killed process, or a rollback that failed, left behind.
 
         Its lock files would refuse every later write, and what it staged would be read
         and committed as another write's. A commit it was still pushing is taken off the
@@ -1923,7 +1952,10 @@ class GitopsRepo:
         leaves an empty clone, which serves nothing until the remote is reached.
 
         Call as the server starts, with no write of this clone running. :meth:`ensure`
-        calls it again where it failed.
+        and the next write call it again where it failed.
+
+        Returns:
+            The lock files removed and the paths of the write undone, repo-relative.
 
         Raises:
             OSError: A lock file or the tree can't be put back.
@@ -1932,18 +1964,22 @@ class GitopsRepo:
         # A repo held because this failed is still this method's to mend.
         with self.taking_up(), self._write_lock, self._lock:
             self._unrecovered = True
+            put_back: list[str] = []
             fixed = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock")
             for lock in [*(git_dir / name for name in fixed), *git_dir.glob("refs/**/*.lock")]:
                 if lock.is_file():
                     lock.unlink()
+                    put_back.append(lock.relative_to(self._path).as_posix())
                     logger.warning("Removed a git lock a killed process left", lock=str(lock))
             if (left := self._unfinished()) is not None:
                 commit, paths = left
-                logger.warning("Undoing a write a killed process left part done", paths=len(paths))
+                logger.warning("Undoing a write left part done", paths=len(paths))
                 if commit and commit == self.head_revision():
                     self._take_back(commit, None)
                 self._discard_staged(paths)
+                put_back += paths
             self._unrecovered = False
+        return put_back
 
     def _unfinished(self) -> tuple[str, list[str]] | None:
         """The commit to take off main, else empty, and the paths the write touches."""
@@ -1968,7 +2004,8 @@ class GitopsRepo:
         staged.replace(marker)
 
     def _forget_unfinished(self) -> None:
-        """Drop the record of a finished write, which stays finished where this fails."""
+        """Drop the record of a write that landed or was undone, and stays so where this fails."""
+        self._unrecovered = False
         try:
             (self._path / ".git" / _UNFINISHED_WRITE).unlink(missing_ok=True)
         except OSError as exc:
@@ -2297,6 +2334,7 @@ class GitopsRepo:
         from dulwich.refs import Ref
         from dulwich.repo import Repo
 
+        self._unrecovered = True
         with Repo(str(self._path)) as repo:
             parents = cast("Commit", repo[sha.encode()]).parents
             base = remote_head or (parents[0] if parents else None)
@@ -2370,10 +2408,11 @@ class GitopsRepo:
             if ignored:
                 raise GitopsIgnoredPathError(sorted(ignored))
 
+        held = set(porcelain.ls_files(str(self._path))) if deletions else set()
         removed = [
             rel
             for rel in sorted(deletions or [])
-            if (self._path / rel).exists(follow_symlinks=False)
+            if rel.encode() in held or (self._path / rel).exists(follow_symlinks=False)
         ]
         if removed:
             # Unstaged by hand: porcelain.remove refuses a file whose staged content
@@ -2381,7 +2420,7 @@ class GitopsRepo:
             paths = [str(self._path / rel) for rel in removed]
             porcelain.remove(str(self._path), paths=paths, cached=True)
             for rel in removed:
-                (self._path / rel).unlink()
+                (self._path / rel).unlink(missing_ok=True)
         return written + removed
 
     def _stage_and_commit(
@@ -2587,6 +2626,7 @@ class GitopsRepo:
         tracked branch back to ``base_head`` and hard-reset the work tree. Caller holds
         the tree lock, and points a side branch at the commit.
         """
+        self._unrecovered = True
         repo_path = str(self._path)
         tracked_ref = b"refs/heads/" + porcelain.active_branch(repo_path)
         porcelain.update_ref(repo_path, tracked_ref, base_head.encode())

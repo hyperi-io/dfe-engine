@@ -17,7 +17,9 @@ tracked branch. No REMOTE is ``-``.
 import contextlib
 import os
 import signal
+import subprocess
 import sys
+from pathlib import Path
 from typing import Any, NoReturn
 
 from dulwich.file import GitFile
@@ -27,6 +29,23 @@ from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 
 REACHED = "reached the kill point"
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def kill_a_write(clone: Path, branch: str, point: str, remote: str = "-") -> None:
+    """Write one feed in a process of its own, killed at *point*."""
+    child = [sys.executable, "-m", "tests.support.killed_write"]
+    killed = subprocess.run(
+        [*child, remote, str(clone), branch, point],
+        cwd=_ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    assert REACHED in killed.stdout, "it died before the kill point"
 
 
 def _die(*_args: Any, **_kwargs: Any) -> NoReturn:
