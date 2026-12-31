@@ -223,9 +223,9 @@ Each has the item's title and level. One about an org has the `limit` it accepts
 
 A person decides on `noisy`, `unmeasured`, `version_waiting` and `name_taken`. `waiting` and `rejected` need no decision, and `total_size` counts them too. The list takes no `filter`.
 
-After a restart the rules take a while to load. A request that waits `feeds.read_wait_seconds` (20) for them answers 503 `feeds_loading` with `Retry-After: 30`. The load carries on, so a later request gets them. If it fails after every request has stopped waiting, the next request gets the error, such as 409 `file_unreadable`.
+After a restart the rules take a while to load. A request that waits `feeds.read_wait_seconds` (20) for them answers 503 `feeds_loading` with `Retry-After: 30`. The load carries on, so a later request gets them. If it fails, only the requests still waiting get the error, such as 409 `file_unreadable`, and the next one loads them again.
 
-A rule group's `counts` say how many of its items are `running`, `held` or `idle`. `to_decide` is how many a person has to decide on for one of its orgs or more, whichever of those three each is in. It is null while the rules load, after a restart or a change, and while `/rule-decisions` answers an error. A read waits up to `feeds.count_wait_seconds` (1) for it. A caller bound to orgs gets the counts for theirs. An item's `runs` give its state for each source and org it was tried for.
+A rule group's `counts` say how many of its items are `running`, `held` or `idle`. `to_decide` is how many a person has to decide on for one of its orgs or more, whichever of those three each is in. A read waits up to `feeds.count_wait_seconds` (1) for a newer count, then gives the last one, so it can be behind a recent edit where `/rule-decisions` never is. It is null until a first count is worked out, and from when a change is seen until the new one is. A caller bound to orgs gets the counts for theirs. An item's `runs` give its state for each source and org it was tried for.
 
 A choice, at `PUT /api/v1/feeds/{feed}/items/{item}/choice`, changes that:
 

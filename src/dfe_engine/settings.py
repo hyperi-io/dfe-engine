@@ -1713,7 +1713,7 @@ class FeedsSettings(BaseModel):
     count_wait_seconds: float = Field(
         default=1,
         ge=0,
-        description="The longest a read of the rule groups waits to count what a person decides on",
+        description="The longest a read of the rule groups waits for a newer count of decisions",
     )
     hunt_cron: str = Field(
         default="*/15 * * * *", description="The schedule a generated hunt starts with"

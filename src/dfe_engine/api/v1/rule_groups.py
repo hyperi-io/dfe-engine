@@ -104,8 +104,8 @@ class RuleGroupCounts(BaseModel):
         description=(
             "Those a person has to decide on for one of its orgs or more: noisy, unmeasured, "
             "version_waiting or name_taken in /rule-decisions. Each is in running, held or "
-            "idle as well. Null while the rules are being worked out, as after a restart or a "
-            "change, and while /rule-decisions answers an error. A later read has the count"
+            "idle as well. It is the last count worked out, so it can be behind a recent edit. "
+            "Null until one is worked out, and from when a change is seen until the new one is"
         )
     )
 

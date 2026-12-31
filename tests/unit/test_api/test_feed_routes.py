@@ -953,7 +953,7 @@ def _join_work_outs() -> None:
             assert not thread.is_alive()
 
 
-def test_a_work_out_that_fails_after_its_reader_left_answers_the_next_read(api, app):
+def test_a_work_out_that_fails_after_its_reader_left_is_done_again(api, app):
     add_feed(api)
     app.state.gitcrud.repo.publish({"config/feeds/core.yaml": "[not: valid"}, "cfg: damage")
     app.state.settings.feeds.read_wait_seconds = 0
@@ -961,14 +961,15 @@ def test_a_work_out_that_fails_after_its_reader_left_answers_the_next_read(api, 
     with _tree_held(app):
         gave_up = api.get("/api/v1/rule-decisions")
     _join_work_outs()
-    told = api.get("/api/v1/rule-decisions")
     with _tree_held(app):
         afresh = api.get("/api/v1/rule-decisions")
     _join_work_outs()
+    app.state.settings.feeds.read_wait_seconds = 60
+    told = api.get("/api/v1/rule-decisions")
 
-    codes = [(read.status_code, read.json()["code"]) for read in (gave_up, told, afresh)]
+    codes = [(read.status_code, read.json()["code"]) for read in (gave_up, afresh, told)]
     loading = (503, "feeds_loading")
-    assert codes == [loading, (409, "file_unreadable"), loading]
+    assert codes == [loading, loading, (409, "file_unreadable")]
     assert "core" in told.json()["detail"]
 
 
@@ -995,6 +996,7 @@ def test_a_group_and_an_item_say_what_runs_for_the_orgs_a_caller_sees(
     counter.ready_tenants = {"org_a", "org_b"}
     counter.matches = {("x", "org_a"): 500, ("x", "org_b"): 600}
     app.state.rule_trials = counter
+    app.state.settings.feeds.count_wait_seconds = 60
 
     def counts() -> dict[str, int]:
         [listed] = api.get("/api/v1/rule-groups").json()["items"]
@@ -1122,10 +1124,13 @@ def test_a_group_counts_the_rules_one_of_its_orgs_has_to_decide_on(
         made = put(api, path, choice, etag=api.get(path).headers.get("ETag"))
         assert made.status_code == 200, made.text
 
+    def pass_again(_: object) -> None:
+        assert pass_now(app).state is PassState.DONE
+
     schema = Path(api_settings.schemas.schemas_dir) / "meta" / "events.yaml"
     steps = {
         "body": lambda body: add_items(app, "core", {**item, "body": body}),
-        "pass": lambda _: pass_now(app),
+        "pass": pass_again,
         "rule": lambda text: _write(app, f"rules/{rule_name('test-source', 'core', 'one')}", text),
         "hunt": lambda text: _write(app, "hunts/feeds_test-source", text),
         "schema": lambda text: schema.write_text(text, encoding="utf-8"),
@@ -1161,6 +1166,7 @@ def test_a_group_has_no_count_to_decide_on_until_the_rules_are_worked_out(
     counter.on_ready = lambda: let_go.wait(60)
     app.state.rule_trials = counter
     app.state.settings.feeds.count_wait_seconds = 0
+    app.state.settings.feeds.read_wait_seconds = 30
 
     def to_decide() -> list[int | None]:
         [group] = api.get(GROUPS).json()["items"]
@@ -1169,7 +1175,10 @@ def test_a_group_has_no_count_to_decide_on_until_the_rules_are_worked_out(
         return [row["counts"]["to_decide"] for row in rows]
 
     try:
+        started = time.monotonic()
         assert to_decide() == [None, None]
+        # A count read gives up after its own wait, not after a decisions read's.
+        assert time.monotonic() - started < 20
     finally:
         let_go.set()
     _join_work_outs()

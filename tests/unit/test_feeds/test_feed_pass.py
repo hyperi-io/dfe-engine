@@ -641,6 +641,55 @@ def test_a_work_out_that_fails_gives_its_error_and_keeps_nothing(lab):
     assert lab.pass_.decisions() == RulePass(lab.deps).decisions()
 
 
+def _down() -> None:
+    raise TrialUnavailableError("ClickHouse is down")
+
+
+@pytest.mark.parametrize(
+    ("edited", "given"),
+    [
+        pytest.param(False, True, id="nothing_changed"),
+        pytest.param(True, False, id="main_changed"),
+    ],
+)
+def test_a_count_read_gives_the_last_answer_while_a_newer_one_is_slow(
+    lab, edited: bool, given: bool
+):
+    lab.seed()
+    lab.counter.ready_tenants = {"acme"}
+    last = lab.pass_.decisions()
+    inside, let_go = threading.Event(), threading.Event()
+    lab.counter.on_ready = lambda: (inside.set(), let_go.wait(60))
+    if edited:
+        lab.put("rule_groups", "g", {"feed": "core", "match": {}, "orgs": ["beta"]})
+    lab.count_wait = 0
+
+    try:
+        # Starts the check, which may not have seen the edit when this read gives up.
+        lab.pass_.decisions_soon()
+        assert inside.wait(60)
+        meanwhile = lab.pass_.decisions_soon()
+    finally:
+        let_go.set()
+    lab.count_wait = 60
+
+    assert last
+    assert meanwhile == (last if given else None)
+    assert lab.pass_.decisions_soon() == RulePass(lab.deps).decisions()
+
+
+def test_a_work_out_that_failed_for_a_count_read_is_done_again_for_the_next(lab):
+    lab.seed()
+    lab.counter.on_ready = _down
+    assert lab.pass_.decisions_soon() is None
+
+    first = lab.pass_.decisions()
+    assert first == RulePass(lab.deps).decisions()
+    lab.counter.on_ready = _down
+
+    assert lab.pass_.decisions_soon() == first
+
+
 def test_a_stopped_pass_does_not_wait_for_a_reads_work_out(lab):
     kind = _Held()
     lab.types = {NAME: kind}

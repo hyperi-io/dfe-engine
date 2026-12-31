@@ -251,8 +251,6 @@ class RulePass:
         self._working = threading.Lock()
         # The last work-out a read started.
         self._running: Future[_Read] | None = None
-        # The last one a read was told had failed.
-        self._told: Future[_Read] | None = None
         self._starting = threading.Lock()
         # Each is replaced whole and never changed, so it is read with no lock.
         self._read_last: _Read | None = None
@@ -315,42 +313,36 @@ class RulePass:
             work, started = self._work_in_hand(deps)
             if not wait([work], timeout=max(0, until - time.monotonic())).done:
                 raise FeedsLoadingError
-            if work.exception() is not None:
-                self._told = work
             found = work.result()
             # One already running may have read main before this read came.
             if started or self._holds(deps, found):
                 return found.decisions
 
     def decisions_soon(self) -> tuple[Decision, ...] | None:
-        """:meth:`decisions` where a short wait gives them, else None.
+        """:meth:`decisions` where a short wait gives them, else the last ones worked out.
 
-        A work-out it starts carries on, so a later call gets the answer. One that fails
-        gives None, and the next :meth:`decisions` raises why.
+        A work-out it starts carries on, so a later call gets its answer. None means none
+        is worked out yet, or what the last one was worked out from has changed.
         """
         deps = self._deps()
         until = time.monotonic() + deps.count_wait_seconds
         while True:
-            work, started = self._work_in_hand(deps, tells=False)
+            work, started = self._work_in_hand(deps)
             # The thread asks ClickHouse what is ready, so that is inside the wait too.
             if not wait([work], timeout=max(0, until - time.monotonic())).done:
-                return None
+                break
             if work.exception() is not None:
-                return None
+                break
             if started:
                 return work.result().decisions
+        last = self._read_last
+        return None if last is None else last.decisions
 
-    def _work_in_hand(self, deps: PassDeps, *, tells: bool = True) -> tuple[Future[_Read], bool]:
-        """The work-out in hand, else one started now, and whether it was.
-
-        One in hand is running, or for a caller that *tells*, failed with no read told yet.
-        """
+    def _work_in_hand(self, deps: PassDeps) -> tuple[Future[_Read], bool]:
+        """The work-out that is running, else one started now, and whether it was."""
         with self._starting:
             running = self._running
-            if running is not None and (
-                not running.done()
-                or (tells and running is not self._told and running.exception() is not None)
-            ):
+            if running is not None and not running.done():
                 return running, False
             work: Future[_Read] = Future()
             # A daemon, so a shutdown doesn't wait for it.
@@ -368,6 +360,8 @@ class RulePass:
             with self._working:
                 last = self._read_last
                 if last is None or not self._holds(deps, last):
+                    # A count must not be given from inputs known to have changed.
+                    self._read_last = None
                     snapshot = self._read(deps)
                     found = tuple(self._work_out(deps, snapshot, {}).decisions)
                     ready = tuple(
