@@ -37,6 +37,7 @@ from dfe_engine.gitcrud.auto_merge import set_stored
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
+from tests.support.held_clone import hold
 from tests.support.present import present
 
 # A well-formed-looking bcrypt hash: durability compares hash STRINGS, never verifies.
@@ -794,6 +795,31 @@ def test_publish_direct_persists_the_account(tmp_path):
     gc = _gc(tmp_path)
     _publish_seed(gc, _account(password_hash=_HASH_A))
     assert gc.get(ad.ACCOUNTS_CLASS, "admin")["password_hash"] == _HASH_A
+
+
+def _publish_routed(gc: GitCrud, account: Account) -> None:
+    ad.publish_account(
+        gc,
+        None,
+        environment=DEV,
+        mode="solo",
+        username=account.username,
+        doc=_doc(account),
+        summary="reset password",
+        actor="kaz",
+    )
+
+
+@pytest.mark.parametrize("publish", [_publish_seed, _publish_routed])
+def test_an_account_change_lands_on_a_held_clone(tmp_path, publish):
+    gc = _gc(tmp_path)
+    _publish_seed(gc, _account(password_hash=_HASH_A))
+    hold(gc.repo, {"elsewhere.yaml": "x: 1\n"})
+
+    publish(gc, _account(password_hash=_HASH_B))
+
+    assert gc.get(ad.ACCOUNTS_CLASS, "admin")["password_hash"] == _HASH_B
+    assert not (tmp_path / "deploy" / "elsewhere.yaml").exists()
 
 
 def test_publish_direct_noop_when_disabled():

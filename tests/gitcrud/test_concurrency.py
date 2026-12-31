@@ -20,6 +20,7 @@ from dfe_engine.gitcrud import (
     ResourceClassRegistry,
 )
 from dfe_engine.gitops.repo import GitopsRepo
+from tests.support.held_clone import hold
 
 
 @pytest.fixture
@@ -155,6 +156,50 @@ def test_a_write_on_head_retries_once_another_write_moves_it(crud):
     assert len(bases) == 2
     assert crud.get("helmvars", "a") == {"x": 2}
     assert crud.get("helmvars", "b") == {"y": 1}
+
+
+def _set_key(crud):
+    crud.set_key("helmvars", "a", "y", 2, "z")
+
+
+def _delete_key(crud):
+    crud.delete_key("helmvars", "a", "y", "z")
+
+
+def _get_then_put(crud):
+    crud.put("helmvars", "a", {**crud.get("helmvars", "a"), "y": 2}, "z")
+
+
+def _batch(crud):
+    with crud.batch("chore(x): several"):
+        _get_then_put(crud)
+
+
+@pytest.mark.parametrize(
+    ("write", "stored"),
+    [
+        (_set_key, {"x": 1, "y": 2}),
+        (_delete_key, {"x": 1}),
+        (_get_then_put, {"x": 1, "y": 2}),
+        (_batch, {"x": 1, "y": 2}),
+    ],
+)
+def test_a_write_to_a_held_clone_conflicts_then_builds_on_what_was_put_back(crud, write, stored):
+    crud.put("helmvars", "a", {"x": 1, "y": 1}, actor="x")
+    head = crud.head_revision()
+    failed = {"values/a.yaml": "x: 9\ny: 9\n"}
+    hold(crud.repo, failed)
+
+    with pytest.raises(ConcurrencyConflictError) as conflict:
+        write(crud)
+
+    assert conflict.value.head == crud.head_revision() == head
+    assert crud.get("helmvars", "a") == {"x": 1, "y": 1}
+
+    hold(crud.repo, failed)
+    crud.retry_on_conflict(lambda: write(crud))
+
+    assert crud.get("helmvars", "a") == stored
 
 
 def test_a_write_that_keeps_losing_gives_up_as_busy(crud):

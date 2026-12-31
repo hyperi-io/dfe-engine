@@ -898,14 +898,22 @@ def _raising(failure: Exception):
     return fail
 
 
+def _held() -> GitopsUnavailableError:
+    held = GitopsUnavailableError("the gitops clone holds a write not yet undone")
+    held.unrecovered = True
+    held.retry_after_seconds = 7
+    return held
+
+
 REFUSALS = pytest.mark.parametrize(
     ("failure", "said", "retry_after"),
     [
         (GitopsUnavailableError("forge down"), "unreachable", "1"),
+        (_held(), "hasn't finished undoing an earlier change", "7"),
         (GitopsRefusedError("the remote refused the push"), "refused the write", None),
         (GitopsRemoteError("unexpected http resp 401"), "a retry will not fix it", None),
     ],
-    ids=["forge-down", "push-refused", "credential-rejected"],
+    ids=["forge-down", "held", "push-refused", "credential-rejected"],
 )
 
 UNREADABLE = "fix governance/settings/ingest_listeners.yaml"
@@ -1443,6 +1451,7 @@ class TestAListenerStaysClosed:
         ("failure", "status", "said", "retry_after"),
         [
             (GitopsUnavailableError("forge down"), 503, "can't reach the git server", "1"),
+            (_held(), 503, "hasn't finished undoing an earlier change to its settings", "7"),
             (GitopsRefusedError("protected branch"), 503, "refused the engine's change", None),
             (GitopsRemoteError("http resp 401"), 503, "can't use the git server", None),
             (OSError("no space left"), 503, "couldn't write to its settings", None),
@@ -1453,7 +1462,7 @@ class TestAListenerStaysClosed:
                 None,
             ),
         ],
-        ids=["forge-down", "push-refused", "credential-rejected", "disk", "conflict"],
+        ids=["forge-down", "held", "push-refused", "credential-rejected", "disk", "conflict"],
     )
     def test_a_close_that_is_not_saved_says_why_in_plain_words(
         self,

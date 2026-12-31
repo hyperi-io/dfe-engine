@@ -646,6 +646,11 @@ def _list_trouble(exc: BaseException) -> tuple[str, int | None]:
         return "The git server refused the engine's change. The engine log says why.", None
     if isinstance(exc, GitopsUnavailableError) and exc.cloned:
         return "The engine hasn't finished loading its settings.", exc.retry_after_seconds
+    if isinstance(exc, GitopsUnavailableError) and exc.unrecovered:
+        return (
+            "The engine hasn't finished undoing an earlier change to its settings that failed.",
+            exc.retry_after_seconds,
+        )
     if isinstance(exc, GitopsRemoteError):
         after = getattr(exc, "retry_after_seconds", 1)
         if exc.unconfirmed:

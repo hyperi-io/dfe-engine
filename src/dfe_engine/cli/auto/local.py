@@ -66,7 +66,12 @@ from dfe_engine.gitcrud.commit_policy import (
 )
 from dfe_engine.gitcrud.engine import del_path
 from dfe_engine.gitcrud.log import read_log
-from dfe_engine.gitops.repo import GitopsDivergedError, GitopsRemoteError, GitopsRepo
+from dfe_engine.gitops.repo import (
+    GitopsDivergedError,
+    GitopsHandEditsError,
+    GitopsRemoteError,
+    GitopsRepo,
+)
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.tenancy import logged_path
 from dfe_engine.settings import get_settings
@@ -126,6 +131,31 @@ def _build_crud(repo: str | None) -> GitCrud:
         fail(f"the deploy repo could not be cloned: {exc}")
     _read_orgs(crud)
     return crud
+
+
+def _build_writer(repo: str | None) -> GitCrud:
+    """Build GitCrud for a write, on a clone holding nothing a killed daemon left part done."""
+    crud = _build_crud(repo)
+    _recover(crud.repo)
+    return crud
+
+
+def _recover(repo: GitopsRepo) -> None:
+    """Undo the write a killed daemon left part done, and say what was put back."""
+    try:
+        recovered = repo.recover_unfinished(ask_remote=True)
+    except Exception as exc:  # dulwich raises its own types for a clone it can't use
+        fail(f"this clone holds an unfinished write that can't be undone: {exc}")
+    if recovered.taken_off:
+        unasked = recovered.unasked
+        why = (
+            f", and the remote couldn't be asked whether it holds it: {unasked}" if unasked else ""
+        )
+        typer.echo(f"took commit {recovered.taken_off} off {repo.branch}{why}", err=True)
+    if recovered.paths:
+        typer.echo("put back what a killed daemon left:", err=True)
+        for path in recovered.paths:
+            typer.echo(f"  {path}", err=True)
 
 
 def _read_orgs(crud: GitCrud) -> None:
@@ -316,11 +346,18 @@ def _do_push(repo_path: str) -> None:
     )
     try:
         repo.ensure()
+        _recover(repo)
         result = repo.push_local_commits()
     except GitopsDivergedError as exc:
         fail(
             f"{exc}. Nothing was pushed and the local commits are kept: bring {gs.branch} "
             "from the remote into this clone with git, then run `dfe local push` again."
+        )
+    except GitopsHandEditsError as exc:
+        fail(
+            f"nothing was pushed. This clone is behind {gs.branch} on the remote, and moving it on "
+            "would write over files changed here and not committed. Commit them or put them back, "
+            "then run `dfe local push` again:\n" + "\n".join(f"  {path}" for path in exc.paths)
         )
     except GitopsRemoteError as exc:
         fail(f"push to {gs.repo_url} failed: {exc}")
@@ -616,7 +653,7 @@ def set_cmd(
 
     dfe local set helmvars receiver-default keda.maxReplicaCount 0 --reason "rogue pod"
     """
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     val = _parse_value(value)
     try:
@@ -647,7 +684,7 @@ def unset_cmd(
     push: Push = None,
 ) -> None:
     """Remove a dot-path via GitCrud.delete_key (revert a helm var to its default)."""
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     before = crud.get(cls, name)
     after = copy.deepcopy(before)
@@ -673,7 +710,7 @@ def rm_cmd(
     push: Push = None,
 ) -> None:
     """Delete a whole resource via GitCrud.delete (e.g. remove a helm overlay)."""
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     before = crud.get(cls, name)  # ResourceNotFoundError if absent
     reason = _resolve_reason(reason, allow_prompt=not yes)
@@ -704,7 +741,7 @@ def revert_cmd(
     from dulwich.objects import Blob, Commit
     from dulwich.repo import Repo
 
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     repo_path = crud.repo_path
 
@@ -809,7 +846,7 @@ def restore_cmd(
     Points ``current`` at the version and keeps the immutable version envelope intact,
     in a BREAK-GLASS-marked commit that carries the reason trailer.
     """
-    crud = _build_crud(repo)
+    crud = _build_writer(repo)
     actor = _resolve_actor(actor)
     versions = list_versions(crud, cls, name)  # ValueError if not versioned
     if version not in versions:

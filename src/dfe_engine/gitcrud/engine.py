@@ -34,6 +34,7 @@ from dfe_engine.derived_files import DerivedFiles, Unreadable
 from dfe_engine.gitops.repo import (
     GitopsFileExistsError,
     GitopsHeadMovedError,
+    GitopsPutBackError,
     GitopsRemoteError,
     GitopsRepo,
     PublishResult,
@@ -414,6 +415,7 @@ class GitCrud:
         Raises:
             ConcurrencyConflictError: A write in the block carried a base revision and
                 the push found the head moved off it. It names the first such write.
+                Or the clone was held and is put right, and the block didn't run.
         """
         if _BATCH_CONDITIONAL.get() is not None:
             with self._repo.batch(message):
@@ -428,6 +430,8 @@ class GitCrud:
             if not conditional:
                 raise
             raise self._conflict(*conditional[0]) from exc
+        except GitopsPutBackError as exc:
+            raise ConcurrencyConflictError("batch", message, {}, exc.head) from exc
         finally:
             _BATCH_CONDITIONAL.reset(token)
 
@@ -644,7 +648,8 @@ class GitCrud:
         the push, so a conditional write never lands over a moved head.
 
         Raises:
-            ConcurrencyConflictError: The head moved off base_revision.
+            ConcurrencyConflictError: The head moved off base_revision, or the clone was
+                held and is put right, so the caller reads again.
             ResourceExistsError: ``create_only``, and the resource is there.
         """
         pending = _BATCH_CONDITIONAL.get()
@@ -661,7 +666,7 @@ class GitCrud:
                 edits=edits,
                 admit=self.admit_publish,
             )
-        except GitopsHeadMovedError as exc:
+        except (GitopsHeadMovedError, GitopsPutBackError) as exc:
             raise self._conflict(cls_name, name) from exc
         except GitopsFileExistsError as exc:
             raise ResourceExistsError(cls_name, name, exc.branch) from exc

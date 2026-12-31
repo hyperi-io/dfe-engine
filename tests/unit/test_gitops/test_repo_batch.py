@@ -146,6 +146,16 @@ class TestOneCommit:
 
         assert _remote_file(remote, branch, "kept.yaml") is None
 
+    def test_a_removal_of_a_file_already_gone_from_disk_is_named(self, pushing) -> None:
+        repo, remote, branch, _manager = pushing
+        (repo.path / "kept.yaml").unlink()
+
+        with repo.batch("e2e: drop"):
+            assert repo.publish({}, "drop kept", deletions=["kept.yaml"]).changed
+
+        assert b"- drop kept" in _commits(remote, branch)[0]
+        assert _remote_file(remote, branch, "kept.yaml") is None
+
     def test_a_file_removed_then_written_in_one_block_is_written(self, pushing) -> None:
         repo, remote, branch, _manager = pushing
 

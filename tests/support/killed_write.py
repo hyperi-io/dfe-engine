@@ -10,14 +10,16 @@
 The process takes SIGKILL at POINT, so nothing of it runs after: ``staged`` before the
 commit, ``locked`` while it holds the index lock, ``committed`` before the push, ``again``
 before the second push of a write another replica beat, whose file is ``peer``,
-``batched`` before a batch's push and ``review`` before a review's commit is off the
-tracked branch. No REMOTE is ``-``.
+``landed`` once the remote has taken the push, ``batched`` before a batch's push and
+``review`` before a review's commit is off the tracked branch. No REMOTE is ``-``.
 """
 
 import contextlib
 import os
 import signal
+import subprocess
 import sys
+from pathlib import Path
 from typing import Any, NoReturn
 
 from dulwich.file import GitFile
@@ -27,6 +29,23 @@ from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 
 REACHED = "reached the kill point"
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def kill_a_write(clone: Path, branch: str, point: str, remote: str = "-") -> None:
+    """Write one feed in a process of its own, killed at *point*."""
+    child = [sys.executable, "-m", "tests.support.killed_write"]
+    killed = subprocess.run(
+        [*child, remote, str(clone), branch, point],
+        cwd=_ROOT,
+        capture_output=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    assert REACHED in killed.stdout, "it died before the kill point"
 
 
 def _die(*_args: Any, **_kwargs: Any) -> NoReturn:
@@ -65,6 +84,14 @@ def main(remote: str, clone: str, branch: str, point: str) -> None:
                 push(refspec)
 
             repo._push_refspec = beaten
+        case "landed":
+            push_it = repo._push_refspec
+
+            def taken(refspec: bytes) -> None:
+                push_it(refspec)
+                _die()
+
+            repo._push_refspec = taken
         case "review":
             repo._open_review = _die
     crud = GitCrud(repo, default_registry())

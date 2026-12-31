@@ -39,10 +39,17 @@ def _bare_remote(tmp_path: Path) -> str:
     return str(remote)
 
 
-@pytest.mark.parametrize("branch", ["main", "deploy"])
-def test_publish_writes_commits_and_reports_change(tmp_path: Path, branch: str) -> None:
+@pytest.mark.parametrize(
+    ("branch", "relative"), [("main", False), ("deploy", False), ("main", True)]
+)
+def test_publish_writes_commits_and_reports_change(
+    tmp_path: Path, monkeypatch, branch: str, relative: bool
+) -> None:
     work = tmp_path / "work"
-    repo = GitopsRepo(local_path=str(work), repo_url="", branch=branch, push=False)
+    monkeypatch.chdir(tmp_path)
+    repo = GitopsRepo(
+        local_path="work" if relative else str(work), repo_url="", branch=branch, push=False
+    )
     repo.ensure()
     assert porcelain.active_branch(str(work)) == branch.encode()
     assert repo.merge_target() == branch
@@ -70,6 +77,18 @@ def test_publish_is_noop_when_unchanged(tmp_path: Path) -> None:
     second = repo.publish(arts, message="two")
     assert second.changed is False
     assert second.commit_sha is None
+
+
+def test_a_removal_of_a_file_already_gone_from_disk_is_committed(tmp_path: Path) -> None:
+    repo = GitopsRepo(local_path=str(tmp_path / "work"))
+    repo.ensure()
+    repo.publish({"a.yaml": "x: 1\n", "b.yaml": "x: 1\n"}, message="one")
+    (repo.path / "a.yaml").unlink()
+
+    removed = repo.publish({}, message="two", deletions=["a.yaml", "never-there.yaml"])
+
+    assert (removed.changed, removed.files) == (True, ["a.yaml"])
+    assert porcelain.ls_files(str(repo.path)) == [b"b.yaml"]
 
 
 def test_publish_clones_and_pushes_to_remote(tmp_path: Path) -> None:
@@ -656,6 +675,18 @@ def test_local_commits_are_pushed_onto_a_head_another_clock_stamped(
 
     theirs.refresh()
     assert (theirs._path / "mine.yaml").exists()
+
+
+def test_a_clone_only_behind_moves_to_the_remote_head_with_nothing_to_push(
+    two_clones: tuple[GitopsRepo, GitopsRepo],
+) -> None:
+    mine, theirs = two_clones
+    theirs.publish({"theirs.yaml": "x: 1\n"}, message="theirs")
+
+    assert not mine.push_local_commits().changed
+
+    assert mine.head_revision() == theirs.head_revision()
+    assert (mine._path / "theirs.yaml").exists()
 
 
 @pytest.mark.parametrize("ahead", [-90, 0, 90])
