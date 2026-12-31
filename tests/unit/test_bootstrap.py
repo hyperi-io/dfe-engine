@@ -172,7 +172,7 @@ class TestEnsureStorage:
         assert settings.schemas.schemas_dir == ""
 
 
-# functools caches that read nothing from the configured schema tree.
+# Caches that read nothing from the configured schema tree.
 _NOT_TREE_CACHES = {
     "dfe_engine.appmgmt.operations._named_queries": "reads a file inside the package",
     "dfe_engine.auth.account_durability._note_unsettled": "a log-once guard",
@@ -188,11 +188,12 @@ _NOT_TREE_CACHES = {
     "dfe_engine.hunts.rule_compiler._read_rule": "parsed rule files, keyed on their bytes",
     "dfe_engine.hunts.safe_horizon._judge_one_replica": "a log-once guard",
     "dfe_engine.sigma.naming._installed": "the installed pySigma pipelines",
+    "dfe_engine.yaml_utils._parsed": "parsed files, compared by their bytes",
 }
 
 
 def _module_caches() -> dict[str, object]:
-    """Every module-level functools cache defined in the engine, by qualified name."""
+    """Every module-level cache defined in the engine, by qualified name."""
     import importlib
     import pkgutil
 
@@ -202,7 +203,7 @@ def _module_caches() -> dict[str, object]:
     for info in pkgutil.walk_packages(dfe_engine.__path__, "dfe_engine."):
         module = importlib.import_module(info.name)
         for name, value in vars(module).items():
-            if not (hasattr(value, "cache_clear") and hasattr(value, "__wrapped__")):
+            if isinstance(value, type) or not hasattr(value, "cache_clear"):
                 continue
             if getattr(value, "__module__", None) == info.name:
                 found[f"{info.name}.{name}"] = value

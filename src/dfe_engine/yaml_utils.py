@@ -28,7 +28,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import lru_cache
+from functools import _CacheInfo
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,7 @@ from ruamel.yaml.resolver import implicit_resolvers
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.logger import logger
 
+from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.yaml_health import FailureReason, write_health
 
 # ruamel YAML instances carry mutable parser/emitter state and are NOT
@@ -162,8 +163,64 @@ def yaml_load(source: str | Path) -> Any:
         return _safe_load(f.read(), str(path))
 
 
+_PARSED_MIN_CHARGE = 512
+"""What each kept file counts against its limit at least, so empty files still evict."""
+
+
+class _KeptParses:
+    """The last parse of each file, the least recently used out first past *max_bytes* of source."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._held: OrderedDict[str, tuple[bytes, Any]] = OrderedDict()
+        self._bytes = self._hits = self._misses = 0
+        self._lock = threading.Lock()
+
+    def load(self, raw: bytes, name: str, *, keep: bool = True) -> Any:
+        """Return a copy of what *raw* holds, keeping its parse for the next call if *keep*."""
+        with self._lock:
+            held = self._held.get(name)
+            if held is not None and held[0] == raw:
+                self._held.move_to_end(name)
+                self._hits += 1
+            else:
+                held = None
+                self._misses += 1
+        if held is not None:
+            return copy.deepcopy(held[1])
+        data = yaml_load_bytes(raw, name)
+        if keep and len(raw) <= self._max_bytes:
+            self._keep(raw, name, copy.deepcopy(data))
+        return data
+
+    def _keep(self, raw: bytes, name: str, data: Any) -> None:
+        with self._lock:
+            if (old := self._held.pop(name, None)) is not None:
+                self._bytes -= _charge(old[0])
+            self._held[name] = (raw, data)
+            self._bytes += _charge(raw)
+            while self._bytes > self._max_bytes:
+                _, (evicted, _) = self._held.popitem(last=False)
+                self._bytes -= _charge(evicted)
+
+    def cache_clear(self) -> None:
+        """Drop every parse."""
+        with self._lock:
+            self._held.clear()
+            self._bytes = self._hits = self._misses = 0
+
+    def cache_info(self) -> _CacheInfo:
+        """Return the counts a functools cache gives, with its size in files and no maximum."""
+        with self._lock:
+            return _CacheInfo(self._hits, self._misses, None, len(self._held))
+
+
+def _charge(raw: bytes) -> int:
+    return max(len(raw), _PARSED_MIN_CHARGE)
+
+
 _PARSED_MAX_BYTES = 4 * 1024 * 1024
-"""Source bytes of the files :func:`yaml_load_cached` keeps, least recently used out first.
+"""Source bytes of the files :func:`yaml_load_cached` keeps.
 
 A parse holds about 12 times its source, so this keeps the cache near 50 MiB.
 """
@@ -171,12 +228,7 @@ A parse holds about 12 times its source, so this keeps the cache near 50 MiB.
 _PARSED_MAX_FILE_BYTES = 16 * 1024
 """Larger files are parsed every time."""
 
-_PARSED_MIN_CHARGE = 512
-"""What each kept file counts against the budget at least, so empty files still evict."""
-
-_parsed: OrderedDict[str, tuple[bytes, Any]] = OrderedDict()
-_parsed_bytes = 0
-_parsed_lock = threading.Lock()
+_parsed = _KeptParses(_PARSED_MAX_BYTES)
 
 
 def yaml_load_cached(source: str | Path) -> Any:
@@ -197,34 +249,13 @@ def yaml_load_cached(source: str | Path) -> Any:
         YAMLError: If the YAML is invalid
         FileNotFoundError: If the file doesn't exist
     """
-    global _parsed_bytes
     path = Path(source)
-    name = str(path)
     if path.stat().st_size > _PARSED_MAX_FILE_BYTES:
         return yaml_load(path)
     raw = path.read_bytes()
-    with _parsed_lock:
-        hit = _parsed.get(name)
-        if hit is not None and hit[0] == raw:
-            _parsed.move_to_end(name)
-            return copy.deepcopy(hit[1])
-    data = yaml_load_bytes(raw, name)
-    if len(raw) > _PARSED_MAX_FILE_BYTES or b"&" in raw:
-        return data  # An anchor lets aliases expand a small file far past its charged size.
-    with _parsed_lock:
-        old = _parsed.pop(name, None)
-        if old is not None:
-            _parsed_bytes -= _charge(old[0])
-        _parsed[name] = (raw, copy.deepcopy(data))
-        _parsed_bytes += _charge(raw)
-        while _parsed_bytes > _PARSED_MAX_BYTES:
-            _, (evicted, _) = _parsed.popitem(last=False)
-            _parsed_bytes -= _charge(evicted)
-    return data
-
-
-def _charge(raw: bytes) -> int:
-    return max(len(raw), _PARSED_MIN_CHARGE)
+    # An anchor lets aliases expand a small file far past its charged size.
+    keep = len(raw) <= _PARSED_MAX_FILE_BYTES and b"&" not in raw
+    return _parsed.load(raw, str(path), keep=keep)
 
 
 def yaml_load_bytes(raw: bytes, name: str) -> Any:
@@ -374,16 +405,20 @@ def yaml_load_scoped(source: str | Path) -> Any:
     return data
 
 
-# A deployment's schema tree is a few dozen files, so this holds them all.
-@lru_cache(maxsize=256)
-def _kept_parse(raw: bytes, name: str) -> Any:
-    return yaml_load_bytes(raw, name)
+_SCHEMAS_MAX_BYTES = 8 * 1024 * 1024
+"""Source bytes of the files :func:`yaml_load_kept` keeps, at about 7 bytes of memory each.
+
+The bundled pack's four sources read 0.3 MB of schemas, and the largest file shipped is 0.5 MB.
+"""
+
+_schemas = reseed_clears(_KeptParses(_SCHEMAS_MAX_BYTES))
 
 
 def yaml_load_kept(source: str | Path) -> Any:
-    """Load YAML from a file of any size, keeping the parse for as long as its bytes.
+    """Load YAML from a file of any size, keeping the parse while the file holds the same bytes.
 
     For the few files an engine reads on most requests, such as its schema tree.
+    The least recently used go first past 8 MiB of source, and a re-seed drops them all.
     Each caller gets its own copy.
 
     Args:
@@ -397,7 +432,7 @@ def yaml_load_kept(source: str | Path) -> Any:
         FileNotFoundError: If the file doesn't exist
     """
     path = Path(source)
-    return copy.deepcopy(_kept_parse(path.read_bytes(), str(path)))
+    return _schemas.load(path.read_bytes(), str(path))
 
 
 def yaml_load_string_scoped(content: str) -> Any:

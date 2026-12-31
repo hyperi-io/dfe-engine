@@ -26,7 +26,7 @@ _registered: list[_Cached] = []
 
 
 def reseed_clears[C: _Cached](cached: C) -> C:
-    """Register a functools cache that reads the schema tree. Goes above the cache."""
+    """Register a cache that reads the schema tree. Goes above a functools one."""
     _registered.append(cached)
     return cached
 

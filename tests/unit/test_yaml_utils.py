@@ -520,40 +520,6 @@ class TestYamlLoadCached:
 
         assert parsed == [str(path)] * 2
 
-    def test_the_byte_budget_drops_the_least_recently_used_file(self, tmp_path, monkeypatch):
-        import dfe_engine.yaml_utils as yaml_utils
-
-        monkeypatch.setattr(yaml_utils, "_parsed", type(yaml_utils._parsed)())
-        monkeypatch.setattr(yaml_utils, "_parsed_bytes", 0)
-        paths = []
-        for name in ("a", "b", "c"):
-            path = tmp_path / f"{name}.yaml"
-            path.write_text(f"k: {name}\n", encoding="utf-8")
-            paths.append(path)
-        monkeypatch.setattr(yaml_utils, "_PARSED_MAX_BYTES", 2 * yaml_utils._PARSED_MIN_CHARGE)
-        for path in paths:
-            yaml_load_cached(path)
-        parsed = _count_parses(monkeypatch)
-
-        yaml_load_cached(paths[2])
-        yaml_load_cached(paths[0])
-
-        assert parsed == [str(paths[0])]
-        assert yaml_utils._parsed_bytes <= yaml_utils._PARSED_MAX_BYTES
-
-    def test_empty_files_still_count_against_the_budget(self, tmp_path, monkeypatch):
-        import dfe_engine.yaml_utils as yaml_utils
-
-        monkeypatch.setattr(yaml_utils, "_parsed", type(yaml_utils._parsed)())
-        monkeypatch.setattr(yaml_utils, "_parsed_bytes", 0)
-        monkeypatch.setattr(yaml_utils, "_PARSED_MAX_BYTES", 4 * yaml_utils._PARSED_MIN_CHARGE)
-        for n in range(20):
-            path = tmp_path / f"{n}.yaml"
-            path.write_text("", encoding="utf-8")
-            yaml_load_cached(path)
-
-        assert len(yaml_utils._parsed) == 4
-
     def test_a_file_that_grows_past_the_limit_after_the_size_check_is_not_kept(
         self, tmp_path, monkeypatch
     ):
@@ -571,7 +537,7 @@ class TestYamlLoadCached:
         monkeypatch.setattr(Path, "read_bytes", grow_then_read)
         assert yaml_load_cached(path) == {"k": "x" * yaml_utils._PARSED_MAX_FILE_BYTES}
 
-        assert str(path) not in yaml_utils._parsed
+        assert str(path) not in yaml_utils._parsed._held
 
     def test_a_file_with_anchors_is_never_kept(self, tmp_path, monkeypatch):
         path = tmp_path / "a.yaml"
@@ -618,6 +584,63 @@ class TestYamlLoadCached:
         for _ in range(2):
             with pytest.raises(YAMLError, match=str(path)):
                 yaml_load_cached(path)
+
+
+@pytest.mark.parametrize(
+    ("kept", "load"), [("_parsed", yaml_load_cached), ("_schemas", yaml_load_kept)]
+)
+class TestTheByteLimit:
+    """Kept parses go, the least recently used first, past a limit in bytes of source."""
+
+    def _limit(self, monkeypatch, kept: str, files: int):
+        import dfe_engine.yaml_utils as yaml_utils
+
+        cache = yaml_utils._KeptParses(files * yaml_utils._PARSED_MIN_CHARGE)
+        monkeypatch.setattr(yaml_utils, kept, cache)
+        return cache
+
+    def test_the_least_recently_used_file_goes_first(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 2)
+        a, b, c = (tmp_path / f"{name}.yaml" for name in "abc")
+        for path in (a, b, c):
+            path.write_text(f"k: {path.stem}\n", encoding="utf-8")
+        for path in (a, b, a, c):
+            load(path)
+        parsed = _count_parses(monkeypatch)
+
+        assert [load(path)["k"] for path in (c, a, b)] == ["c", "a", "b"]
+
+        assert parsed == [str(b)]
+        assert cache._bytes <= cache._max_bytes
+
+    def test_an_edited_file_counts_once(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 4)
+        path = tmp_path / "a.yaml"
+        for n in range(20):
+            path.write_text(f"k: {n}\n", encoding="utf-8")
+            assert load(path) == {"k": n}
+
+        assert (cache.cache_info().currsize, cache._bytes) == (1, cache._max_bytes // 4)
+
+    def test_empty_files_still_count(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 4)
+        for n in range(20):
+            path = tmp_path / f"{n}.yaml"
+            path.write_text("", encoding="utf-8")
+            load(path)
+
+        assert cache.cache_info().currsize == 4
+
+    def test_a_file_over_the_limit_leaves_the_others_kept(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 2)
+        small, large = tmp_path / "small.yaml", tmp_path / "large.yaml"
+        small.write_text("k: 1\n", encoding="utf-8")
+        large.write_text(f"k: {'x' * cache._max_bytes}\n", encoding="utf-8")
+
+        load(small)
+        load(large)
+
+        assert list(cache._held) == [str(small)]
 
 
 class TestYamlLoadKept:
