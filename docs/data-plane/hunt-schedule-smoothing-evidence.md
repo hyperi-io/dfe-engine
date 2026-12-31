@@ -9,7 +9,7 @@
 
 # Hunt schedule smoothing - how we know it works
 
-Three readings, each proving one thing. None of them needs PB/day. The loop itself is in [hunt schedule smoothing](hunt-schedule-smoothing.md).
+Four readings, each proving one thing. None of them needs PB/day. The loop itself is in [hunt schedule smoothing](hunt-schedule-smoothing.md).
 
 ## The maths, with no ClickHouse
 
@@ -45,9 +45,24 @@ The gate is two numbers the leader itself emits, read from the archive and not f
 
 Memory is the one that tracks the model. The overlap count weighs a light hunt the same as a heavy one, so light hunts that barely move the objective can keep finishing together and hold it up while memory falls.
 
+## At the memory limit
+
+This run held one ClickHouse server to a fixed memory limit, on 2026-12-31. It had 96 rule hunts over four orgs and 12 heavy GROUP BYs over 1 to 24 hours of history, on 300 and 900 s intervals. Five runners shared them while 600 rows a second loaded into about 19 million held rows. Each schedule ran for the same time on the same stack.
+
+| Memory limit, minutes a schedule | Hunts failed with code 241, simple / leveller | Peak memory in the busiest 30 s, GiB | Server peak, GiB | Flatness |
+| --- | --- | --- | --- | --- |
+| 1.8 GiB, 45 | 10 / 2 | 2.18 / 2.08 | 1.76 / 1.70 | 4.4 / 1.6 |
+| 2.0 GiB, 30 | 2 / 1 | 2.09 / 1.99 | 1.69 / 1.48 | 4.9 / 1.9 |
+| 2.4 GiB, 30 | 3 / 0 | 2.69 / 2.43 | 2.31 / 1.67 | 5.5 / 1.7 |
+
+- Events planted for every hunt at known times were each found once, on both schedules at every limit. One runner was killed part way through each leveller run.
+- The leveller reduces code 241 and can't rule it out. At 1.8 and 2.0 GiB a few hunts still failed and a later fire read the same window.
+- One fire in the 1.8 GiB run was 12 s past its interval, on a hunt the leveller had not moved.
+- The leveller ran a cycle every 10 s here. The default is 300 s, so a real fleet settles more slowly.
+
 ## What this does not prove
 
-The size of the benefit at PB/day and the code 241 cliff under a real server memory limit. Those wait for a cycle at scale, and the beta label is what lets this ship without them.
+The size of the benefit at PB/day.
 
 One move per cycle across the fleet also means settling time grows with fleet size. 30 colliding hunts took about two hours at the 5 minute cycle, so a fleet of hundreds settles over days at the defaults.
 

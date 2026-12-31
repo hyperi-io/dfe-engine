@@ -8,13 +8,13 @@
 
 # Hunt schedule smoothing
 
-Hunts run on the simple schedule unless somebody chooses otherwise: each rate hunt fires at a fixed point inside its interval. The auto leveller, called smoothing below, is a beta that moves those points to spread the load. It has been tested against a 3-replica ClickHouse with 30 colliding hunts (the numbers are in [how we know it works](hunt-schedule-smoothing-evidence.md)). It has not been proven at PB/day. Tracked in <https://github.com/hyperi-io/dfe-engine/issues/864>.
+Hunts run on the simple schedule unless somebody chooses otherwise: each rate hunt fires at a fixed point inside its interval. The auto leveller, called smoothing below, moves those points to spread the load. The largest run had 108 hunts on five runners against one ClickHouse server at its memory limit ([how we know it works](hunt-schedule-smoothing-evidence.md)). It has not been run at PB/day.
 
 On the simple schedule each rate hunt fires at an offset hashed from its id, within the first `hunts.phase_spread_fraction` of its interval (default 0.8, see [hunt-runner-scaling.md](hunt-runner-scaling.md#why-keda-and-a-worker-agree)). Every hunt query is tagged with a JSON `log_comment` naming the hunt and its fire, so ClickHouse attributes its cost to the hunt.
 
 Rate hunts (`schedule.mode: rate`, the default) fire on fixed intervals. Left alone, the heavy ones stack into ClickHouse CPU and memory peaks. Smoothing learns what each hunt costs and drifts WHEN it fires, never how often, so the sum flattens over time. Anchored hunts and one-off monsters are meant to spike, so the loop leaves them alone.
 
-Still design only, not in the 2.2.3 beta: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable ships in 2.2.3, works on either schedule and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
+Still design only: the ClickHouse `WORKLOAD 'hunts'` backstop and promoting a settled schedule into git. Auto-disable works on either schedule and is described in the [reference](hunt-schedule-smoothing-reference.md#auto-disable).
 
 ## Choosing the schedule
 
