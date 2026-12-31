@@ -104,6 +104,7 @@ Everything is a file in the deploy repo. People and packs write the inputs, whic
 |---|---|---|
 | `config/feeds/<name>.yaml` | `type`, `from` (`git`, `files`, `valhalla`), `location`, `branch`, `subdir`, `secret_path`, `every`, `enabled`, `trial` | a person or a pack |
 | `config/rule_groups/<name>.yaml` | `feed`, `match`, `include`, `exclude`, `orgs` | a person or a pack |
+| `config/rule_tunings/<name>.yaml` | a Sigma Filter, which leaves events out of rules | a person or a pack |
 | `config/rule_choices/<feed>/<id>.yaml` | where a person overrules the engine | a person |
 | `config/catalogue/<feed>/<id>.yaml` | one item as fetched | the fetch |
 | `config/rules/<source>_<id>_<hash>.yaml` | one generated rule | the pass |
@@ -253,13 +254,18 @@ filter:
 ```
 
 - An event has to meet the rule and the tuning's `condition`, as pySigma applies a filter. So `not selection` leaves the selection out, and `selection` keeps nothing else.
-- `rules` lists rule ids or names, or is `any` for every rule of the log source. The log source has to match in each case.
+- `rules` lists rule ids, names or titles, or is `any` for every rule of the log source. The log source has to match in each case.
+- A selection whose name starts with `_` isn't part of `them`, so name it in the condition.
 - A new tuning takes effect on the next pass with no trial. A changed or removed one is tried first, as a new text of the rule is.
-- Where the source lacks a field the tuning tests, a new rule waits. A running one goes on without the tuning, and `/rule-decisions` says why.
-- `User` takes an account as Windows writes it, in a rule too. `User|endswith: '\svc_backup'` is that name in any domain, and `User|startswith: 'CORP\'` is the whole domain. An event with no domain never matches a test that names one.
+- Where the source lacks a field the tuning tests, a new rule waits. A running one goes on without the tuning, and `/rule-decisions` says why. Where that field's column was in the table and goes away, a rule somebody edited by hand goes on with the feed's own text.
+- `User` takes an account as Windows writes it, in a rule too, where the naming standard keeps the domain in a field of its own, as `ecs` does. `User|endswith: '\svc_backup'` is that name in any domain, and `User|startswith: 'CORP\'` is the whole domain. An event with no domain never matches a test that names one.
+- `cim` has no field for a domain, so there only a name in any domain can be tested. A source that maps `User` to a column of its own is tested for the account as written.
+- A regular expression, more than one backslash, or `contains` with the backslash at either end is refused where an account is split.
 - A tuning that can't be read stops the pass, which names it.
 
-`PUT /api/v1/rule-tunings/{name}` writes one, and `dfe rule-tunings apply` does the same. The answer names the rules it touches.
+`PUT /api/v1/rule-tunings/{name}` writes one, and `dfe rule-tunings apply` does the same. The API takes names of up to 128 ASCII letters, digits, `_` and `-`, so change a file whose name has a `.` in the repo.
+
+The answer names the first 100 rules it touches, of those a rule group asks for, and `touches_total` counts them all. For each of the 100, `left_out` says which sources can't take the tuning and why. `unreachable` lists files that can't be read, which can hide more rules.
 
 ## Remove things
 
@@ -286,4 +292,4 @@ Deleting an org takes it off every group, choice and generated hunt. A generated
 | `/api/v1/rule-tunings` | `rule_groups:read`, `rule_groups:write` |
 | `/api/v1/rule-decisions` | `rule_groups:read` |
 
-Feeds are for `admin`. `data_analyst` writes rule groups and choices. A caller bound to orgs sees the decisions of their own. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).
+Feeds are for `admin`. `data_analyst` writes rule groups and choices. A caller bound to orgs sees the decisions of their own. Tunings apply to every org, so a caller bound to orgs can't read or write them. See [the permission taxonomy](../control-plane/rbac-roles.md#23-permission-taxonomy).

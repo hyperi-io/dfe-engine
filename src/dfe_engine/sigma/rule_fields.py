@@ -116,7 +116,7 @@ class RuleFields:
         self._log_sources = log_sources
         self._places = mapped if places is None else places
         self._names: dict[tuple[str | None, ...], dict[str, list[str]]] = {}
-        self._split: dict[tuple[str | None, ...], dict[str, str]] = {}
+        self._split: dict[tuple[str | None, ...], dict[str, str | None]] = {}
 
     def columns_behind(self, texts: Iterable[str]) -> frozenset[str]:
         """Return the table columns that the fields read as *texts* come from."""
@@ -181,27 +181,26 @@ class RuleFields:
             )
         return self._names[key]
 
-    def _domains(self, logsource: SigmaLogSource) -> dict[str, str]:
-        """Return the fields split into a domain and a name, each with its domain's field."""
+    def _domains(self, logsource: SigmaLogSource) -> dict[str, str | None]:
+        """Return the fields split into a domain and a name, each with its domain's, if any."""
         key = _facets(logsource)
         if key not in self._split:
-            self._split[key] = {
-                field: domain
-                for field, domain in domain_fields(self._steps, logsource.product).items()
-                if self._has_place(domain, logsource)
-            }
+            split = domain_fields(self._steps, logsource.product)
+            self._split[key] = {field: self._place(at, logsource) for field, at in split.items()}
         return self._split[key]
 
-    def _has_place(self, field: str, logsource: SigmaLogSource) -> bool:
-        """Whether the standard renames a Sigma field or says where it is."""
-        if field in self._places and self._at(self._places[field]):
-            return True
+    def _place(self, field: str, logsource: SigmaLogSource) -> str | None:
+        """Name a Sigma field as a renamed rule does, or None where no mapping places it."""
+        if field in self._own:
+            return marked(field)
+        if field in self._places:
+            return field
         try:
             names = renamed_to(self._steps, logsource, [field], standard=self._standard)
         except SigmaError:
             # A package may fail a rule for a field its standard doesn't have.
-            return False
-        return names[field] != [field]
+            return None
+        return field if names[field] != [field] else None
 
     def _moved(self, logsource: SigmaLogSource) -> list[str]:
         """Return the fields the source keeps where the standard doesn't put them."""

@@ -236,7 +236,7 @@ class RuleTuning(_Doc):
     )
     filter: dict[str, Any] = Field(
         description=(
-            "`rules`, which is `any` or a list of rule ids or names, the selections, and the "
+            "`rules`, which is `any` or a list of rule ids, names or titles, the selections, and the "
             "`condition` an event must also meet to match, such as `not selection`"
         )
     )

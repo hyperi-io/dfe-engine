@@ -13,7 +13,7 @@ same change, and the trials it still needs.
 
 import hashlib
 import json
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 
@@ -64,14 +64,14 @@ class SourceIn:
 class Inputs:
     """What main holds that a person or the fetch wrote, with the sources and orgs."""
 
-    feeds: Mapping[str, Feed]
-    groups: Mapping[str, RuleGroup]
-    choices: Mapping[tuple[str, str], RuleChoice]
-    items: Mapping[str, Mapping[str, CatalogueItem]]
-    fetched: Mapping[str, FetchRecord]
-    sources: Mapping[str, SourceIn]
-    orgs: Mapping[str, tuple[str, ...]]
-    today: str
+    feeds: Mapping[str, Feed] = field(default_factory=dict)
+    groups: Mapping[str, RuleGroup] = field(default_factory=dict)
+    choices: Mapping[tuple[str, str], RuleChoice] = field(default_factory=dict)
+    items: Mapping[str, Mapping[str, CatalogueItem]] = field(default_factory=dict)
+    fetched: Mapping[str, FetchRecord] = field(default_factory=dict)
+    sources: Mapping[str, SourceIn] = field(default_factory=dict)
+    orgs: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    today: str = ""
     tunings: Mapping[str, RuleTuning] = field(default_factory=dict)
 
 
@@ -424,6 +424,23 @@ def touching(
     labels = item.labels if text == item.body else feed_type.describe(text).labels
     held = Item(id=item.id, body=text, title=item.title, labels=labels)
     return tuple(tuning for tuning in tunings if feed_type.touches(tuning, held))
+
+
+def tuning_refusals(
+    inputs: Inputs,
+    types: Mapping[str, FeedType],
+    tuning: str,
+    rules: Iterable[tuple[str, CatalogueItem, str]],
+) -> Iterator[dict[str, str]]:
+    """Why each rule, a feed's item with its text, leaves the tuning named *tuning* out, by source."""
+    work = _Work(inputs, Outputs(), {}, types)
+    for feed, item, text in rules:
+        fits = {name: work.fit(feed, item, text, at) for name, at in inputs.sources.items()}
+        yield {
+            name: fit.left_out[tuning]
+            for name, fit in fits.items()
+            if isinstance(fit, _Fit) and tuning in fit.left_out
+        }
 
 
 def _kept(tried: Mapping[str, _Org]) -> dict[str, _Org]:

@@ -97,7 +97,7 @@ def read_filter(doc: Mapping[str, Any]) -> HeldFilter:
         raise ValueError("filter.rules is empty, so name a rule or say any")
     listed = rules if isinstance(rules, list) else [rules]
     if not all(isinstance(rule, str) and rule.strip() for rule in listed):
-        raise ValueError("filter.rules must be any, or rule ids or names as text")
+        raise ValueError("filter.rules must be any, or rule ids, names or titles as text")
     try:
         parsed = SigmaFilter.from_dict(dict(doc))
         # A condition that can't be read shows up only when it is worked out.

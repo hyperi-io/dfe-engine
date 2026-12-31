@@ -398,7 +398,7 @@ def apply_feed(
         if current is None and name.casefold() in {held.casefold() for held in gc.list(FEEDS)}:
             raise ProblemError(409, f"A feed already has the name {name!r}", code="name_taken")
         check_reach(body, request.app.state.settings)
-        if dry_run or doc == current:
+        if dry_run or doc_etag(doc) == doc_etag(current):
             return "", None
         return "updated" if current else "created", commit(
             request,
@@ -744,7 +744,7 @@ def apply_choice(
             )
         _refuse_unknown_sources(body.sources)
         refuse_unknown_orgs(request, [org for held in body.sources.values() for org in held])
-        if dry_run or doc == current:
+        if dry_run or doc_etag(doc) == doc_etag(current):
             return "", None
         return "updated" if current else "created", commit(
             request,

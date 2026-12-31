@@ -22,7 +22,7 @@ from dfe_engine.fieldmap.registry import FieldMapRegistry, known_standards
 from dfe_engine.sigma.condition import rule_condition
 from dfe_engine.sigma.convert import Converted, NoReadableFieldError, convert_detection_to_where
 from dfe_engine.sigma.log_source import UnboundLogSourceError, log_source_test
-from dfe_engine.sigma.naming import UnknownMappingError, UnknownValueError
+from dfe_engine.sigma.naming import UnknownMappingError, UnknownValueError, marked
 from dfe_engine.sigma.nodes import (
     ANY,
     ONE,
@@ -584,6 +584,8 @@ def _name(*parts, cased: bool = False) -> Text:
         ("User", "D\\\\*", _domain("D")),
         ("User|startswith", "D\\", _domain("D")),
         ("User", "*\\\\*", _domain(ANY)),
+        ("User", "**\\n", _name("n")),
+        ("User", "D\\\\**", _domain("D")),
         ("User", "D\\adm_*", AllOf((_domain("D"), _name("adm_", ANY)))),
         ("User", "D?\\n", AllOf((_domain("D", ONE), _name("n")))),
         ("User|contains", "D\\n", AllOf((_domain(ANY, "D"), _name("n", ANY)))),
@@ -636,35 +638,67 @@ def test_an_account_no_test_can_split_is_refused(test, value, says):
 
 
 SPLIT = Values(refused={"User": ["\\"]})
+APART_NAMES = Renames(fields={"User": "who", "AccountDomain": "where"})
 
 
 @pytest.mark.parametrize(
-    ("steps", "mapped", "tree"),
+    ("steps", "mapped", "own", "tree"),
     [
-        (
-            [SPLIT, Renames(fields={"User": "who", "AccountDomain": "where"})],
-            {},
-            AllOf((Text("where", ("D",)), Text("who", ("n",)))),
-        ),
+        ([SPLIT, APART_NAMES], {}, {}, AllOf((Text("where", ("D",)), Text("who", ("n",))))),
         (
             [SPLIT],
             {"AccountDomain": "realm"},
+            {},
             AllOf((Text("AccountDomain", ("D",)), Text("User", ("n",)))),
         ),
-        ([Renames(fields={"AccountDomain": "where"})], {}, Text("User", ("D\\n",))),
-        ([SPLIT], {}, None),
+        (
+            [SPLIT, APART_NAMES],
+            {},
+            {"AccountDomain": "realm"},
+            AllOf((Text(marked("AccountDomain"), ("D",)), Text("who", ("n",)))),
+        ),
+        (
+            [SPLIT],
+            {},
+            {"AccountDomain": "realm"},
+            AllOf((Text(marked("AccountDomain"), ("D",)), Text("User", ("n",)))),
+        ),
+        (
+            [Values(values={"AccountDomain": {"D": "corp"}}), SPLIT, APART_NAMES],
+            {},
+            {},
+            AllOf((Text("where", ("corp",)), Text("who", ("n",)))),
+        ),
+        ([Renames(fields={"AccountDomain": "where"})], {}, {}, Text("User", ("D\\n",))),
+        ([SPLIT], {}, {}, None),
     ],
-    ids=["both_renamed", "domain_placed", "account_kept_whole", "no_domain_field"],
+    ids=[
+        "both_renamed",
+        "domain_placed",
+        "source_maps_a_renamed_domain",
+        "source_alone_maps_the_domain",
+        "domain_written_another_way",
+        "account_kept_whole",
+        "no_domain_field",
+    ],
 )
-def test_an_account_is_split_only_where_the_standard_splits_it(steps, mapped, tree):
+def test_an_account_is_split_only_where_the_standard_splits_it(steps, mapped, own, tree):
     fields = RuleFields(
-        JSON | {"realm": "String"}, standard="ours", steps={"*": steps}, mapped=mapped, own={}
+        JSON | {"realm": "String"}, standard="ours", steps={"*": steps}, mapped=mapped, own=own
     )
     if tree is None:
         with pytest.raises(UnknownValueError, match="ours's events don't hold User"):
             _tested(fields, {"User": "D\\n"}, **PROCESS_RULE)
     else:
         assert _tested(fields, {"User": "D\\n"}, **PROCESS_RULE) == tree
+
+
+@pytest.mark.parametrize("mapped", [{"AccountDomain": "realm"}, {}], ids=["no_column", "no_field"])
+def test_an_account_of_any_domain_needs_no_domain(mapped):
+    fields = RuleFields(
+        {"User": "String"}, standard="ours", steps={"*": [SPLIT]}, mapped=mapped, own={}
+    )
+    assert _tested(fields, {"User|endswith": "\\n"}, **PROCESS_RULE) == Text("User", ("n",))
 
 
 @pytest.mark.parametrize(
@@ -684,6 +718,8 @@ def test_a_source_that_holds_the_account_itself_reads_it_whole():
 def test_a_standard_with_no_domain_refuses_an_account():
     with pytest.raises(UnknownValueError, match=r"cim's events don't hold User"):
         _tested(_fields(JSON, "cim"), {"User": "D\\n"}, **PROCESS_RULE)
+    any_domain = _tested(_fields(JSON, "cim"), {"User": "*\\n"}, **PROCESS_RULE)
+    assert any_domain == _tested(_fields(JSON, "cim"), {"User": "n"}, **PROCESS_RULE)
 
 
 def test_a_source_with_no_domain_cant_answer_a_test_that_names_one():

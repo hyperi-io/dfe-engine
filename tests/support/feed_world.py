@@ -94,7 +94,7 @@ class Counter:
         )
 
 
-def tuning(value: str, rules: list[str] | str = "any", on: str = "a") -> dict[str, Any]:
+def tuning(value: Any, rules: list[str] | str = "any", on: str = "a") -> dict[str, Any]:
     """A Sigma Filter that leaves out the events whose *on* is *value*."""
     return {
         "title": f"Not {value}",

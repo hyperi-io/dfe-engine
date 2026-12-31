@@ -272,7 +272,7 @@ def apply_group(
         _require_feed(gc, body.feed)
         if current is None and name.casefold() in {held.casefold() for held in gc.list(GROUPS)}:
             raise ProblemError(409, f"A group already has the name {name!r}", code="name_taken")
-        if dry_run or doc == current:
+        if dry_run or doc_etag(doc) == doc_etag(current):
             return "", None
         return "updated" if current else "created", commit(
             request,

@@ -13,7 +13,9 @@ PUT    /api/v1/rule-tunings/{name}    -> Create or replace a tuning
 DELETE /api/v1/rule-tunings/{name}    -> Remove a tuning
 """
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
@@ -41,15 +43,16 @@ from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.feeds.change import is_wanted, named_tunings, text_of, touching
 from dfe_engine.feeds.models import CatalogueItem, FeedName, RuleTuning
+from dfe_engine.feeds.rule_pass import PassStoppedError, RulePass
 from dfe_engine.feeds.store import (
     TUNINGS,
     BrokenFileError,
     FeedFiles,
     read,
-    read_feed_files,
     take_feed_files,
+    take_feed_rules,
 )
-from dfe_engine.feeds.types import FeedType
+from dfe_engine.feeds.types import FeedType, Tuning
 from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.routing import WriteOutcome
 
@@ -61,8 +64,10 @@ _WRITE = scopes_dict["rule_groups_write"]
 # A tuning of any rule can touch thousands.
 _MOST_NAMED = 100
 
-type _Asked = tuple[str, FeedType, CatalogueItem, str]
-"""An item a group asks for: its feed, the feed's type, the item and the text it runs as."""
+type _Asked = tuple[str, FeedType, CatalogueItem, set[str]]
+"""An item a group asks for: its feed, the feed's type, the item, and its text now and as it runs."""
+
+_ETAG = {"ETag": {"schema": {"type": "string"}, "description": "The tag of the tuning as sent"}}
 
 
 class TouchedRule(BaseModel):
@@ -71,6 +76,10 @@ class TouchedRule(BaseModel):
     feed: str
     id: str
     title: str
+    left_out: dict[str, str] = Field(
+        default_factory=dict,
+        description="Why its rule can't take the tuning, by source. Only a PUT works it out",
+    )
 
 
 class RuleTuningResponse(ReviewFields):
@@ -82,12 +91,20 @@ class RuleTuningResponse(ReviewFields):
         description=f"The first {_MOST_NAMED} rules it applies to, of those a group asks for"
     )
     touches_total: int = Field(description="How many rules it applies to")
-    detail: str = Field(default="", description="Says so where it touches no rule")
+    unreachable: list[str] = Field(
+        default_factory=list, description="Files that can't be read, which can hide more rules"
+    )
+    detail: str = Field(default="", description="Why touches is empty, or left_out isn't known")
     dry_run: bool = False
 
 
-def _asked_for(request: Request, files: FeedFiles) -> list[_Asked]:
-    """Each item a group asks for."""
+def _read_rules(request: Request, gc: GitCrud) -> tuple[FeedFiles, list[_Asked]]:
+    """The files of main, and each item a group asks for."""
+    with gc.reading():
+        feed_files, feed_rules = take_feed_files(gc), take_feed_rules(gc)
+    files, running = feed_files(), defaultdict(set)
+    for rule in feed_rules():
+        running[rule.feed, rule.item].add(rule.text)
     types: Mapping[str, FeedType] = getattr(request.app.state, "feed_types", {})
     found: list[_Asked] = []
     for feed, items in sorted(files.items.items()):
@@ -100,31 +117,58 @@ def _asked_for(request: Request, files: FeedFiles) -> list[_Asked]:
             if is_wanted(item, choice) and any(
                 group.asks_for(item_id, item.labels) for group in groups
             ):
-                found.append((feed, feed_type, item, text_of(item, choice)))
-    return found
+                texts = {text_of(item, choice), *running[feed, item_id]}
+                found.append((feed, feed_type, item, texts))
+    return files, found
 
 
 def _answer(
-    name: str, tuning: RuleTuning, asked: Sequence[_Asked], *, dry_run: bool = False
+    name: str,
+    tuning: RuleTuning,
+    files: FeedFiles,
+    asked: Sequence[_Asked],
+    *,
+    dry_run: bool = False,
+    tried_by: RulePass | None = None,
 ) -> RuleTuningResponse:
-    """The tuning with the rules of *asked* it touches."""
+    """The tuning with the rules of *asked* it touches, and why *tried_by* leaves it out of any."""
     held = named_tunings({name: tuning})
-    touched = []
-    for feed, feed_type, item, text in asked:
-        try:
-            applies = touching(feed_type, held, item, text)
-        except Exception:  # noqa: S112, RUF100 - an edit nothing can read makes no rule
-            continue
-        if applies:
+    total, touched, texts, detail = 0, [], [], ""
+    for feed, feed_type, item, said in asked:
+        applies = [text for text in sorted(said) if _touches(feed_type, held, item, text)]
+        total += bool(applies)
+        if applies and total <= _MOST_NAMED:
             touched.append(TouchedRule(feed=feed, id=item.id, title=item.title))
+            texts += [(touched[-1], (feed, item, text)) for text in applies]
+    left = [*(e.path for e in files.broken), *files.skipped]
+    unread = sorted(path for path in left if not path.startswith(f"{TUNINGS}/"))
+    if not total:
+        those = "can be read" if unread else "a rule group asks for now"
+        detail = f"It touches no rule that {those}"
+    elif tried_by is not None:
+        tuned = replace(files, tunings={**files.tunings, name: tuning})
+        try:
+            why = tried_by.tuning_refusals(tuned, name, [rule for _, rule in texts])
+            for (row, _), refused in zip(texts, why, strict=True):
+                row.left_out |= refused
+        except PassStoppedError as exc:
+            detail = f"Whether each rule can take it isn't known: {exc}"
     return RuleTuningResponse(
         name=name,
         tuning=tuning,
-        touches=touched[:_MOST_NAMED],
-        touches_total=len(touched),
-        detail="" if touched else "It touches no rule that a rule group asks for now",
+        touches=touched,
+        touches_total=total,
+        unreachable=unread,
+        detail=detail,
         dry_run=dry_run,
     )
+
+
+def _touches(feed_type: FeedType, held: Sequence[Tuning], item: CatalogueItem, text: str) -> bool:
+    try:
+        return bool(touching(feed_type, held, item, text))
+    except Exception:  # an edit nothing can read makes no rule
+        return False
 
 
 def _tuning(gc: GitCrud, name: str) -> RuleTuning:
@@ -144,9 +188,8 @@ def _tuning(gc: GitCrud, name: str) -> RuleTuning:
 )
 def list_tunings(request: Request, query: ListParams) -> Listed[RuleTuningResponse]:
     """List the rule tunings, each with the rules it touches."""
-    files = read_feed_files(deploy_repo(request))
-    asked = _asked_for(request, files) if files.tunings else []
-    rows = [_answer(name, held, asked) for name, held in sorted(files.tunings.items())]
+    files, asked = _read_rules(request, deploy_repo(request))
+    rows = [_answer(name, held, files, asked) for name, held in sorted(files.tunings.items())]
     return listed_page(rows, query, files, f"{TUNINGS}/")
 
 
@@ -166,23 +209,23 @@ def get_tuning(name: FeedName, request: Request, response: Response) -> RuleTuni
     with gc.reading():
         tuning = _tuning(gc, name)
         etag = doc_etag(gc.get(TUNINGS, name))
-        feed_files = take_feed_files(gc)
     response.headers["ETag"] = f'"{etag}"'
-    return _answer(name, tuning, _asked_for(request, feed_files()))
+    return _answer(name, tuning, *_read_rules(request, gc))
 
 
 @router.put(
     "/{name}",
     response_model=RuleTuningResponse,
     responses={
-        **to_review(RuleTuningResponse),
+        200: {"headers": _ETAG},
+        202: {**to_review(RuleTuningResponse)[202], "headers": _ETAG},
         409: {
             "description": (
                 "A tuning of the name, in any case, is there or in review (code name_taken), "
                 f"or {UNREADABLE}"
             )
         },
-        422: {"description": "It isn't a Sigma Filter, or tests what no hunt can"},
+        422: {"description": "It isn't a Sigma Filter, tests what no hunt can or is too large"},
         **CONDITIONAL,
     },
     dependencies=[Depends(require_platform_action(_WRITE))],
@@ -205,7 +248,9 @@ def apply_tuning(
         preconditions.check(doc_etag(current))
         if current is None and name.casefold() in {held.casefold() for held in gc.list(TUNINGS)}:
             raise ProblemError(409, f"A tuning already has the name {name!r}", code="name_taken")
-        if dry_run or doc == current:
+        if dry_run:
+            gc.check(TUNINGS, name, doc)
+        if dry_run or doc_etag(doc) == doc_etag(current):
             return "", None
         return "updated" if current else "created", commit(
             request,
@@ -219,8 +264,8 @@ def apply_tuning(
         )
 
     change, outcome = gc.retry_on_conflict(attempt)
-    asked = _asked_for(request, read_feed_files(gc))
-    result = _answer(name, body, asked, dry_run=dry_run)
+    rule_pass = getattr(request.app.state, "rule_pass", None)
+    result = _answer(name, body, *_read_rules(request, gc), dry_run=dry_run, tried_by=rule_pass)
     response.headers["ETag"] = f'"{doc_etag(doc)}"'
     if outcome is None:
         return result
@@ -270,8 +315,7 @@ def remove_tuning(
         )
 
     tuning, outcome = gc.retry_on_conflict(attempt)
-    asked = _asked_for(request, read_feed_files(gc))
-    result = _answer(name, tuning, asked, dry_run=dry_run)
+    result = _answer(name, tuning, *_read_rules(request, gc), dry_run=dry_run)
     if outcome is None:
         return result
     audit_resource_change(

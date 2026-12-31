@@ -17,7 +17,7 @@ import json
 import os
 import threading
 import time
-from collections.abc import Callable, Generator, Hashable, Mapping, Sequence
+from collections.abc import Callable, Generator, Hashable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -40,9 +40,11 @@ from dfe_engine.feeds.change import (
     is_hunt_whole,
     is_rule_whole,
     is_version_whole,
+    tuning_refusals,
     work_out,
 )
 from dfe_engine.feeds.lease import Held, Lease, LeaseLostError
+from dfe_engine.feeds.models import CatalogueItem
 from dfe_engine.feeds.store import (
     CATALOGUE,
     CHOICES,
@@ -51,6 +53,7 @@ from dfe_engine.feeds.store import (
     HUNTS,
     RULES,
     TUNINGS,
+    FeedFiles,
     listed,
     take_feed_files,
 )
@@ -413,6 +416,16 @@ class RulePass:
         with _stops_if_unreadable(deps.crud):
             blocked = _blocked_sources(deps.crud, sources.views)
         return {**blocked, **sources.blocked, **sources.left_out}
+
+    def tuning_refusals(
+        self, files: FeedFiles, tuning: str, rules: Iterable[tuple[str, CatalogueItem, str]]
+    ) -> list[dict[str, str]]:
+        """:func:`tuning_refusals` over the sources there are, or PassStoppedError."""
+        deps = self._deps()
+        sources = {name: SourceIn(v, frozenset()) for name, v in deps.sources().views.items()}
+        inputs = Inputs(feeds=files.feeds, tunings=files.tunings, sources=sources)
+        types = {name: held.for_pass() for name, held in deps.types.items()}
+        return list(tuning_refusals(inputs, types, tuning, rules))
 
     def _run(self, deps: PassDeps, held: Held) -> PassResult:
         with _stops_if_unreadable(deps.crud):

@@ -38874,10 +38874,26 @@
                   "$ref": "#/components/schemas/RuleTuningResponse"
                 }
               }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The tag of the tuning as sent"
+              }
             }
           },
           "202": {
             "description": "Sent to a review branch, named in the body",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The tag of the tuning as sent"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -38927,7 +38943,7 @@
             }
           },
           "422": {
-            "description": "It isn't a Sigma Filter, or tests what no hunt can",
+            "description": "It isn't a Sigma Filter, tests what no hunt can or is too large",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -58844,7 +58860,7 @@
             "additionalProperties": true,
             "type": "object",
             "title": "Filter",
-            "description": "`rules`, which is `any` or a list of rule ids or names, the selections, and the `condition` an event must also meet to match, such as `not selection`"
+            "description": "`rules`, which is `any` or a list of rule ids, names or titles, the selections, and the `condition` an event must also meet to match, such as `not selection`"
           }
         },
         "additionalProperties": true,
@@ -58909,10 +58925,18 @@
             "title": "Touches Total",
             "description": "How many rules it applies to"
           },
+          "unreachable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Unreachable",
+            "description": "Files that can't be read, which can hide more rules"
+          },
           "detail": {
             "type": "string",
             "title": "Detail",
-            "description": "Says so where it touches no rule",
+            "description": "Why touches is empty, or left_out isn't known",
             "default": ""
           },
           "dry_run": {
@@ -65695,6 +65719,14 @@
           "title": {
             "type": "string",
             "title": "Title"
+          },
+          "left_out": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Left Out",
+            "description": "Why its rule can't take the tuning, by source. Only a PUT works it out"
           }
         },
         "type": "object",

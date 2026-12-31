@@ -239,11 +239,13 @@ class FeedRule:
         feed: The feed.
         item: The id of the item it was written from.
         title: What a person knows it by.
+        text: The item's text that it runs.
     """
 
     feed: str
     item: str
     title: str
+    text: str
 
 
 def _feed_rule(_name: str, doc: dict) -> FeedRule | None:
@@ -251,7 +253,9 @@ def _feed_rule(_name: str, doc: dict) -> FeedRule | None:
     if origin is None:
         return None
     item = str(origin["item"])
-    return FeedRule(origin["feed"], item, str(doc.get("name") or item))
+    return FeedRule(
+        origin["feed"], item, str(doc.get("name") or item), str(origin.get("text") or "")
+    )
 
 
 def _run_by(name: str, hunt: dict) -> frozenset[str]:
@@ -267,6 +271,13 @@ def _run_by(name: str, hunt: dict) -> frozenset[str]:
         if set(orgs.listed) - orgs.held:
             running.add(entry["rule_name"])
     return frozenset(running)
+
+
+def take_feed_rules(crud: GitCrud) -> Callable[[], list[FeedRule]]:
+    """Copy the rules now, and return what gives those the engine wrote from a feed."""
+    with crud.reading():
+        rules = crud.taken(RULES, listed(crud, RULES), _feed_rule)
+    return lambda: [rule for rule in rules().values() if isinstance(rule, FeedRule)]
 
 
 def take_running_rules(crud: GitCrud, feed: str) -> Callable[[], dict[str, FeedRule]]:

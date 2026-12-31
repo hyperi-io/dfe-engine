@@ -324,22 +324,19 @@ class GitCrud:
         return path.is_symlink() or path.is_file()
 
     def check(self, cls_name: str, name: str, doc: dict) -> None:
-        """Run the class's own ``check`` on a doc about to be written, where it names one.
+        """Run every check a write makes on a doc, without writing it.
 
-        Every write runs it, so a caller that builds a doc before committing it can
-        ask first and refuse in its own terms.
+        A caller that builds a doc before committing it can ask first and refuse in its
+        own terms.
 
         Raises:
-            Exception: Whatever the class's check raises for a doc its reader refuses.
+            Exception: Whatever a write raises for a doc it refuses.
         """
         cls = self._cls(cls_name)
-        if cls.check is not None:
-            cls.check(name, doc)
-        if cls.repo_check is not None:
-            cls.repo_check(self, name, doc)
+        rel = self._rel(cls, name)
+        text = self._yaml(cls, name, rel, doc)
         if cls.publish_check is not None:
-            rel = self._rel(cls, name)
-            cls.publish_check(self, {rel: yaml_dump_string(doc, target=f"deploy-repo:{rel}")}, [])
+            cls.publish_check(self, {rel: text}, [])
 
     def check_delete(self, cls_name: str, name: str) -> None:
         """Run what a delete would be judged by, as :meth:`check` does for a write."""
