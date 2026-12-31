@@ -22,17 +22,20 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StringConstraints,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
+from dfe_engine.feeds.types import Tuning, refuse_deep
 from dfe_engine.gitcrud.commit_policy import NAME_MAX
+from dfe_engine.gitcrud.models import MAX_TUNING_BYTES
 from dfe_engine.hunts.schedule import duration_to_seconds
 from dfe_engine.names import FeedName
 from dfe_engine.orgs.models import ORG_NAME_PATTERN
-from dfe_engine.sigma.tuning import read_filter
+from dfe_engine.sigma.tuning import HeldFilter, read_filter
 
 SECRET_PREFIX = "feeds/"  # noqa: S105, RUF100 - a path prefix in the secret store
 """Where a feed's secret sits, so a feed can't send another of the engine's secrets away."""
@@ -238,15 +241,25 @@ class RuleTuning(_Doc):
         )
     )
 
+    _text: str = PrivateAttr()
+    _held: HeldFilter = PrivateAttr()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _bounded(cls, data: Any) -> Any:
+        refuse_deep(data, most_text=MAX_TUNING_BYTES)
+        return data
+
     @model_validator(mode="after")
     def _a_sigma_filter(self) -> Self:
-        read_filter(self.text)
+        doc = self.to_doc()
+        self._held = read_filter(doc)
+        self._text = json.dumps(doc, sort_keys=True)
         return self
 
-    @property
-    def text(self) -> str:
-        """The filter as JSON, the same for the same filter."""
-        return json.dumps(self.to_doc(), sort_keys=True)
+    def named(self, name: str) -> Tuning:
+        """Return the tuning as a feed type takes it, under the name of its file."""
+        return Tuning(name, self._text, self._held)
 
 
 class OrgChoice(_Doc):

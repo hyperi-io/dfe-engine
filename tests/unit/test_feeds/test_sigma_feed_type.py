@@ -7,12 +7,15 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Sigma rules as feed items, over the shipped field maps."""
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, override
 
 import pytest
 import yaml
 from pydantic import ValidationError
+from sigma.filters import SigmaFilter
+from sigma.rule import SigmaRule
 
 from dfe_engine.feeds.models import RuleTuning
 from dfe_engine.feeds.types import (
@@ -26,7 +29,7 @@ from dfe_engine.feeds.types import (
 )
 from dfe_engine.fieldmap.models import LogSources, Renames, Values
 from dfe_engine.fieldmap.registry import FieldMapRegistry
-from dfe_engine.sigma import feed_type
+from dfe_engine.sigma import convert, feed_type
 from dfe_engine.sigma.feed_type import SigmaFeedType
 from dfe_engine.source.models import SourceWriteRequest, source_from_write
 
@@ -378,7 +381,7 @@ def test_a_copy_for_one_pass_parses_each_rule_and_resolves_each_source_once(sigm
 
 
 _ID = "5af54681-df95-4c26-854f-2565e13cfab0"
-_NAMED = f"name: hit_seen\n{_rule()}"
+_NAMED = f'name: "hit\\x5fseen"\n{_rule()}'
 
 
 def _tuning(rules: Any, product: str = "windows", on: str = "EventKind") -> Tuning:
@@ -387,7 +390,7 @@ def _tuning(rules: Any, product: str = "windows", on: str = "EventKind") -> Tuni
         "logsource": {"product": product},
         "filter": {"rules": rules, "selection": {on: "backup"}, "condition": "not selection"},
     }
-    return Tuning("backup", RuleTuning.model_validate(doc).text)
+    return RuleTuning.model_validate(doc).named("backup")
 
 
 @pytest.mark.parametrize(
@@ -398,6 +401,8 @@ def _tuning(rules: Any, product: str = "windows", on: str = "EventKind") -> Tuni
         pytest.param(_tuning(["another", _ID]), True, id="among_several"),
         pytest.param(_tuning(["hit_seen"]), True, id="its_name"),
         pytest.param(_tuning(["hit"]), False, id="part_of_its_name"),
+        pytest.param(_tuning(["A hit"]), True, id="its_title"),
+        pytest.param(_tuning(["EventKind"]), False, id="another_word_of_its_text"),
         pytest.param(_tuning("Any"), True, id="any"),
         pytest.param(_tuning("any", "linux"), False, id="any_of_another_log_source"),
         pytest.param(_tuning([_ID], "linux"), False, id="its_id_with_another_log_source"),
@@ -405,7 +410,8 @@ def _tuning(rules: Any, product: str = "windows", on: str = "EventKind") -> Tuni
     ],
 )
 def test_a_tuning_touches_the_rules_its_filter_names(sigma, tuning: Tuning, touches: bool):
-    item = Item(id=_ID, body=_NAMED, labels={"product": "windows", "level": "high"})
+    [read] = sigma.parse("hit.yml", _NAMED)
+    item = replace(read, id=_ID)
 
     assert sigma.touches(tuning, item) is touches
 
@@ -415,6 +421,17 @@ def test_a_tuning_touches_the_rules_its_filter_names(sigma, tuning: Tuning, touc
     [
         pytest.param({"rules": []}, "filter.rules is empty", id="no_rules"),
         pytest.param({"rules": [0]}, "as text", id="a_rule_by_position"),
+        pytest.param({"rules": " "}, "as text", id="a_blank_rule"),
+        pytest.param({"rules": ["one", ""]}, "as text", id="a_blank_rule_among_others"),
+        pytest.param({"condition": "not " * 120 + "selection"}, "nests deeper", id="deep"),
+        pytest.param({"condition": "not " * 9000 + "selection"}, "nests deeper", id="very_deep"),
+        pytest.param({"selection": {"User": "x" * 70_000}}, "65536 characters", id="long"),
+        pytest.param(
+            {"selection": {"User": "x" * 9000}, "condition": "selection" + " or selection" * 40},
+            "tests over",
+            id="a_long_value_named_often",
+        ),
+        pytest.param({"selection": {"User|re": "(?!a)b"}}, "Regular expression", id="regex"),
         pytest.param({"rules": None}, "rules", id="rules_not_said"),
         pytest.param({"condition": "not other"}, "other", id="no_such_selection"),
         pytest.param({"condition": ["selection"]}, "condition", id="two_conditions"),
@@ -430,15 +447,54 @@ def test_what_is_no_sigma_filter_is_refused(changes: dict[str, Any], says: str):
         RuleTuning.model_validate(doc | {"filter": held | changes})
 
 
+@pytest.mark.parametrize(
+    "log_source", [{"product": " "}, {"product": "windows", "service": ""}, {"definition": "x"}, {}]
+)
+def test_a_tuning_whose_log_source_names_nothing_is_refused(log_source: dict[str, str]):
+    held = {"rules": "any", "selection": {"User": None}, "condition": "not selection"}
+
+    with pytest.raises(ValidationError, match="logsource must name"):
+        RuleTuning.model_validate({"title": "t", "logsource": log_source, "filter": held})
+
+
+def test_a_pass_reads_a_tuning_once_for_all_the_rules_it_touches(sigma, monkeypatch):
+    reads: list[str] = []
+    parse, work_out = SigmaFilter.from_dict, convert.rule_condition
+
+    def parsed(doc: dict[str, Any]) -> SigmaFilter:
+        reads.append("parsed")
+        return parse(doc)
+
+    def worked_out(rule: SigmaRule, *args: Any) -> Any:
+        reads.append(rule.title)
+        return work_out(rule, *args)
+
+    monkeypatch.setattr(SigmaFilter, "from_dict", parsed)
+    monkeypatch.setattr(convert, "rule_condition", worked_out)
+    tuning, view = _tuning([_ID, *(f"other{n}" for n in range(500))]), _view("windows")
+    held = sigma.for_pass()
+
+    for n in range(50):
+        body = _rule().replace("A hit", f"Hit {n}")
+        assert held.touches(tuning, Item(id=_ID, body=body, labels={"product": "windows"}))
+        assert isinstance(held.bind(body, (tuning,), view), Bound)
+
+    assert reads.count("parsed") == 1
+    assert reads.count("Not the backup account") == 1
+
+
 def test_a_tuning_is_part_of_the_condition_and_a_field_the_source_lacks_is_named(sigma):
     view = _view("windows", "_org_id winlog.event_data.EventKind")
     plain = sigma.bind(_rule(), (), view)
     tuned = sigma.bind(_rule(), (_tuning("any"),), view)
     lacking = sigma.bind(_rule(), (_tuning("any", on="TargetUserName"),), view)
 
-    assert plain.where_clause in tuned.where_clause
+    assert f"{plain.where_clause} AND NOT" in tuned.where_clause.replace("(NOT", "NOT")
     assert "backup" in tuned.where_clause
     assert plain.block != tuned.block
+    wide = _view("windows", "_org_id winlog.event_data.EventKind process.executable")
+    on_another = sigma.bind(_rule(), (_tuning("any", on="Image"),), wide)
+    assert on_another.columns - plain.columns == {"process.executable"}
     assert isinstance(lacking, Waiting)
     assert "the rule tuning 'backup' tests" in lacking.reason
     assert "TargetUserName" in lacking.reason
@@ -454,7 +510,12 @@ def test_the_example_in_the_docs_binds(sigma):
 
     rule = _rule().replace("product: windows", "{product: windows, category: process_creation}")
     rule = rule.replace("logsource:\n    {", "logsource: {").replace("EventKind", "Image")
-    bound = sigma.bind(rule, (Tuning("backup", tuning.text),), _view("windows"))
+    [named] = tuning.filter["rules"]
+    [other] = sigma.parse("other.yml", rule)
+    [item] = sigma.parse("hit.yml", rule.replace(other.id, named))
+    held = tuning.named("backup")
+    assert (sigma.touches(held, item), sigma.touches(held, other)) == (True, False)
+    bound = sigma.bind(item.body, (held,), _view("windows"))
 
     assert isinstance(bound, Bound), bound
     assert "= 'corp'" in bound.where_clause

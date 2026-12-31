@@ -12,7 +12,6 @@ An item is one rule, its text as upstream wrote it. A group matches on the rule'
 """
 
 import copy
-import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Self
@@ -39,12 +38,14 @@ from dfe_engine.sigma.convert import (
     NoReadableFieldError,
     TuningFieldError,
     convert_detection_to_where,
+    tuning_condition,
 )
 from dfe_engine.sigma.log_source import UnboundLogSourceError
 from dfe_engine.sigma.naming import UnknownMappingError, lower_logsource
+from dfe_engine.sigma.nodes import Node
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import rule_fields, serves
-from dfe_engine.sigma.tuning import read_filter
+from dfe_engine.sigma.tuning import rule_id
 from dfe_engine.source.models import Source
 
 SIGMA = "sigma"
@@ -83,11 +84,12 @@ class SigmaFeedType:
         self._resolved: dict[tuple[str, str], RuleFields] | None = None
         self._read: dict[str, _Read] | None = None
         self._models: dict[str, Source] | None = None
+        self._tuned: dict[Any, Node | TuningFieldError] | None = None
 
     def for_pass(self) -> Self:
         """Return a copy that parses each rule and resolves each source once."""
         held = copy.copy(self)
-        held._resolved, held._read, held._models = {}, {}, {}
+        held._resolved, held._read, held._models, held._tuned = {}, {}, {}, {}
         return held
 
     def parse(self, path: str, text: str) -> list[Item]:
@@ -111,20 +113,7 @@ class SigmaFeedType:
 
     def touches(self, tuning: Tuning, item: Item) -> bool:
         """Return whether the filter's log source and rules take in this rule."""
-        held = read_filter(tuning.text)
-        for label in ("product", "category", "service"):
-            wanted = _lowered(getattr(held.logsource, label))
-            if wanted and item.labels.get(label) != wanted:
-                return False
-        if isinstance(held.filter.rules, str):
-            return True
-        named = {reference.reference for reference in held.filter.rules}
-        if item.id in {_rule_id(name) for name in named}:
-            return True
-        # Parsing every rule of a feed for its name is slow, and few filters name one.
-        if not any(name in item.body for name in named):
-            return False
-        return self._load(item.body).get("name") in named
+        return tuning.held.touches(item)
 
     def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
         """Bind one rule to *source*, with each filter's condition joined to its own."""
@@ -147,8 +136,8 @@ class SigmaFeedType:
             return Waiting("the field maps aren't loaded")
         try:
             fields = self._fields(model, source, field_maps, standard)
-            filters = {tuning.name: read_filter(tuning.text) for tuning in tunings}
-            converted = convert_detection_to_where(rule, fields, filters)
+            passed = [self._passes(tuning, logsource, source, fields) for tuning in tunings]
+            converted = convert_detection_to_where(rule, fields, passed)
         except TuningFieldError as exc:
             return Waiting(f"{source.name}: {exc}")
         except (
@@ -157,15 +146,31 @@ class SigmaFeedType:
             UnknownMappingError,
             FieldMapError,
         ) as exc:
-            return Waiting(f"{source.name}: {_with_requirement(exc, rule)}{_tuned_by(tunings)}")
+            return Waiting(f"{source.name}: {_with_requirement(exc, rule)}")
         except (SigmaError, ValueError) as exc:
-            return Rejected(_with_requirement(exc, rule) + _tuned_by(tunings))
+            return Rejected(_with_requirement(exc, rule))
         return Bound(
             converted.bound_condition,
             converted.where,
             fields.columns_behind(field["text"] for field in converted.bound_condition["fields"]),
             tuple(converted.missing),
         )
+
+    def _passes(
+        self, tuning: Tuning, logsource: SigmaLogSource, source: SourceView, fields: RuleFields
+    ) -> Node:
+        """:func:`tuning_condition` on *source*, kept where this copy is for one pass."""
+        kept = {} if self._tuned is None else self._tuned
+        key = (tuning, source.name, logsource.product, logsource.category, logsource.service)
+        if (found := kept.get(key)) is None:
+            try:
+                found = tuning_condition(tuning.name, tuning.held.parsed, logsource, fields)
+            except TuningFieldError as exc:
+                found = exc
+            kept[key] = found
+        if isinstance(found, TuningFieldError):
+            raise found.with_traceback(None)
+        return found
 
     def _read_once(self, body: str) -> _Read:
         """:meth:`_parsed` of *body*, kept where this copy is for one pass."""
@@ -211,11 +216,6 @@ class SigmaFeedType:
                 default_standard=standard,
             )
         return found
-
-
-def _tuned_by(tunings: Sequence[Tuning]) -> str:
-    names = ", ".join(tuning.name for tuning in tunings)
-    return f" (with the rule tunings {names})" if names else ""
 
 
 def _with_requirement(error: Exception, rule: Mapping[str, Any]) -> str:
@@ -294,15 +294,6 @@ def _merged(docs: Sequence[dict[str, Any]]) -> Iterator[dict[str, Any]]:
             yield previous
 
 
-def _rule_id(value: Any) -> str:
-    """A rule's id in the one spelling of a UUID, so two spellings of it are one rule."""
-    text = str(value or "")
-    try:
-        return str(uuid.UUID(text))
-    except ValueError:
-        return text
-
-
 def _written(doc: Mapping[str, Any]) -> str:
     return yaml.safe_dump(dict(doc), sort_keys=False, allow_unicode=True)
 
@@ -324,9 +315,12 @@ def _item(rule: Mapping[str, Any], body: str) -> Item:
         labels["level"] = level
     if status:
         labels["status"] = status
+    # A Sigma Filter may name a rule by it.
+    if isinstance(name := rule.get("name"), str) and name.strip():
+        labels["name"] = name
     tags = rule.get("tags")
     return Item(
-        id=_rule_id(rule.get("id")),
+        id=rule_id(rule.get("id")),
         body=body,
         title=str(rule.get("title") or ""),
         level=_SEVERITIES.get(level, ""),

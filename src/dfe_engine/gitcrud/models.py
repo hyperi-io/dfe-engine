@@ -20,6 +20,9 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+MAX_TUNING_BYTES = 64 * 1024
+"""The most a rule tuning's file may hold."""
+
 
 class Layout(StrEnum):
     """How one resource of a class is laid out in the repo."""
@@ -61,6 +64,8 @@ class ResourceClass:
                 the class, and raises to refuse a doc its reader would refuse.
     repo_check  opt-in: as ``check``, with the deploy repo being written first, for
                 a refusal that reads the resource's siblings.
+    max_bytes   opt-in: the most a file may hold, checked before it is parsed and
+                before one is written.
     publish_check  opt-in: called with the deploy repo, the files a write puts and the
                 paths it removes, under the writer lock on the tree the write goes onto,
                 and raises to refuse it.
@@ -72,6 +77,7 @@ class ResourceClass:
     suffix: str = ".yaml"
     versioned: bool = False
     layout: Layout = Layout.FILE
+    max_bytes: int | None = None
     manifest: str = "manifest.yaml"
     nested: bool = False
     check: Callable[[str, dict], None] | None = field(default=None, compare=False)

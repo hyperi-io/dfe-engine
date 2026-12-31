@@ -74,13 +74,16 @@ MAX_TEXT = 4 * 1024**2
 """The most characters of values and keys a file's data may hold, counted the same way."""
 
 
-def refuse_deep(data: Any, seen: int = 0, text: int = 0) -> tuple[int, int]:
-    """Refuse parsed data past :data:`MAX_NESTING`, :data:`MAX_NODES` or :data:`MAX_TEXT`.
+def refuse_deep(
+    data: Any, seen: int = 0, text: int = 0, *, most_text: int = MAX_TEXT
+) -> tuple[int, int]:
+    """Refuse parsed data past :data:`MAX_NESTING`, :data:`MAX_NODES` or *most_text*.
 
     Args:
         data: What was parsed.
         seen: The values counted before it.
         text: The characters counted before it.
+        most_text: The most characters of values and keys it may hold.
 
     Returns:
         Both counts with *data* added.
@@ -104,8 +107,8 @@ def refuse_deep(data: Any, seen: int = 0, text: int = 0) -> tuple[int, int]:
             text += len(node if isinstance(node, str) else str(node))
             children = ()
         # One long string referred to often is small to read and vast to write out.
-        if text > MAX_TEXT:
-            raise UnreadableFileError(f"it holds over {MAX_TEXT} characters")
+        if text > most_text:
+            raise UnreadableFileError(f"it holds over {most_text} characters")
         if children and depth > MAX_NESTING:
             raise UnreadableFileError(f"it nests deeper than {MAX_NESTING}")
         stack.extend((child, depth + 1) for child in children)
@@ -174,10 +177,12 @@ class Tuning:
     Attributes:
         name: The name of its file.
         text: Its Sigma Filter, as JSON.
+        held: What was parsed of the text, which the type reads.
     """
 
     name: str
     text: str
+    held: Any = field(default=None, compare=False, repr=False)
 
 
 class FeedType(Protocol):

@@ -194,7 +194,7 @@ def is_rule_whole(doc: Mapping[str, Any]) -> bool:
         and all(
             isinstance(names := origin.get(key, []), list)
             and all(isinstance(name, str) for name in names)
-            for key in ("columns", "tunings")
+            for key in ("columns", "tunings", "tuning_columns")
         )
         and _is_condition(doc.get("bound_condition"))
     )
@@ -406,7 +406,7 @@ def is_wanted(item: CatalogueItem, choice: RuleChoice | None) -> bool:
 
 def named_tunings(tunings: Mapping[str, RuleTuning]) -> tuple[Tuning, ...]:
     """The tunings as a feed type takes them, in the order a condition joins them."""
-    return tuple(Tuning(name, held.text) for name, held in sorted(tunings.items()))
+    return tuple(held.named(name) for name, held in sorted(tunings.items()))
 
 
 def text_of(item: CatalogueItem, choice: RuleChoice | None) -> str:
@@ -422,8 +422,36 @@ def touching(
         return ()
     # An edit may change the log source, but the item keeps the id a tuning names.
     labels = item.labels if text == item.body else feed_type.describe(text).labels
-    held = Item(id=item.id, body=text, labels=labels)
+    held = Item(id=item.id, body=text, title=item.title, labels=labels)
     return tuple(tuning for tuning in tunings if feed_type.touches(tuning, held))
+
+
+def _kept(tried: Mapping[str, _Org]) -> dict[str, _Org]:
+    """The orgs that run a rule or stopped it, without the counts that held any."""
+    return {
+        org: _Org(held={"stopped": True}) if state.held else state
+        for org, state in tried.items()
+        if not state.held or state.held.get("stopped")
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _Fit:
+    """A text bound to a source with each tuning that binds there.
+
+    Attributes:
+        text: What was bound.
+        binding: Its condition, with the applied tunings in it.
+        applied: The names of those tunings.
+        left_out: Why each other tuning isn't in it.
+        tuning_columns: The columns only the tunings read.
+    """
+
+    text: str
+    binding: Bound
+    applied: tuple[str, ...]
+    left_out: Mapping[str, str]
+    tuning_columns: frozenset[str]
 
 
 @dataclass(slots=True)
@@ -500,19 +528,43 @@ class _Work:
                 found.add((origin["source"], origin["feed"], origin["item"]))
         return sorted(found)
 
-    def bind(self, feed: str, item: CatalogueItem, source: SourceIn) -> Bound | Waiting | Rejected:
+    def bind(
+        self, feed: str, text: str, tunings: Sequence[Tuning], source: SourceIn
+    ) -> Bound | Waiting | Rejected:
         feed_type = self.types.get(self.inputs.feeds[feed].type)
         if feed_type is None:
             return Waiting(f"this engine reads no feed type {self.inputs.feeds[feed].type!r}")
-        text = text_of(item, self.inputs.choices.get((feed, item.id)))
         try:
-            return feed_type.bind(text, self.touching(feed, item, text), source.view)
+            return feed_type.bind(text, tunings, source.view)
         except Exception as exc:  # one item's text never stops the others
             return Rejected(f"the feed type can't read it: {type(exc).__name__}")
 
-    def touching(self, feed: str, item: CatalogueItem, text: str) -> tuple[Tuning, ...]:
-        """The tunings of *item* as *text*."""
-        return touching(self.types[self.inputs.feeds[feed].type], self.tunings, item, text)
+    def fit(
+        self, feed: str, item: CatalogueItem, text: str, source: SourceIn
+    ) -> _Fit | Waiting | Rejected:
+        """*text* bound to *source* with each of its tunings that binds there."""
+        alone = self.bind(feed, text, (), source)
+        if not isinstance(alone, Bound):
+            return alone
+        try:
+            feed_type = self.types[self.inputs.feeds[feed].type]
+            tunings = touching(feed_type, self.tunings, item, text)
+        except Exception as exc:  # one item's text never stops the others
+            return Rejected(f"the feed type can't read it: {type(exc).__name__}")
+        binding, applied, left_out = alone, tunings, {}
+        whole = self.bind(feed, text, tunings, source) if tunings else alone
+        if isinstance(whole, Bound):
+            binding = whole
+        else:
+            applied = ()
+            for tuning in tunings:
+                tuned = self.bind(feed, text, (*applied, tuning), source)
+                if isinstance(tuned, Bound):
+                    binding, applied = tuned, (*applied, tuning)
+                else:
+                    left_out[tuning.name] = tuned.reason
+        names = tuple(tuning.name for tuning in applied)
+        return _Fit(text, binding, names, left_out, binding.columns - alone.columns)
 
     def limits(self, source: str, feed: str, item: CatalogueItem) -> Limits:
         """What *item* may match on *source*."""
@@ -534,15 +586,27 @@ class _Work:
         """The rule *item* makes on *source* from here on, or None where it makes none."""
         existing = self.outputs.rules.get(name)
         asked = self.asked(feed, item)
-        binding = self.bind(feed, item, source)
+        text = text_of(item, self.inputs.choices.get((feed, item.id)))
+        fit = self.fit(feed, item, text, source)
+        binding = fit.binding if isinstance(fit, _Fit) else fit
         trial = self.inputs.feeds[feed].trial
         limits = self.limits(source.view.name, feed, item)
+        if isinstance(fit, _Fit):
+            does = "waits for" if existing is None else "goes on without"
+            for tuning, why in fit.left_out.items():
+                detail = f"the rule {does} the rule tuning {tuning!r}: {why}"
+                self.decide("waiting", feed, item.id, source=source.view.name, detail=detail)
 
-        gone = existing is not None and not set(_origin_columns(existing)) <= source.view.columns
+        origin = (feed_origin(existing) if existing else None) or {}
+        lost = set(origin.get("columns", [])) - source.view.columns
+        untuned = None
+        if lost and lost <= set(origin.get("tuning_columns", [])):
+            untuned = self.fit(feed, item, str(origin.get("text")), source)
+        gone = bool(lost) and not isinstance(untuned, _Fit)
         if existing is None or gone:
-            if not isinstance(binding, Bound):
+            if not isinstance(fit, _Fit) or (existing is None and fit.left_out):
                 return None, binding
-            doc = self.document(name, source, feed, item, binding)
+            doc = self.document(name, source, feed, item, fit)
             tried: dict[str, _Org] = {}
         else:
             doc = dict(existing)
@@ -550,19 +614,20 @@ class _Work:
         _apply_limits(tried, asked, limits, self.inputs.today)
 
         if existing is not None and not gone:
-            if not isinstance(binding, Bound):
+            if isinstance(untuned, _Fit):
+                # Its condition reads a column that isn't there, so no trial comes first.
+                doc, tried = self.document(name, source, feed, item, untuned), _kept(tried)
+            elif not isinstance(binding, Bound) or version_of(binding.block) != version_of(
+                doc["bound_condition"]
+            ):
+                doc, tried = self.narrowed(name, source, feed, item, doc, tried)
+            if not isinstance(fit, _Fit):
                 doc.pop("next", None)
-                self.decide(
-                    "waiting", feed, item.id, source=source.view.name, detail=binding.reason
-                )
+                self.decide("waiting", feed, item.id, source=source.view.name, detail=fit.reason)
+            elif version_of(fit.binding.block) == version_of(doc["bound_condition"]):
+                doc = self.document(name, source, feed, item, fit)
             else:
-                version = version_of(binding.block)
-                if version != version_of(doc["bound_condition"]):
-                    doc, tried = self.narrowed(name, source, feed, item, doc, tried)
-                if version == version_of(doc["bound_condition"]):
-                    doc = self.document(name, source, feed, item, binding)
-                else:
-                    doc, tried = self.newer(name, source, feed, item, binding, doc, tried, limits)
+                doc, tried = self.newer(name, source, feed, item, fit, doc, tried, limits)
 
         for org, tenants in asked.items():
             if org in tried:
@@ -593,31 +658,21 @@ class _Work:
         """The running version with the tunings added since, which only take matches away.
 
         An org held on it is untried again. One where a tuning it had was changed or
-        removed is returned as it is.
+        removed, or that a person edited, is returned as it is.
         """
         origin = feed_origin(doc) or {}
         text, had = origin.get("text"), set(origin.get("tunings", []))
         if not isinstance(text, str):
             return doc, tried
-        feed_type = self.types[self.inputs.feeds[feed].type]
-        try:
-            now = self.touching(feed, item, text)
-            if not had < {tuning.name for tuning in now}:
-                return doc, tried
-            before = feed_type.bind(text, [t for t in now if t.name in had], source.view)
-            binding = feed_type.bind(text, now, source.view)
-        except Exception:  # an old text the type no longer reads runs as it is
+        fit = self.fit(feed, item, text, source)
+        if not isinstance(fit, _Fit) or not had < set(fit.applied):
             return doc, tried
-        if (
-            not isinstance(before, Bound)
-            or not isinstance(binding, Bound)
-            or version_of(before.block) != version_of(doc["bound_condition"])
+        before = self.bind(feed, text, [t for t in self.tunings if t.name in had], source)
+        if not isinstance(before, Bound) or _hashed([before.block, before.where_clause]) != _hashed(
+            [doc["bound_condition"], doc.get("where_clause")]
         ):
             return doc, tried
-        kept = {
-            org: state for org, state in tried.items() if not state.held or "stopped" in state.held
-        }
-        return self.document(name, source, feed, item, binding, text), kept
+        return self.document(name, source, feed, item, fit), _kept(tried)
 
     def newer(
         self,
@@ -625,12 +680,13 @@ class _Work:
         source: SourceIn,
         feed: str,
         item: CatalogueItem,
-        binding: Bound,
+        fit: _Fit,
         doc: dict[str, Any],
         tried: dict[str, _Org],
         limits: Limits,
     ) -> tuple[dict[str, Any], dict[str, _Org]]:
         """Let another version in where no org gets noisier than it accepts, else keep it waiting."""
+        binding = fit.binding
         version = version_of(binding.block)
         waiting = doc.get("next")
         if waiting is not None and version_of(waiting["bound_condition"]) != version:
@@ -646,7 +702,7 @@ class _Work:
                 if state.held and state.held.get("stopped")
             }
             kept |= {org: limits.running(counts.get(org, 0), org) for org in running}
-            return self.document(name, source, feed, item, binding), kept
+            return self.document(name, source, feed, item, fit), kept
 
         if not running:
             return replaced({})
@@ -689,18 +745,11 @@ class _Work:
         return doc, tried
 
     def document(
-        self,
-        name: str,
-        source: SourceIn,
-        feed: str,
-        item: CatalogueItem,
-        binding: Bound,
-        text: str | None = None,
+        self, name: str, source: SourceIn, feed: str, item: CatalogueItem, fit: _Fit
     ) -> dict[str, Any]:
-        """The rule file of *item* as *binding* reads it, from *text* where not its own."""
-        if text is None:
-            text = text_of(item, self.inputs.choices.get((feed, item.id)))
-        tunings = [tuning.name for tuning in self.touching(feed, item, text)]
+        """The rule file of *item* as *fit* reads it."""
+        text, binding = fit.text, fit.binding
+        tuned = {"tunings": list(fit.applied), "tuning_columns": sorted(fit.tuning_columns)}
         # A catalogue file committed by hand may disagree with its own body.
         said = self.types[self.inputs.feeds[feed].type].describe(text)
         created = self.outputs.rules.get(name, {}).get("created_at")
@@ -725,15 +774,10 @@ class _Work:
                 "tags": list(said.tags),
                 "columns": sorted(binding.columns),
                 "missing": list(binding.missing),
-                **({"tunings": tunings} if tunings else {}),
+                **(tuned if fit.applied else {}),
             },
             "created_at": created,
         }
-
-
-def _origin_columns(doc: Mapping[str, Any]) -> list[str]:
-    origin = feed_origin(doc)
-    return list(origin.get("columns", [])) if origin else []
 
 
 def _list_name(at: int) -> str:

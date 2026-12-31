@@ -14,6 +14,7 @@ of the same test.
 
 import json
 from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import replace
 from datetime import date
 from typing import Any, override
 
@@ -66,8 +67,7 @@ class MadeUpType(FeedType):
 
     @override
     def touches(self, tuning: Tuning, item: Item) -> bool:
-        rules = json.loads(tuning.text)["filter"]["rules"]
-        return rules == "any" or item.id in rules
+        return tuning.held.touches(replace(item, labels={"product": "windows"} | dict(item.labels)))
 
     @override
     def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
@@ -78,17 +78,18 @@ class MadeUpType(FeedType):
         reads = [str(column) for column in entry.get("reads", ())]
         if missing := sorted(set(reads) - source.columns):
             return Waiting(f"{source.name} has no column {', '.join(missing)}")
-        wants = str(entry.get("wants", ""))
+        wants, tested = str(entry.get("wants", "")), set()
         for tuning in tunings:
             [(column, value)] = json.loads(tuning.text)["filter"]["selection"].items()
             if column not in source.columns:
                 return Waiting(f"the rule tuning {tuning.name!r} tests {column}")
-            wants += f" not {value}"
+            tested.add(str(column))
+            wants += f" not {value}" if column in reads else f" not {column} {value}"
         where = str(entry.get("sql") or " AND ".join(f"{column} = '{wants}'" for column in reads))
         return Bound(
             block={"form": NAME, "reads": reads, "wants": wants, "digest": where},
             where_clause=where,
-            columns=frozenset(reads),
+            columns=frozenset(reads) | tested,
             missing=tuple(entry.get("missing", ())),
         )
 
@@ -116,6 +117,7 @@ class TallyingType(MadeUpType):
         read.append(sorted(source.columns))
         read.append(dict(source.column_types))
         read += [source.definition, self.field_map, self.default_standard, self.setting]
+        read.append([tuning.text for tuning in tunings])
         return Waiting(repr(read))
 
 

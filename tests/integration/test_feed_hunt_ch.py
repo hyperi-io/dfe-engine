@@ -21,7 +21,7 @@ from dfe_engine.feeds.models import RuleTuning
 from dfe_engine.feeds.rule_pass import PassState, Sources
 from dfe_engine.feeds.runner_trials import RunnerTrials
 from dfe_engine.feeds.trial import Condition
-from dfe_engine.feeds.types import Bound, SourceView, Tuning
+from dfe_engine.feeds.types import Bound, SourceView
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.runner import HuntRunner
@@ -202,18 +202,24 @@ def test_an_org_over_the_limit_is_held_and_gets_no_detection(
 
 
 @pytest.mark.parametrize(
-    ("selection", "left_out"),
+    ("selection", "condition", "left_out"),
     [
-        (None, set()),
-        ({"TargetUserName": "svc_backup"}, {"corp_svc", "other_svc"}),
-        ({"User": "CORP\\svc_backup"}, {"corp_svc"}),
-        ({"User|endswith": "\\svc_backup"}, {"corp_svc", "other_svc"}),
-        ({"User|startswith": "corp\\"}, {"corp_svc", "corp_alice"}),
+        (None, "", set()),
+        ({"TargetUserName": "svc_backup"}, "not selection", {"corp_svc", "other_svc"}),
+        ({"User": "CORP\\svc_backup"}, "not selection", {"corp_svc"}),
+        ({"User|endswith": "\\svc_backup"}, "not selection", {"corp_svc", "other_svc"}),
+        ({"User|startswith": "corp\\"}, "not selection", {"corp_svc", "corp_alice"}),
+        ({"User": "CORP\\svc_backup"}, "selection", {"corp_alice", "other_svc", "nobody"}),
     ],
-    ids=["untuned", "a_name", "an_account", "a_name_in_any_domain", "a_domain"],
+    ids=["untuned", "a_name", "an_account", "a_name_in_any_domain", "a_domain", "no_other_account"],
 )
 def test_an_event_a_tuning_names_is_not_matched_and_the_next_one_is(
-    ch_client, hunt_client, dfe_db, selection: dict[str, str] | None, left_out: set[str]
+    ch_client,
+    hunt_client,
+    dfe_db,
+    selection: dict[str, str] | None,
+    condition: str,
+    left_out: set[str],
 ):
     yesterday = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
     yesterday -= timedelta(days=1)
@@ -225,7 +231,9 @@ def test_an_event_a_tuning_names_is_not_matched_and_the_next_one_is(
     }
     for org, (domain, name) in accounts.items():
         user = {"domain": domain, "name": name}
-        _land(ch_client, dfe_db, "hit", org=org, at=at, user=user, TargetUserName=name)
+        # Each account has an event the rule itself doesn't match, so its one match is the other.
+        for kind in ("hit", "other"):
+            _land(ch_client, dfe_db, kind, org=org, at=at, user=user, TargetUserName=name)
     # The event with no account at all is one no tuning here names.
     _land(ch_client, dfe_db, "hit", org="nobody", at=at)
     orgs = {*accounts, "nobody"}
@@ -237,9 +245,9 @@ def test_an_event_a_tuning_names_is_not_matched_and_the_next_one_is(
         doc = {
             "title": "Backup account",
             "logsource": {"product": "windows"},
-            "filter": {"rules": "any", "selection": selection, "condition": "not selection"},
+            "filter": {"rules": "any", "selection": selection, "condition": condition},
         }
-        tunings.append(Tuning("backup", RuleTuning.model_validate(doc).text))
+        tunings.append(RuleTuning.model_validate(doc).named("backup"))
     bound = sigma.bind(_RULE, tunings, view)
     assert isinstance(bound, Bound), bound
 
