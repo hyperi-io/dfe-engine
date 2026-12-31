@@ -702,6 +702,8 @@ def test_an_id_another_engine_added_is_marked_when_an_update_drops_it(
     assert client.post("/api/v1/orgs", json=body, headers=admin_headers).status_code == 201
     # Added between the read the request starts from and its write.
     _before_the_lock(monkeypatch, ra, lambda: rb.update("acme", org_ids=["t-one", "t-added"]))
+    for engine in (client, other):  # Its background pass would finish the mark and remove it.
+        assert engine.app.state.saved_objects_reconcile.close(_JOIN_SECONDS)
 
     resp = client.put(ORG, json={"org_ids": ["t-two"]}, headers=admin_headers)
 
