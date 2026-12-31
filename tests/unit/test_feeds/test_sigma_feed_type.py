@@ -333,13 +333,15 @@ class _Counted(FieldMapRegistry):
 
 
 class _Parsing(SigmaFeedType):
-    """The Sigma type, counting each time a rule's text is parsed."""
+    """The Sigma type, noting each rule text that it or a copy of it parses."""
 
-    loaded = 0
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.loaded: list[str] = []
 
     @override
     def _load(self, body: str) -> Any:
-        type(self).loaded += 1
+        self.loaded.append(body)
         return super()._load(body)
 
 
@@ -353,11 +355,11 @@ def test_a_copy_for_one_pass_parses_each_rule_and_resolves_each_source_once(sigm
     one_pass = held.for_pass()
     bound = [one_pass.bind(*ask) for ask in asks]
 
-    assert (maps.resolved, held.loaded) == (2, 2)
+    assert (maps.resolved, len(held.loaded)) == (2, 2)
     assert bound == [sigma.bind(*ask) for ask in asks]
     assert bound[0] != bound[2]
     assert one_pass.describe(_rule()) == sigma.describe(_rule())
-    assert held.loaded == 2
+    assert len(held.loaded) == 2
     held.for_pass().bind(_rule(), view)
     held.bind(_rule(), view)
-    assert (maps.resolved, held.loaded) == (4, 4)
+    assert (maps.resolved, len(held.loaded)) == (4, 4)
