@@ -836,8 +836,8 @@ class HuntScheduleState(ReviewFields):
 
     mode: ScheduleMode = Field(
         description=(
-            "simple: each hunt fires at a fixed point inside its interval. auto_level: a beta "
-            "that moves those points to spread the load"
+            "simple: each hunt fires at a fixed point inside its interval. auto_level: "
+            "moves those points to spread the load"
         )
     )
     mode_error: str | None = Field(

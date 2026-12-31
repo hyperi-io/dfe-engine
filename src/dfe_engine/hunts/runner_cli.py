@@ -310,11 +310,7 @@ class _Leveller:
             self._seen = mode
             self._metrics.smoothing_enabled(levelling)
             if levelling:
-                logger.warning(
-                    "hunt auto leveller is on: a beta that moves rate-hunt offsets to flatten "
-                    "ClickHouse load",
-                    mode=mode.value,
-                )
+                logger.info("hunts run on the auto leveller", mode=mode.value)
             else:
                 logger.info("hunts run on the simple schedule", mode=mode.value)
             self._publisher.republish(mode)

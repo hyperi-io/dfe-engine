@@ -47945,7 +47945,7 @@
           },
           "mode": {
             "$ref": "#/components/schemas/ScheduleMode",
-            "description": "simple: each hunt fires at a fixed point inside its interval. auto_level: a beta that moves those points to spread the load"
+            "description": "simple: each hunt fires at a fixed point inside its interval. auto_level: moves those points to spread the load"
           },
           "mode_error": {
             "anyOf": [
