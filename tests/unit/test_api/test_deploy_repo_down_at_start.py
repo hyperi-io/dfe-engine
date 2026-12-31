@@ -16,6 +16,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, cast
 
 import pytest
@@ -114,18 +115,25 @@ def _on_master(remote: Path, path: str) -> bool:
         return True
 
 
-def _push_file(remote: Path, work: Path, path: str, content: str) -> None:
-    """Commit *content* at *path* on *remote*'s master, from a clone at *work*."""
-    if work.exists():
-        porcelain.pull(str(work), str(remote), b"refs/heads/master")
-    else:
-        porcelain.clone(str(remote), str(work))
-    target = work / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content, encoding="utf-8")
-    porcelain.add(str(work), paths=[str(target)])
-    porcelain.commit(str(work), message=b"test", author=b"t <t@t>", committer=b"t <t@t>")
-    porcelain.push(str(work), str(remote), b"refs/heads/master")
+def _push_file(remote: Path, path: str, content: str) -> None:
+    """Commit *content* at *path* on *remote*'s master.
+
+    The engine pushes its seeds there as well, and a push it beat is made again on top of them.
+    """
+    for last in (False, False, False, False, True):
+        with TemporaryDirectory(dir=remote.parent) as work:
+            porcelain.clone(str(remote), work)
+            target = Path(work, path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            porcelain.add(work, paths=[str(target)])
+            porcelain.commit(work, message=b"test", author=b"t <t@t>", committer=b"t <t@t>")
+            try:
+                porcelain.push(work, str(remote), b"refs/heads/master")
+                return
+            except porcelain.DivergedBranches:
+                if last:
+                    raise
 
 
 @contextmanager
@@ -195,7 +203,7 @@ def _bring_the_forge_up(tmp_path: Path, files: dict[str, str] | None = None) -> 
     remote, branch = seeded_remote(building)
     assert branch == "master"
     for path, content in (files or {}).items():
-        _push_file(remote, tmp_path / "work", path, content)
+        _push_file(remote, path, content)
     building.rename(tmp_path / "forge")
     return tmp_path / "forge" / "remote.git"
 
@@ -470,7 +478,7 @@ def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path, 
         time.sleep(_RETRY_SECONDS * 10)
         held = client.get("/api/v1/sources", headers=headers)
 
-        _push_file(remote, tmp_path / "work", bad, "{}\n")
+        _push_file(remote, bad, "{}\n")
         attached = _eventually(
             lambda: client.get("/api/v1/sources", headers=headers).status_code == 200
         )
