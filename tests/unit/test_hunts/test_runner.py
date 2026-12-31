@@ -10,6 +10,7 @@
 import itertools
 from collections.abc import Generator
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from clickhouse_connect.driver.exceptions import DatabaseError
@@ -20,6 +21,7 @@ from dfe_engine.hunts.rule_batches import HuntFaultError, HuntPausedError
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import next_due, phase_offset
+from dfe_engine.hunts.worker import HuntWorker
 from tests.support.recording_metrics import Observation
 from tests.unit.test_hunts.test_rule_batches import RULE, _groups
 
@@ -141,6 +143,13 @@ class _RecordingCoordinator:
     def current_lease(self, hunt_id: str):
         return None
 
+    def check_lease(self, hunt_id: str) -> None:
+        """The hunt is this runner's for as long as the test runs."""
+
+    def waiting_alert(self, hunt_id: str, fire: int) -> tuple[None, int]:
+        """No row waits on an alert."""
+        return None, self.now()
+
     def now(self) -> int:
         return 0
 
@@ -223,6 +232,19 @@ class _Worker:
 
     def retain(self, hunt_ids) -> None:
         """Keeps nothing by hunt."""
+
+    def retry_alerts(self) -> None:
+        """Owes no alert."""
+
+    def failed_alert(self, spec, stopped: str | None) -> object | None:
+        return None
+
+    @contextmanager
+    def alert_turn(self, hunt_id: str, fire: int) -> Generator[None]:
+        yield
+
+    def alert_kept(self, hunt_id: str) -> None:
+        """Marks nothing."""
 
 
 class _CountingWorker(_Worker):
@@ -775,14 +797,24 @@ class _LeaselessWorker(_TableWorker):
         raise LeaseLostError("another runner may have it")
 
 
-def test_a_fire_that_lost_its_lease_leaves_the_peers_record_of_it():
+def test_a_fire_that_lost_its_lease_sends_its_alert_and_leaves_the_peers_record_of_it():
+    sent: list[object] = []
+
+    class _Owing(_LeaselessWorker):
+        def failed_alert(self, spec, stopped: str | None) -> object | None:
+            return "stored matches"
+
+        def send_unrecorded(self, spec, alert: object) -> None:
+            sent.append(alert)
+
     coord = _RunRecordingCoordinator()
     failures = HuntFailures(jitter=_exact)
-    runner, now = _due_runner(coord, _LeaselessWorker(), failures=failures)
+    runner, now = _due_runner(coord, _Owing(), failures=failures)
 
     runner.tick(now)
 
     assert coord.runs == []
+    assert sent == ["stored matches"]
     assert failures.retry_at("h") is not None
 
 
@@ -1014,7 +1046,11 @@ class _StoppingCoordinator(_RecordingCoordinator):
         super().__init__()
         self.disabled = dict(disabled or {})
         self.recorded: list[tuple[str, str, int]] = []
+        self.runs: list[dict] = []
         self._raises = raises
+
+    def record_run(self, hunt_id: str, fire: int, rows_written: int, **extra) -> None:
+        self.runs.append(extra)
 
     def auto_disabled_hunts(self) -> dict[str, str]:
         if self._raises:
@@ -1031,14 +1067,16 @@ class _LimitWorker(_Worker):
 
     def __init__(self) -> None:
         self.runs = 0
-        self.alerts: list[tuple[str, str]] = []
 
     def run(self, spec, fire: int) -> None:
         self.runs += 1
         raise Exception("Code: 241. DB::Exception: Query memory limit exceeded")
 
-    def alert_auto_disabled(self, spec, reason: str) -> None:
-        self.alerts.append((spec.hunt_id, reason))
+    def failed_alert(self, spec, stopped: str | None) -> object | None:
+        return stopped and f"stopped: {stopped}"
+
+    def joined_alert(self, spec, fire: int, alert: object) -> object:
+        return alert
 
 
 def test_an_auto_disabled_hunt_in_hunt_state_is_never_fired():
@@ -1071,7 +1109,8 @@ def test_k_resource_limit_failures_stop_the_hunt_record_it_and_alert():
     runner.tick(fire + 1)
     assert worker.runs == 2
     assert coord.recorded == [("h", "resource_limit:241", fire + 1)]
-    assert worker.alerts == [("h", "resource_limit:241")]
+    # In the one write of the failed fire's row, and only for the fire that tripped it.
+    assert [run["alert"] for run in coord.runs] == [None, "stopped: resource_limit:241"]
     # Stopped: the next tick fires nothing, even with the back-off at zero.
     runner.tick(fire + 2)
     assert worker.runs == 2
@@ -1107,6 +1146,7 @@ class _RunRecordingCoordinator(_RecordingCoordinator):
         self.runs: list[dict] = []
 
     def record_run(self, hunt_id: str, fire: int, rows_written: int, **extra) -> None:
+        self.calls.append("record_run")
         self.runs.append({"hunt_id": hunt_id, "rows_written": rows_written, **extra})
 
 
@@ -1139,3 +1179,56 @@ def test_a_failed_fire_stores_only_what_a_caller_may_read(server, stored):
     runner.tick(now)
 
     assert [(run["status"], run["error"]) for run in coord.runs] == [("failed", stored)]
+
+
+@pytest.mark.parametrize("renews", [True, False], ids=["its_run_failed", "its_lease_cant_renew"])
+def test_a_failed_fire_is_recorded_before_its_hunt_is_released(renews):
+    from dfe_engine.hunts.hunt_spec import HuntSpec
+
+    class _Coordinator(_RunRecordingCoordinator):
+        def held(self, hunt_id: str, fire: int):
+            if hunt_id == "bad" and not renews:
+                raise RuntimeError("can't start new thread")
+            return super().held(hunt_id, fire)
+
+    class _BadFails(_CountingWorker):
+        def run(self, spec, fire: int) -> None:
+            if spec.hunt_id == "bad":
+                raise DatabaseError(MISSING_TABLE)
+            super().run(spec, fire)
+
+    coord, worker = _Coordinator(), _BadFails()
+    specs = {
+        name: HuntSpec(hunt_id=name, interval_seconds=600, queries=["SELECT 1"])
+        for name in ("bad", "good")
+    }
+
+    ran = HuntRunner(coord, worker, specs, cap=8).tick(600_000)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+
+    assert (ran, worker.runs) == (1, 1)
+    assert [(run["hunt_id"], run["status"]) for run in coord.runs] == [("bad", "failed")]
+    ends = [call for call in coord.calls if call in ("record_run", "release")]
+    assert ends == ["record_run", "release", "release"]
+
+
+def test_an_alert_that_cant_be_written_costs_neither_the_failure_nor_the_stop():
+    def over_memory(*_args, **_kwargs):
+        raise DatabaseError("Code: 241. DB::Exception: Query memory limit exceeded")
+
+    def unwritten(*_args, **_kwargs):
+        raise RuntimeError("no template")
+
+    coord = _StoppingCoordinator()
+    worker = HuntWorker(
+        SimpleNamespace(command=over_memory),
+        coord,  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+        notifier=SimpleNamespace(compose=unwritten, compose_auto_disabled=unwritten),  # ty: ignore[invalid-argument-type]
+        safe_horizon=False,
+    )
+    failures = HuntFailures(jitter=_exact, autodisable_failures=1)
+    runner, now = _due_runner(coord, worker, failures=failures)
+
+    assert runner.tick(now) == 0
+
+    assert [(run["status"], run["alert"]) for run in coord.runs] == [("failed", None)]
+    assert [reason for _hunt, reason, _now in coord.recorded] == ["resource_limit:241"]

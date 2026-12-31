@@ -31,6 +31,7 @@ from typing import Any
 
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.hunts.ch_coordinator import RULE_MARK, STOP_MARK, pending_runs_sql
+from dfe_engine.hunts.run_alert import AlertStatus
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,6 +199,17 @@ def clear_auto_disable(ch: Any, database: str, hunt_id: str) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class AlertState:
+    """What became of a fire's alert, as its run row holds it."""
+
+    state: AlertStatus
+    tries: int
+    error: str
+    waiting_for: tuple[str, ...]
+    next_try_time: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class HuntExecutionRow:
     """One finished fire, newest facts after the replacing merge."""
 
@@ -209,6 +221,8 @@ class HuntExecutionRow:
     execution_time_ms: float
     cost_window_minutes: int
     cost_estimate: str
+    alert: AlertState | None = None
+    """None where the fire owed no alert."""
 
 
 def read_hunt_executions(
@@ -231,14 +245,24 @@ def _rule_execution_sql(database: str) -> str:
         "if(countIf(status != 'completed') > 0, 'failed', 'completed') AS shown, "
         "if(shown = 'failed', 0, sum(rows_written)), "
         "argMax(error, (error != '', own)), "
-        "max(duration_ms), max(cost_window_minutes), max(cost_estimate) FROM ("
+        "max(duration_ms), max(cost_window_minutes), max(cost_estimate), "
+        # The hunt's own row holds the alert, which covers every rule of the fire.
+        "anyIf(alert_state, NOT own), anyIf(alert_try_count, NOT own), "
+        "anyIf(alert_reason, NOT own), anyIf(alert_waiting, NOT own), "
+        "anyIf(alert_next_try, NOT own) FROM ("
         "SELECT hunt_id, hunt_id IN {misses:Array(String)} AS own, fire, "
         "argMax(status, updated) AS status, "
         "argMax(rows_written, updated) AS rows_written, "
         "argMax(error, updated) AS error, "
         "argMax(duration_ms, updated) AS duration_ms, "
         "argMax(cost_window_minutes, updated) AS cost_window_minutes, "
-        "argMax(cost_estimate, updated) AS cost_estimate "
+        "argMax(cost_estimate, updated) AS cost_estimate, "
+        "argMax(alert_status, updated) AS alert_state, "
+        "argMax(alert_tries, updated) AS alert_try_count, "
+        "argMax(alert_error, updated) AS alert_reason, "
+        # The message's title and body stay in ClickHouse: they can hold an org's data.
+        "JSONExtract(argMax(alert_owed, updated), 'owed', 'Array(String)') AS alert_waiting, "
+        "JSONExtractInt(argMax(alert_owed, updated), 'next_try') AS alert_next_try "
         f"FROM {db}.hunt_run WHERE hunt_id IN {{hunts:Array(String)}} "
         "OR hunt_id IN {misses:Array(String)} GROUP BY hunt_id, fire"
         ") WHERE status != 'requested' OR error != '' GROUP BY hunt, fire "
@@ -291,7 +315,23 @@ def read_rule_executions(
             execution_time_ms=float(row[5] or 0),
             cost_window_minutes=int(row[6] or 0),
             cost_estimate=str(row[7] or ""),
+            alert=_alert_state(*row[8:13]),
         )
         for row in rows
     ]
     return executions, total
+
+
+def _alert_state(
+    status: str, tries: int, error: str, waiting: list[str], next_try: int
+) -> AlertState | None:
+    if not status:
+        return None
+    state = AlertStatus(status)
+    return AlertState(
+        state=state,
+        tries=int(tries),
+        error=str(error),
+        waiting_for=tuple(waiting),
+        next_try_time=int(next_try) if state is AlertStatus.WAITING else None,
+    )

@@ -44,6 +44,7 @@ from scalo.logger import logger
 
 from dfe_engine.clickhouse.quoting import plain_column_name
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError, validate_name
+from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import ORG_LISTS, hunt_customers, hunt_tenant_ids
 from dfe_engine.hunts.delivery import alerts_block
@@ -216,6 +217,49 @@ _MOST_LOADS = 3
 
 class CheckoutMovingError(RuntimeError):
     """The deploy repo moved on each time its hunts loaded, so no one revision was read."""
+
+
+def hunt_alerts(hunt_dir: str | Path, hunt_id: str) -> dict[str, Any] | None:
+    """The hunt's ``alerts`` block as its file has it now, even with the hunt disabled.
+
+    Args:
+        hunt_dir: Directory of hunt YAML files (``hunts.hunt_dir``).
+        hunt_id: The hunt's filename stem.
+
+    Returns:
+        The block, empty where the file has none, or None when the hunt has no file.
+
+    Raises:
+        CheckoutMovingError: The checkout is gone, or moved on during both reads, so
+            neither the block nor a missing file is the hunt's latest.
+        ValueError: The file isn't a mapping.
+        yaml.YAMLError: The file doesn't parse.
+    """
+    for _ in range(2):
+        directory = Path(hunt_dir).resolve()
+        path = directory / f"{hunt_id}.yaml"
+        found = path.is_file()
+        definition = yaml_load(path) if found else None
+        # git-sync empties the old checkout only after its link has moved.
+        emptied = not found and not _is_whole(directory)
+        if emptied or Path(hunt_dir).resolve() != directory:
+            continue
+        if not found:
+            return None
+        if not isinstance(definition, dict):
+            raise ValueError(f"the file of hunt {hunt_id} is not a mapping")
+        return alerts_block(definition)
+    raise CheckoutMovingError(f"the hunts directory moved on while {hunt_id} was read")
+
+
+def _is_whole(hunts: Path) -> bool:
+    """Whether *hunts* is there, or gone from a checkout that is."""
+    stored = Path(default_registry().get("hunts").directory).parts
+    if hunts.is_dir() or hunts.parts[-len(stored) :] != stored:
+        return hunts.is_dir()
+    # Git keeps no empty directory, so deleting the last hunt takes the directory with it.
+    root = hunts.parents[len(stored) - 1]
+    return root.is_dir() and any(root.iterdir())
 
 
 def _one_revision(hunt_dir: str | Path, rules_dir: str | Path) -> tuple[Path, Path]:

@@ -42,6 +42,9 @@ exist yet is the common case: it cannot run until the table is created, and then
 resumes on its own within one capped wait. An operator's run-now goes through the
 wait once.
 
+An alert a destination missed waits on its fire's hunt_run row, and each tick tries
+again those that are due once its fires are done.
+
 The runner asks ``leveller`` each tick which offsets apply, so switching the schedule
 mode needs no restart.
 """
@@ -49,6 +52,7 @@ mode needs no restart.
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 
 from clickhouse_connect.driver.exceptions import ClickHouseError
@@ -451,41 +455,52 @@ class HuntRunner:
 
     def _record_failure(
         self,
-        hunt_id: str,
+        spec: HuntSpec,
         fire: int,
         exc: BaseException,
         duration_s: float,
         *,
         run_now: bool,
+        stopped: str | None,
     ) -> None:
-        """Store a fire that raised, unless the worker already stored the completed one.
+        """Store a fire that raised, with the alert it owes, unless the worker finished it.
 
+        The hunt is still held, so the row is never a later runner's.
         A notifier that fails after the statements committed must not replace that
         completed row with a failure, nor may one that lost its lease replace a peer's.
-        A failed run-now stays queued. Recording itself
-        must not escape the tick.
+        An alert that no row takes is sent from here. A failed run-now stays queued.
+        Recording itself must not escape the tick.
         """
-        if self._worker.fire_recorded(hunt_id, fire) or isinstance(exc, LeaseLostError):
-            return
-        # The executions list shows this. HuntFailures.failed logs the error's own text.
-        text = caller_message(exc) or type(exc).__name__
-        try:
-            self._coord.record_run(
-                hunt_id,
-                fire,
-                0,
-                status="failed",
-                error=text[:2000],
-                duration_ms=duration_s * 1000,
-                run_now=run_now,
-            )
-        except Exception as record_exc:
-            logger.warning(
-                "hunt execution was not recorded", hunt_id=hunt_id, error=str(record_exc)
-            )
+        hunt_id = spec.hunt_id
+        alert = self._worker.failed_alert(spec, stopped)
+        if not (self._worker.fire_recorded(hunt_id, fire) or isinstance(exc, LeaseLostError)):
+            # The executions list shows this. HuntFailures.failed logs the error's own text.
+            text = caller_message(exc) or type(exc).__name__
+            try:
+                with self._worker.alert_turn(hunt_id, fire):
+                    joined = alert and self._worker.joined_alert(spec, fire, alert)
+                    self._coord.check_lease(hunt_id)
+                    self._coord.record_run(
+                        hunt_id,
+                        fire,
+                        0,
+                        status="failed",
+                        error=text[:2000],
+                        duration_ms=duration_s * 1000,
+                        run_now=run_now,
+                        alert=joined,
+                    )
+                self._worker.alert_kept(hunt_id)
+                return
+            except Exception as record_exc:
+                logger.warning(
+                    "hunt execution was not recorded", hunt_id=hunt_id, error=str(record_exc)
+                )
+        if alert:
+            self._worker.send_unrecorded(spec, alert)
 
     def _auto_disable(self, spec: HuntSpec, reason: str, now: int) -> None:
-        """Stop a hunt that kept tripping a resource limit: record, count, alert.
+        """Stop a hunt that kept tripping a resource limit: record and count it.
 
         A query that busts the memory limit on its own fails at 3am too, and each
         retry fails whatever else is allocating, so the hunt stops until an operator
@@ -507,10 +522,6 @@ class HuntRunner:
                 error=str(exc),
             )
         self._metrics.auto_disabled(spec.hunt_id, reason=reason)
-        try:
-            self._worker.alert_auto_disabled(spec, reason)
-        except Exception as exc:
-            logger.warning("auto-disable alert not sent", hunt_id=spec.hunt_id, error=str(exc))
 
     def _smooth(self, smoother: PhaseSmoother | None, now: int) -> None:
         """Run the smoother's cycle if one is due. A failed cycle costs nothing but the cycle."""
@@ -578,6 +589,43 @@ class HuntRunner:
         # Unclaimed, another worker has it, or our claim landed too late and was dropped.
         return fire if claimed else None
 
+    def _run_fire(self, spec: HuntSpec, fire: int, now: int, requested: int | None) -> bool:
+        """Run a claimed fire, record its failure under that claim, and say if it completed.
+
+        One hunt's failure must not end the tick: the others are still due, and the
+        daemon loop above it would exit on an escaping exception.
+        """
+        hunt_id = spec.hunt_id
+        began = time.monotonic()
+        with ExitStack() as claim:
+            renewing = False
+            try:
+                claim.enter_context(self._coord.held(hunt_id, fire))
+                renewing = True
+                self._worker.run(spec, fire)
+            except Exception as raised:
+                exc = raised
+                try:
+                    self._coord.check_lease(hunt_id)
+                except LeaseLostError as lost:
+                    exc = lost
+                took = time.monotonic() - began
+                self._metrics.run_failed(hunt_id, duration_seconds=took)
+                self._metrics.fire_failed(hunt_id, reason=failure_reason(exc))
+                self._failures.failed(hunt_id, fire, now, exc, requested=requested)
+                reason = self._failures.limit_tripped(hunt_id, now, exc)
+                self._record_failure(
+                    spec, fire, exc, took, run_now=requested == fire, stopped=reason
+                )
+                if reason is not None:
+                    self._auto_disable(spec, reason, now)
+                if not renewing:
+                    self._coord.give_back(hunt_id, fire)
+                return False
+        self._metrics.run_completed(hunt_id, duration_seconds=time.monotonic() - began)
+        self._failures.succeeded(hunt_id, fire, now)
+        return True
+
     def tick(self, now: int) -> int:
         """One cycle: claim + run every due hunt (never double-run), up to the cap.
 
@@ -619,36 +667,10 @@ class HuntRunner:
                 continue
             if fire is None:
                 continue
-            run_began = time.monotonic()
             started += 1
-            try:
-                with self._coord.held(spec.hunt_id, fire):
-                    self._worker.run(spec, fire)
+            if self._run_fire(spec, fire, now, requested.get(spec.hunt_id)):
                 executed += 1
-                self._metrics.run_completed(
-                    spec.hunt_id, duration_seconds=time.monotonic() - run_began
-                )
-                self._failures.succeeded(spec.hunt_id, fire, now)
-            except Exception as exc:
-                # One hunt's failure must not end the tick: the others are still due,
-                # and the daemon loop above this would exit on an escaping exception.
-                self._metrics.run_failed(
-                    spec.hunt_id, duration_seconds=time.monotonic() - run_began
-                )
-                self._metrics.fire_failed(spec.hunt_id, reason=failure_reason(exc))
-                self._failures.failed(
-                    spec.hunt_id, fire, now, exc, requested=requested.get(spec.hunt_id)
-                )
-                self._record_failure(
-                    spec.hunt_id,
-                    fire,
-                    exc,
-                    time.monotonic() - run_began,
-                    run_now=requested.get(spec.hunt_id) == fire,
-                )
-                reason = self._failures.limit_tripped(spec.hunt_id, now, exc)
-                if reason is not None:
-                    self._auto_disable(spec, reason, now)
+        self._worker.retry_alerts()
         self._smooth(smoother, now)
         self._metrics.tick_completed(time.monotonic() - tick_began)
         return executed

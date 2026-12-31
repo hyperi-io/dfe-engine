@@ -54,9 +54,10 @@ class _Executions:
             raise ServiceUnavailable("clickhouse is down")
         if sql.startswith("SELECT count()"):
             return _Result([[2]])
+        no_alert = ("", 0, "", [], 0)
         return _Result(
             [
-                ("visible_hunt", 1_700_000_100, "completed", 4, "", 12.5, 60, _ESTIMATE),
+                ("visible_hunt", 1_700_000_100, "completed", 4, "", 12.5, 60, _ESTIMATE, *no_alert),
                 (
                     "visible_hunt",
                     1_700_000_000,
@@ -66,6 +67,7 @@ class _Executions:
                     1500.0,
                     60,
                     "",
+                    *no_alert,
                 ),
             ]
         )

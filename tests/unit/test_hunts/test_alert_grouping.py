@@ -1,7 +1,7 @@
 """Tests for hunt alert grouping + cooldown."""
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -547,14 +547,15 @@ class TestDispatchIntegration:
         )
         dispatcher = AlertDispatcher(config)
 
-        with patch("apprise.Apprise.notify", return_value=True):
-            sent = dispatcher.evaluate_and_send(
-                hunt_name="test_hunt",
-                customer="acme",
-                rule_name="test_rule",
-                result_count=42,
-            )
-        assert sent is True
+        message = dispatcher.message(
+            hunt_name="test_hunt",
+            customer="acme",
+            rule_name="test_rule",
+            result_count=42,
+        )
+        assert message
+        _title, body = message
+        assert "42" in body
 
     def test_grouped_dispatch_with_group_context(self):
         """group_context enriches the alert body."""
@@ -577,16 +578,15 @@ class TestDispatchIntegration:
             "group_fields": {"source_ip": "3.14.159.26"},
         }
 
-        with patch("apprise.Apprise.notify", return_value=True) as mock_notify:
-            sent = dispatcher.evaluate_and_send(
-                hunt_name="test_hunt",
-                customer="acme",
-                rule_name="test_rule",
-                result_count=10000,
-                group_context=group_ctx,
-            )
-        assert sent is True
-        body = mock_notify.call_args.kwargs.get("body", mock_notify.call_args[1].get("body", ""))
+        message = dispatcher.message(
+            hunt_name="test_hunt",
+            customer="acme",
+            rule_name="test_rule",
+            result_count=10000,
+            group_context=group_ctx,
+        )
+        assert message
+        _title, body = message
         assert "10000" in body
         assert "source_ip=3.14.159.26" in body
 
@@ -601,16 +601,15 @@ class TestDispatchIntegration:
         )
         dispatcher = AlertDispatcher(config)
 
-        with patch("apprise.Apprise.notify", return_value=True) as mock_notify:
-            sent = dispatcher.evaluate_and_send(
-                hunt_name="test_hunt",
-                customer="acme",
-                rule_name="test_rule",
-                result_count=5,
-                # No group_context -- template should handle missing keys
-            )
-        assert sent is True
-        body = mock_notify.call_args.kwargs.get("body", mock_notify.call_args[1].get("body", ""))
+        message = dispatcher.message(
+            hunt_name="test_hunt",
+            customer="acme",
+            rule_name="test_rule",
+            result_count=5,
+            # No group_context -- template should handle missing keys
+        )
+        assert message
+        _title, body = message
         # Missing keys should appear as literal {key} placeholders, not crash
         assert "{match_count}" in body or "match_count" in body
 

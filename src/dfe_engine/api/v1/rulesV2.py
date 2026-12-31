@@ -987,6 +987,8 @@ def list_rule_executions(
         lambda **page: read_rule_executions(
             *_data_database_client(settings), name, hunt_ids, **page
         ),
+        request=request,
+        user=user,
     )
 
 

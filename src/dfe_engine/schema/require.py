@@ -6,7 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-"""Assert the tables a runtime path needs, rather than creating them.
+"""Assert the tables and columns a runtime path needs, rather than creating them.
 
 The hunt runner, the repository store and the alert-cooldown path assert their
 tables and fail loud. More than one applier against a database races on
@@ -17,6 +17,7 @@ run or did not converge, and a path that silently created its own would hide
 that from the operator reading the schema status route.
 """
 
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from clickhouse_connect.driver.exceptions import ClickHouseError
@@ -25,7 +26,7 @@ from dfe_engine.schema.plan import object_names
 
 
 class SchemaNotAppliedError(Exception):
-    """An object the manifest declares is not on the server.
+    """An object or a column the manifest declares is not on the server.
 
     The engine's schema phase creates it at boot, so this means the phase has not
     run here, was switched off, or did not converge.
@@ -71,8 +72,46 @@ def require_objects(client: Any, *, database: str, object_ids: tuple[str, ...], 
         SchemaNotAppliedError: One or more of them is absent, or the server could
             not be read.
     """
+    _require(
+        lambda: missing_objects(client, database=database, object_ids=object_ids),
+        database=database,
+        what=what,
+    )
+
+
+def require_columns(
+    client: Any, *, database: str, object_id: str, columns: Sequence[str], what: str
+) -> None:
+    """Assert a manifest table has every one of *columns*.
+
+    Args:
+        client: A live ClickHouse client exposing ``query``.
+        database: The database the table lands in.
+        object_id: The table's manifest id.
+        columns: The columns the caller reads or writes.
+        what: What the caller needs them for, named in the error.
+
+    Raises:
+        SchemaNotAppliedError: One or more of them is absent, or the server could
+            not be read.
+    """
+    (table,) = object_names(object_id, data_database=database).values()
+
+    def missing() -> list[str]:
+        rows = client.query(
+            "SELECT name FROM system.columns WHERE database = {db:String} "
+            "AND table = {table:String} AND name IN {names:Array(String)}",
+            parameters={"db": database, "table": table, "names": list(columns)},
+        ).result_rows
+        present = {str(row[0]) for row in rows}
+        return [f"{database}.{table}.{name}" for name in columns if name not in present]
+
+    _require(missing, database=database, what=what)
+
+
+def _require(read_missing: Callable[[], list[str]], *, database: str, what: str) -> None:
     try:
-        missing = missing_objects(client, database=database, object_ids=object_ids)
+        missing = read_missing()
     except (ClickHouseError, OSError) as exc:
         raise SchemaNotAppliedError(f"could not check {what} in {database}: {exc}") from exc
     if missing:
