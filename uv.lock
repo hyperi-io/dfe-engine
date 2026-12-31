@@ -516,7 +516,7 @@ requires-dist = [
     { name = "confluent-kafka", specifier = ">=2.16.2" },
     { name = "croniter", specifier = ">=6.2.2" },
     { name = "cryptography", specifier = ">=50.0.0" },
-    { name = "dfe-schemas", specifier = ">=0.2.39,<1" },
+    { name = "dfe-schemas", specifier = ">=0.2.40,<1" },
     { name = "dulwich", specifier = ">=1.2.7" },
     { name = "faker", specifier = ">=40.43.0" },
     { name = "fastapi", specifier = ">=0.143.0" },
@@ -570,14 +570,14 @@ dev = [
 
 [[package]]
 name = "dfe-schemas"
-version = "0.2.39"
+version = "0.2.40"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ruamel-yaml" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b8/2c/702afa4a942d31f741794cf167ce010458590a272a8531f79dbc95f898c1/dfe_schemas-0.2.39.tar.gz", hash = "sha256:0b3053cb75efaafc5bfa535bb41e27d7ea571624b4b7ca5b3afddb9284cbe5e7", size = 1387028, upload-time = "2026-12-29T23:46:08.122Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/32/da/8f7bd675194684956ae5f886ebc988c4d26a47ebad47565ab96cd5538364/dfe_schemas-0.2.40.tar.gz", hash = "sha256:08964b989231ddc7975dfc9ac86255d8732de28d23dd42b619ceb82592401ed8", size = 1390699, upload-time = "2026-12-31T03:13:41.083Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0b/3d/bf07b5de6b5aaa114c07e8206182dad0e53a2d6cdc6ba72a788a6b772d6c/dfe_schemas-0.2.39-py3-none-any.whl", hash = "sha256:1d7cf9a58cea2eb17a0091afd71252a5c60495ca0e5254075d49ae7d749431aa", size = 2848988, upload-time = "2026-12-29T23:46:06.788Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/a0/dea9eccd91773e23c6a4f2056ac7cd4f8c7d079e504d2f3aed4863d95c84/dfe_schemas-0.2.40-py3-none-any.whl", hash = "sha256:42b9fcbd0d3b375c4b56bb8cdaddc4b007e8efb697d8de95b05847ad821c3b0a", size = 2854093, upload-time = "2026-12-31T03:13:39.562Z" },
 ]
 
 [[package]]
