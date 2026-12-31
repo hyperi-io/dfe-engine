@@ -196,9 +196,11 @@ def test_a_longer_window_reaches_the_older_events(seeded, manager):
     assert result.cost_estimate.projected_per_day == 6_600
 
 
-def test_a_preview_past_its_time_limit_says_it_could_not_finish(seeded, manager):
+def test_a_preview_past_its_time_limit_says_it_could_not_finish(ch_client, seeded, manager):
+    # A million rows at 4,000 hashes each is seconds of CPU, far past the limit.
+    _land(ch_client, seeded, "login", 1_000_000)
     slow = " + ".join(
-        f"arraySum(x -> sipHash64(x, {n}), range(5000 + ignore(_uuid)))" for n in range(20)
+        f"arraySum(x -> sipHash64(x, {n}), range(200 + ignore(_uuid)))" for n in range(20)
     )
     result = _create(
         _service(manager, preview_timeout_seconds=0.05),

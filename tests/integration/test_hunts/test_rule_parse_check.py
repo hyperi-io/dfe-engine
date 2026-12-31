@@ -24,6 +24,7 @@ from dfe_engine.hunts import rule_creation_service
 from dfe_engine.hunts.hunt_output import matching_rows
 from dfe_engine.hunts.rule_creation_service import RuleCreationService, unknown_field_error
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
+from dfe_engine.hunts.where_text import WhereText
 from dfe_engine.sampling.clickhouse_reader import filter_predicate
 from tests.support.caller_conditions import ACCEPTED, STATEMENT_WORDS
 
@@ -111,28 +112,39 @@ def events_table(ch_client):
     ch_client.command(f"DROP DATABASE IF EXISTS `{database}` SYNC")
 
 
-@pytest.mark.parametrize(
-    ("condition", "refused"),
-    [
-        ("host = 'a'", False),
-        ("toString(_json.not.a.real.path) = 'alice'", False),
-        ("lower(host, host) = 'x'", True),
-    ],
-    ids=["known_column", "json_path_is_not_checked", "bad_function_call"],
-)
-def test_a_condition_clickhouse_cannot_plan_is_refused(
-    ch_client, no_sqlglot, events_table, condition, refused
-):
-    errors = RuleCreationService(ch_client=ch_client).validate_sql(
-        f"SELECT * FROM {events_table}.events WHERE {condition}"
-    )
+_PLAN = "ClickHouse cannot plan this rule against"
+_PATTERN = "ClickHouse cannot compile a pattern in this rule"
 
-    assert bool(errors) is refused, errors
-    if refused:
-        assert errors[0].message.startswith(
-            f"ClickHouse cannot plan this rule against {events_table}.events"
-        )
-        assert "for url" not in errors[0].message
+
+@pytest.mark.parametrize(
+    ("condition", "refusal"),
+    [
+        pytest.param("host = 'a'", None, id="known_column"),
+        pytest.param("toString(_json.not.a.real.path) = 'alice'", None, id="json_path"),
+        pytest.param(r"match(host, 'cmd\\.exe \\(')", None, id="escaped_pattern"),
+        pytest.param("host REGEXP 'a|b'", None, id="regexp_operator"),
+        pytest.param("match(host, '(' || 'a)')", None, id="concatenated_pattern"),
+        pytest.param("lower(host, host) = 'x'", _PLAN, id="bad_function_call"),
+        pytest.param("countMatches(host, '(') > 0", _PLAN, id="bad_pattern_the_plan_reads"),
+        pytest.param("match(host, '(')", _PATTERN, id="bad_match_pattern"),
+        pytest.param("match(concat(host, 'a'), '[')", _PATTERN, id="bad_pattern_after_a_call"),
+        pytest.param("host REGEXP '('", _PATTERN, id="bad_regexp_pattern"),
+        pytest.param("arrayExists(x -> match(x, '('), [host])", _PATTERN, id="bad_nested_match"),
+    ],
+)
+def test_a_condition_clickhouse_cannot_run_is_refused(
+    ch_client, no_sqlglot, events_table, condition, refusal
+):
+    service = RuleCreationService(ch_client=ch_client)
+
+    saved = service.validate_sql(f"SELECT * FROM {events_table}.events WHERE {condition}")
+    stored = service.check_stored(events_table, "events", condition)
+
+    for errors in (saved, stored):
+        assert bool(errors) is (refusal is not None), errors
+        if refusal:
+            assert errors[0].message.startswith(refusal), errors[0].message
+            assert "for url" not in errors[0].message
 
 
 @pytest.fixture
@@ -226,14 +238,21 @@ extractAll(msg, '(') = []
 """.split("\n")
 
 
-def test_no_mistake_is_seen_by_only_one_of_the_two_plans(ch_client, indexed_table):
+def test_no_mistake_a_full_plan_sees_gets_past_the_rule_check(ch_client, indexed_table):
     codes = {
         condition: _plan_codes(ch_client, indexed_table, condition)
         for condition in _MISTAKES
         if condition
     }
+    service = RuleCreationService(ch_client=ch_client)
 
-    assert {condition: pair for condition, pair in codes.items() if pair[0] != pair[1]} == {}
+    missed = {
+        condition: pair
+        for condition, pair in codes.items()
+        if pair[0] != pair[1] and service._pattern_error(WhereText(condition)) is None
+    }
+
+    assert missed == {}
     assert len({pair[0] for pair in codes.values()}) > 5
 
 
