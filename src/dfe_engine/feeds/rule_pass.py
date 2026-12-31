@@ -138,6 +138,7 @@ class PassDeps:
         cron: The schedule a new hunt starts with.
         today: The day a count is taken and retried by.
         read_wait_seconds: The longest a read waits for a work-out.
+        count_wait_seconds: The longest a count of what waits does.
     """
 
     crud: GitCrud
@@ -151,6 +152,7 @@ class PassDeps:
     cron: str
     today: Callable[[], date]
     read_wait_seconds: float = 20
+    count_wait_seconds: float = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,16 +321,34 @@ class RulePass:
             if started or self._holds(deps, found):
                 return found.decisions
 
-    def _work_in_hand(self, deps: PassDeps) -> tuple[Future[_Read], bool]:
+    def decisions_soon(self) -> tuple[Decision, ...] | None:
+        """:meth:`decisions` where a short wait gives them, else None.
+
+        A work-out it starts carries on, so a later call gets the answer. One that fails
+        gives None, and the next :meth:`decisions` raises why.
+        """
+        deps = self._deps()
+        until = time.monotonic() + deps.count_wait_seconds
+        while True:
+            work, started = self._work_in_hand(deps, tells=False)
+            # The thread asks ClickHouse what is ready, so that is inside the wait too.
+            if not wait([work], timeout=max(0, until - time.monotonic())).done:
+                return None
+            if work.exception() is not None:
+                return None
+            if started:
+                return work.result().decisions
+
+    def _work_in_hand(self, deps: PassDeps, *, tells: bool = True) -> tuple[Future[_Read], bool]:
         """The work-out in hand, else one started now, and whether it was.
 
-        One in hand is running, or failed with no read told of it yet.
+        One in hand is running, or for a caller that *tells*, failed with no read told yet.
         """
         with self._starting:
             running = self._running
             if running is not None and (
                 not running.done()
-                or (running is not self._told and running.exception() is not None)
+                or (tells and running is not self._told and running.exception() is not None)
             ):
                 return running, False
             work: Future[_Read] = Future()

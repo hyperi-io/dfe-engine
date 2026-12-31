@@ -117,6 +117,11 @@ class Decision:
     matches: int | None = None
     detail: str = ""
 
+    @property
+    def needs_a_person(self) -> bool:
+        """Whether a person decides on it, rather than it settling by itself."""
+        return self.state in {"noisy", "unmeasured", "version_waiting", "name_taken"}
+
 
 @dataclass(slots=True)
 class Change:

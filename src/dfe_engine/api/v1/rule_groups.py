@@ -15,8 +15,6 @@ POST   /api/v1/rule-groups/preview   -> The items a group asks for, writing noth
 GET    /api/v1/rule-decisions        -> What isn't running, and why
 """
 
-from collections.abc import Callable
-
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import (
@@ -31,7 +29,6 @@ from scalo.api import (
 
 from dfe_engine.api.deps import (
     CurrentUser,
-    get_source_registry_optional,
     refuse_unknown_orgs,
     require_own_org_action,
     require_platform_action,
@@ -62,11 +59,9 @@ from dfe_engine.feeds.models import Feed, FeedName, OrgName, RuleGroup
 from dfe_engine.feeds.rule_pass import FeedsLoadingError, PassStoppedError
 from dfe_engine.feeds.states import (
     HuntEntries,
-    RuleFiles,
     group_counts,
     limit_of,
     take_hunt_entries,
-    take_rule_files,
 )
 from dfe_engine.feeds.store import (
     CATALOGUE,
@@ -105,11 +100,12 @@ class RuleGroupCounts(BaseModel):
     running: int = Field(description="Those that run for one of its orgs or more")
     held: int = Field(description="Those tried, that none of its orgs runs")
     idle: int = Field(description="Those turned off, not tried yet or taken by no source")
-    to_decide: int = Field(
+    to_decide: int | None = Field(
         description=(
             "Those a person has to decide on for one of its orgs or more: noisy, unmeasured, "
             "version_waiting or name_taken in /rule-decisions. Each is in running, held or "
-            "idle as well"
+            "idle as well. Null while the rules are being worked out, as after a restart or a "
+            "change, and while /rule-decisions answers an error. A later read has the count"
         )
     )
 
@@ -168,17 +164,20 @@ def _shown(group: RuleGroup, orgs: frozenset[str] | None) -> RuleGroup:
     return group.model_copy(update={"orgs": [org for org in group.orgs if org in orgs]})
 
 
-def _take_rules(gc: GitCrud) -> Callable[[], RuleFiles]:
-    registry = get_source_registry_optional()
-    known = registry.get_all_sources() if registry is not None else []
-    return take_rule_files(gc, [source.source for source in known])
+def _decisions_soon(request: Request) -> tuple[Decision, ...] | None:
+    rule_pass = getattr(request.app.state, "rule_pass", None)
+    return None if rule_pass is None else rule_pass.decisions_soon()
 
 
 def _counted(
-    name: str, group: RuleGroup, files: FeedFiles, entries: HuntEntries, rules: RuleFiles
+    name: str,
+    group: RuleGroup,
+    files: FeedFiles,
+    entries: HuntEntries,
+    decisions: tuple[Decision, ...] | None,
 ) -> RuleGroupResponse:
     """The group as a read gives it, counted for the orgs it still names."""
-    counted = group_counts(files, entries, rules, group, group.orgs)
+    counted = group_counts(files, entries, decisions, group, group.orgs)
     counts = RuleGroupCounts.model_validate(counted)
     return RuleGroupResponse(name=name, group=group, counts=counts)
 
@@ -197,10 +196,10 @@ def list_groups(
     orgs = visible_orgs(request, user, _READ)
     with gc.reading():
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
-        rule_files = _take_rules(gc)
-    found, entries, rules = feed_files(), hunt_files(), rule_files()
+    found, entries = feed_files(), hunt_files()
+    decisions = _decisions_soon(request) if found.groups else None
     rows = [
-        _counted(name, _shown(group, orgs), found, entries, rules)
+        _counted(name, _shown(group, orgs), found, entries, decisions)
         for name, group in sorted(visible_groups(found.groups, orgs).items())
     ]
     return listed_page(rows, query, found, f"{GROUPS}/", orgs=orgs)
@@ -229,13 +228,12 @@ def get_group(
         group = _group(gc, name, orgs)
         etag = doc_etag(gc.get(GROUPS, name))
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
-        rule_files = _take_rules(gc)
-    files, entries, rules = feed_files(), hunt_files(), rule_files()
+    files, entries = feed_files(), hunt_files()
     if orgs is not None and not orgs & set(group.orgs):
         raise ProblemError(404, f"There is no rule group {name!r}", code="not_found")
     if orgs is None:
         response.headers["ETag"] = f'"{etag}"'
-    return _counted(name, _shown(group, orgs), files, entries, rules)
+    return _counted(name, _shown(group, orgs), files, entries, _decisions_soon(request))
 
 
 @router.put(
