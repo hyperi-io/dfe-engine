@@ -10,7 +10,7 @@ from common.hunt_files import plant_hunt
 from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
 from dfe_engine.clickhouse.statements import CLICKHOUSE_DEFAULT_MAX_QUERY_SIZE
-from dfe_engine.gitcrud import GitCrud
+from dfe_engine.gitcrud import GitCrud, engine
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
@@ -272,10 +272,20 @@ class TestRulesListAndDetail:
         (directory / "broken.yaml").write_text("severity: [", encoding="utf-8")
         (directory / "no name.yaml").write_text("severity: low", encoding="utf-8")
         parsed: list[str] = []
-        load = yaml_utils._safe_load
+        load, load_stored = yaml_utils._safe_load, engine.yaml_load_stored
+
+        def stored(raw: bytes, name: str) -> object:
+            before = len(parsed)
+            try:
+                return load_stored(raw, name)
+            finally:
+                if len(parsed) == before:  # else it fell back to _safe_load, which counted it
+                    parsed.append(name)
+
         monkeypatch.setattr(
             yaml_utils, "_safe_load", lambda text, name: parsed.append(name) or load(text, name)
         )
+        monkeypatch.setattr(engine, "yaml_load_stored", stored)
 
         def listed() -> tuple[list[tuple[str, str]], list[str], int, int]:
             parsed.clear()

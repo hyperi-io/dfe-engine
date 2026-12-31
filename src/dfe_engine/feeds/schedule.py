@@ -23,6 +23,7 @@ from scalo.logger import logger
 from dfe_engine.feeds.fetch import FetchDeps, FetchResult, FetchState, fetch_feed
 from dfe_engine.feeds.models import Feed
 from dfe_engine.feeds.store import FEEDS, read_feed_files
+from dfe_engine.feeds.upstream import failure_reason
 
 _ACTOR = "feeds"
 
@@ -80,7 +81,7 @@ class FeedFetcher:
             result = fetch_feed(self._deps(), name, actor=actor, confirm=confirm, dry_run=dry_run)
         except Exception as exc:  # one feed's failure is recorded, and the others are fetched
             logger.warning("A feed was not fetched", feed=name, error=type(exc).__name__)
-            result = FetchResult(FetchState.FAILED, f"the fetch failed: {type(exc).__name__}")
+            result = FetchResult(FetchState.FAILED, f"the fetch failed: {failure_reason(exc)}")
         if dry_run:
             return result
         with self._lock:

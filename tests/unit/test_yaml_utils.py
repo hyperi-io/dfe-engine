@@ -26,8 +26,11 @@ from dfe_engine.yaml_utils import (
     yaml_dump_string,
     yaml_fault,
     yaml_load,
+    yaml_load_bytes,
     yaml_load_cached,
+    yaml_load_kept,
     yaml_load_scoped,
+    yaml_load_stored,
     yaml_load_string,
     yaml_parse_scope,
 )
@@ -544,40 +547,6 @@ class TestYamlLoadCached:
 
         assert parsed == [str(path)] * 2
 
-    def test_the_byte_budget_drops_the_least_recently_used_file(self, tmp_path, monkeypatch):
-        import dfe_engine.yaml_utils as yaml_utils
-
-        monkeypatch.setattr(yaml_utils, "_parsed", type(yaml_utils._parsed)())
-        monkeypatch.setattr(yaml_utils, "_parsed_bytes", 0)
-        paths = []
-        for name in ("a", "b", "c"):
-            path = tmp_path / f"{name}.yaml"
-            path.write_text(f"k: {name}\n", encoding="utf-8")
-            paths.append(path)
-        monkeypatch.setattr(yaml_utils, "_PARSED_MAX_BYTES", 2 * yaml_utils._PARSED_MIN_CHARGE)
-        for path in paths:
-            yaml_load_cached(path)
-        parsed = _count_parses(monkeypatch)
-
-        yaml_load_cached(paths[2])
-        yaml_load_cached(paths[0])
-
-        assert parsed == [str(paths[0])]
-        assert yaml_utils._parsed_bytes <= yaml_utils._PARSED_MAX_BYTES
-
-    def test_empty_files_still_count_against_the_budget(self, tmp_path, monkeypatch):
-        import dfe_engine.yaml_utils as yaml_utils
-
-        monkeypatch.setattr(yaml_utils, "_parsed", type(yaml_utils._parsed)())
-        monkeypatch.setattr(yaml_utils, "_parsed_bytes", 0)
-        monkeypatch.setattr(yaml_utils, "_PARSED_MAX_BYTES", 4 * yaml_utils._PARSED_MIN_CHARGE)
-        for n in range(20):
-            path = tmp_path / f"{n}.yaml"
-            path.write_text("", encoding="utf-8")
-            yaml_load_cached(path)
-
-        assert len(yaml_utils._parsed) == 4
-
     def test_a_file_that_grows_past_the_limit_after_the_size_check_is_not_kept(
         self, tmp_path, monkeypatch
     ):
@@ -595,7 +564,7 @@ class TestYamlLoadCached:
         monkeypatch.setattr(Path, "read_bytes", grow_then_read)
         assert yaml_load_cached(path) == {"k": "x" * yaml_utils._PARSED_MAX_FILE_BYTES}
 
-        assert str(path) not in yaml_utils._parsed
+        assert str(path) not in yaml_utils._parsed._held
 
     def test_a_file_with_anchors_is_never_kept(self, tmp_path, monkeypatch):
         path = tmp_path / "a.yaml"
@@ -642,6 +611,201 @@ class TestYamlLoadCached:
         for _ in range(2):
             with pytest.raises(YAMLError, match=str(path)):
                 yaml_load_cached(path)
+
+
+@pytest.mark.parametrize(
+    ("kept", "load"), [("_parsed", yaml_load_cached), ("_schemas", yaml_load_kept)]
+)
+class TestTheByteLimit:
+    """Kept parses go, the least recently used first, past a limit in bytes of source."""
+
+    def _limit(self, monkeypatch, kept: str, files: int):
+        import dfe_engine.yaml_utils as yaml_utils
+
+        cache = yaml_utils._KeptParses(files * yaml_utils._PARSED_MIN_CHARGE)
+        monkeypatch.setattr(yaml_utils, kept, cache)
+        return cache
+
+    def test_the_least_recently_used_file_goes_first(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 2)
+        a, b, c = (tmp_path / f"{name}.yaml" for name in "abc")
+        for path in (a, b, c):
+            path.write_text(f"k: {path.stem}\n", encoding="utf-8")
+        for path in (a, b, a, c):
+            load(path)
+        parsed = _count_parses(monkeypatch)
+
+        assert [load(path)["k"] for path in (c, a, b)] == ["c", "a", "b"]
+
+        assert parsed == [str(b)]
+        assert cache._bytes <= cache._max_bytes
+
+    def test_an_edited_file_counts_once(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 4)
+        path = tmp_path / "a.yaml"
+        for n in range(20):
+            path.write_text(f"k: {n}\n", encoding="utf-8")
+            assert load(path) == {"k": n}
+
+        assert (cache.cache_info().currsize, cache._bytes) == (1, cache._max_bytes // 4)
+
+    def test_empty_files_still_count(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 4)
+        for n in range(20):
+            path = tmp_path / f"{n}.yaml"
+            path.write_text("", encoding="utf-8")
+            load(path)
+
+        assert cache.cache_info().currsize == 4
+
+    def test_a_file_over_the_limit_leaves_the_others_kept(self, tmp_path, monkeypatch, kept, load):
+        cache = self._limit(monkeypatch, kept, 2)
+        small, large = tmp_path / "small.yaml", tmp_path / "large.yaml"
+        small.write_text("k: 1\n", encoding="utf-8")
+        large.write_text(f"k: {'x' * cache._max_bytes}\n", encoding="utf-8")
+
+        load(small)
+        load(large)
+
+        assert list(cache._held) == [str(small)]
+
+
+class TestYamlLoadKept:
+    """A parse is reused for as long as the file holds the same bytes."""
+
+    def test_a_file_is_parsed_once_until_it_is_edited(self, tmp_path, monkeypatch):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: one\n", encoding="utf-8")
+        parsed = _count_parses(monkeypatch)
+
+        assert [yaml_load_kept(path), yaml_load_kept(path)] == [{"k": "one"}] * 2
+        path.write_text("k: two\n", encoding="utf-8")
+        assert yaml_load_kept(path) == {"k": "two"}
+
+        assert parsed == [str(path)] * 2
+
+    def test_a_caller_cannot_change_what_the_next_caller_gets(self, tmp_path):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: [1, 2]\n", encoding="utf-8")
+        yaml_load_kept(path)["k"].append(3)
+        yaml_load_kept(path)["k"].append(4)
+        assert yaml_load_kept(path) == {"k": [1, 2]}
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        "k0:\n  in: {0o17: [ ],\n    : [{010: {},\n    null: []}],\n"
+        "    ?: {a: {2024-01-01: <<},: 1.5}}\nk1:\n  in: {null: 'q'}\n",
+        'k0:\n  - [[[[]],\n    [{"k": []}],\n    []],\n    [{},\n    x y,\n    {}]]\n'
+        "k1:\n  in: [[ ],\n    {<<: yes},\n    [ ]]\nk2: =\n",
+    ],
+    ids=["duplicate_key", "bad_merge"],
+)
+@pytest.mark.parametrize(
+    "load",
+    [
+        yaml_load_string,
+        lambda text: yaml_load_bytes(text.encode(), "f.yaml"),
+        lambda text: yaml_load_stored(text.encode(), "f.yaml"),
+    ],
+    ids=["string", "bytes", "stored"],
+)
+def test_a_good_document_is_read_after_a_refused_one(load, refused):
+    with pytest.raises(YAMLError):
+        load(refused)
+
+    assert yaml_load_string("k0:\n  in: {}\nk1:\n  - []\n") == {"k0": {"in": {}}, "k1": [[]]}
+    assert yaml_dump_string({"k": []}) == "k: []\n"
+
+
+def _outcome(load, raw: bytes) -> str:
+    """What *load* makes of *raw*, types and key order included, or how it refuses it."""
+    try:
+        return repr(load(raw, "f.yaml"))
+    except STORED_YAML_ERRORS as exc:
+        return f"{type(exc).__name__}: {exc}"
+
+
+class TestYamlLoadStored:
+    """It reads through libyaml only what libyaml and ruamel read the same way."""
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "k: yes\nl: on\nm: No\n",
+            "k: 010\nl: 0o17\nm: 0x1A\nn: 1_000\no: 1:30\np: 1.5\nq: .inf\n",
+            "k: 2024-01-01\n",
+            "k: 1\nk: 2\n",
+            "1: a\ntrue: b\n",
+            "a: &a [1]\nb: *a\n",
+            "a: &a {x: 1}\nb: {<<: *a}\n",
+            "a: !!int '7'\n",
+            "a: !custom x\n",
+            "a: {b:1}\n",
+            "a: [b?, c]\n",
+            "a: [?:]\n",
+            'a: ["*":]\n',
+            "{a: {}, b: [], c: 0o17}\n",
+            "a: {b:1, c: {}}\n",
+            "a: {x: [], y: z:}\n",
+            "a: [b?, []]\n",
+            "a: [[], b:, c]\n",
+            'a: ["k":[]]\n',
+            "a: [[[]], {}]\nb: []\n",
+            "a: []\nb: [{}, c:]\n",
+            "? [1]\n: x\n",
+            "a: 1\n---\nb: 2\n",
+            "- a\n",
+            "just words\n",
+            "",
+            "a: |\n  \n   b\n",
+            "a: >#c\n  b\n",
+            "a: |-\n...\n",
+            "a:\tb\n",
+            "a: x\x85y\n",
+            "%YAML 1.1\n---\na: yes\n",
+            "a: [1\n",
+            "a: \x01\n",
+            "[" * 5000 + "]" * 5000,
+            "k:\n" + "".join(f"{' ' * n}- \n" for n in range(1, 2000)),
+            "- " * 5000 + "x",
+            "k:\n  " + "- " * 600 + "x",
+            _LAUGHS,
+        ],
+    )
+    def test_it_gives_what_ruamel_gives(self, text):
+        raw = text.encode()
+        assert _outcome(yaml_load_stored, raw) == _outcome(yaml_load_bytes, raw)
+
+    def test_a_version_directive_holds_for_its_own_document_alone(self):
+        assert yaml_load_stored(b"%YAML 1.1\n---\nk: yes\n", "f.yaml") == {"k": True}
+
+        assert yaml_load_string("k: yes\n") == {"k": "yes"}
+        assert yaml_dump_string({"k": "yes"}) == "k: yes\n"
+
+    def test_what_is_not_utf8_is_refused(self):
+        with pytest.raises(UnicodeDecodeError):
+            yaml_load_stored(b"k: \xff\n", "f.yaml")
+
+    def test_what_the_engine_writes_is_read_without_ruamel(self, monkeypatch):
+        doc = {
+            "id": "one",
+            "title": "a: b # c",
+            "on": True,
+            "count": -3,
+            "none": None,
+            "day": "2024-01-01",
+            "body": "detection:\n    cmd: ' -x '\n\n# why\n",
+            "tags": ["attack.t1059.001", "yes"],
+            "empty": [],
+            "nested": {"rules": [{"rule_name": "wef_core_one", "orgs": "a"}]},
+        }
+        raw = yaml_dump_string(doc).encode()
+        parsed = _count_parses(monkeypatch)
+
+        assert yaml_load_stored(raw, "f.yaml") == doc
+        assert parsed == []
 
 
 class TestYamlLoadScoped:

@@ -304,6 +304,7 @@ def _run_feeds_in_the_background(app: FastAPI, settings: DFESettings) -> None:
             cron=app.state.settings.feeds.hunt_cron,
             today=lambda: datetime.now(UTC).date(),
             read_wait_seconds=app.state.settings.feeds.read_wait_seconds,
+            count_wait_seconds=app.state.settings.feeds.count_wait_seconds,
         )
 
     app.state.feed_types = {

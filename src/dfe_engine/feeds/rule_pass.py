@@ -55,6 +55,7 @@ from dfe_engine.feeds.store import (
 )
 from dfe_engine.feeds.trial import Trials, TrialUnavailableError
 from dfe_engine.feeds.types import Binding, FeedType, Item, SourceView
+from dfe_engine.feeds.upstream import failure_reason
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud
 from dfe_engine.gitcrud.routing import WritePosture, route_write
@@ -138,6 +139,7 @@ class PassDeps:
         cron: The schedule a new hunt starts with.
         today: The day a count is taken and retried by.
         read_wait_seconds: The longest a read waits for a work-out.
+        count_wait_seconds: The longest a count of what waits does.
     """
 
     crud: GitCrud
@@ -151,6 +153,7 @@ class PassDeps:
     cron: str
     today: Callable[[], date]
     read_wait_seconds: float = 20
+    count_wait_seconds: float = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,8 +251,6 @@ class RulePass:
         self._working = threading.Lock()
         # The last work-out a read started.
         self._running: Future[_Read] | None = None
-        # The last one a read was told had failed.
-        self._told: Future[_Read] | None = None
         self._starting = threading.Lock()
         # Each is replaced whole and never changed, so it is read with no lock.
         self._read_last: _Read | None = None
@@ -291,7 +292,7 @@ class RulePass:
                     return
             deps.crud.repo.branch_heads(bound="read")
         except (GitopsRemoteError, PassStoppedError) as exc:
-            logger.warning("The feeds' review branches were not fetched", reason=str(exc))
+            logger.warning("The feeds' review branches were not fetched", reason=_reason(exc))
 
     def decisions(self) -> tuple[Decision, ...]:
         """What waits, worked out from main as it is. It blocks.
@@ -312,24 +313,36 @@ class RulePass:
             work, started = self._work_in_hand(deps)
             if not wait([work], timeout=max(0, until - time.monotonic())).done:
                 raise FeedsLoadingError
-            if work.exception() is not None:
-                self._told = work
             found = work.result()
             # One already running may have read main before this read came.
             if started or self._holds(deps, found):
                 return found.decisions
 
-    def _work_in_hand(self, deps: PassDeps) -> tuple[Future[_Read], bool]:
-        """The work-out in hand, else one started now, and whether it was.
+    def decisions_soon(self) -> tuple[Decision, ...] | None:
+        """:meth:`decisions` where a short wait gives them, else the last ones worked out.
 
-        One in hand is running, or failed with no read told of it yet.
+        A work-out it starts carries on, so a later call gets its answer. None means none
+        is worked out yet, or what the last one was worked out from has changed.
         """
+        deps = self._deps()
+        until = time.monotonic() + deps.count_wait_seconds
+        while True:
+            work, started = self._work_in_hand(deps)
+            # The thread asks ClickHouse what is ready, so that is inside the wait too.
+            if not wait([work], timeout=max(0, until - time.monotonic())).done:
+                break
+            if work.exception() is not None:
+                break
+            if started:
+                return work.result().decisions
+        last = self._read_last
+        return None if last is None else last.decisions
+
+    def _work_in_hand(self, deps: PassDeps) -> tuple[Future[_Read], bool]:
+        """The work-out that is running, else one started now, and whether it was."""
         with self._starting:
             running = self._running
-            if running is not None and (
-                not running.done()
-                or (running is not self._told and running.exception() is not None)
-            ):
+            if running is not None and not running.done():
                 return running, False
             work: Future[_Read] = Future()
             # A daemon, so a shutdown doesn't wait for it.
@@ -347,6 +360,8 @@ class RulePass:
             with self._working:
                 last = self._read_last
                 if last is None or not self._holds(deps, last):
+                    # A count must not be given from inputs known to have changed.
+                    self._read_last = None
                     snapshot = self._read(deps)
                     found = tuple(self._work_out(deps, snapshot, {}).decisions)
                     ready = tuple(
@@ -356,7 +371,7 @@ class RulePass:
                     last = _Read(snapshot.signature, day, ready, found)
                     self._read_last = last
         except BaseException as exc:  # unresolved, every later read would wait on it
-            logger.warning("The rules were not worked out for a read", reason=str(exc))
+            logger.warning("The rules were not worked out for a read", reason=_reason(exc))
             work.set_exception(exc)
         else:
             work.set_result(last)
@@ -633,6 +648,12 @@ class RulePass:
                 self._followed = (tree, time.monotonic())
         except Exception as exc:  # the next pass follows them again
             logger.warning("Generated hunts not followed", error=type(exc).__name__)
+
+
+def _reason(exc: BaseException) -> str:
+    """What a log line says of *exc*: the pass's own reason, or the kind of failure."""
+    own = isinstance(exc, PassStoppedError | TrialUnavailableError)
+    return str(exc) if own else failure_reason(exc)
 
 
 @contextmanager

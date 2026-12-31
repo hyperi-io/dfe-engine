@@ -129,6 +129,11 @@ class DfeSecrets:
         self._backoff = tuple(backoff)
         self._sleep = sleep
 
+    @property
+    def provider(self) -> str:
+        """The provider every call goes to, such as ``openbao`` or ``aws``."""
+        return self._provider
+
     def _full(self, path: str) -> str:
         if self._provider in _ROOTED:
             return str(Path(self._root) / path)

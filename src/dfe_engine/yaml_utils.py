@@ -21,21 +21,26 @@ Usage:
 import copy
 import math
 import os
+import re
 import tempfile
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import _CacheInfo
 from io import StringIO
 from pathlib import Path
 from typing import Any
 
+import yaml
 from ruamel.yaml import YAML, MappingNode, YAMLError
 from ruamel.yaml.error import MarkedYAMLError
+from ruamel.yaml.resolver import implicit_resolvers
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.logger import logger
 
+from dfe_engine.schema_cache import reseed_clears
 from dfe_engine.yaml_health import FailureReason, write_health
 
 # ruamel YAML instances carry mutable parser/emitter state and are NOT
@@ -130,8 +135,10 @@ def _safe_load(text: str, name: str) -> Any:
     """Load *text*, whose errors give their kind, *name* and any line, and none of its content."""
     stream = StringIO(text)
     stream.name = name  # ruamel names the file in its errors from this.
+    loader = _safe()
+    _local.safe = None  # ruamel can carry state out of a document it refuses into the next load.
     try:
-        data = _safe().load(stream)
+        data = loader.load(stream)
     except RecursionError as exc:  # ruamel recurses per nesting level, and 1,000 levels hit it
         raise YamlLimitError(f"{name}: nested deeper than the parser can follow") from exc
     except MarkedYAMLError as exc:
@@ -144,6 +151,9 @@ def _safe_load(text: str, name: str) -> Any:
         raise exc from None
     except LookupError:  # ruamel looks up a tagged bool's word and an int's first digit
         raise ValueError(f"{name}: a value in it can't be built") from None
+    # ruamel keeps a %YAML directive's version for every later load of the same loader.
+    if "%YAML" not in text:
+        _local.safe = loader
     return _alias_bounded(data, text, name)
 
 
@@ -165,8 +175,64 @@ def yaml_load(source: str | Path) -> Any:
         return _safe_load(f.read(), str(path))
 
 
+_PARSED_MIN_CHARGE = 512
+"""What each kept file counts against its limit at least, so empty files still evict."""
+
+
+class _KeptParses:
+    """The last parse of each file, the least recently used out first past *max_bytes* of source."""
+
+    def __init__(self, max_bytes: int) -> None:
+        self._max_bytes = max_bytes
+        self._held: OrderedDict[str, tuple[bytes, Any]] = OrderedDict()
+        self._bytes = self._hits = self._misses = 0
+        self._lock = threading.Lock()
+
+    def load(self, raw: bytes, name: str, *, keep: bool = True) -> Any:
+        """Return a copy of what *raw* holds, keeping its parse for the next call if *keep*."""
+        with self._lock:
+            held = self._held.get(name)
+            if held is not None and held[0] == raw:
+                self._held.move_to_end(name)
+                self._hits += 1
+            else:
+                held = None
+                self._misses += 1
+        if held is not None:
+            return copy.deepcopy(held[1])
+        data = yaml_load_bytes(raw, name)
+        if keep and len(raw) <= self._max_bytes:
+            self._keep(raw, name, copy.deepcopy(data))
+        return data
+
+    def _keep(self, raw: bytes, name: str, data: Any) -> None:
+        with self._lock:
+            if (old := self._held.pop(name, None)) is not None:
+                self._bytes -= _charge(old[0])
+            self._held[name] = (raw, data)
+            self._bytes += _charge(raw)
+            while self._bytes > self._max_bytes:
+                _, (evicted, _) = self._held.popitem(last=False)
+                self._bytes -= _charge(evicted)
+
+    def cache_clear(self) -> None:
+        """Drop every parse."""
+        with self._lock:
+            self._held.clear()
+            self._bytes = self._hits = self._misses = 0
+
+    def cache_info(self) -> _CacheInfo:  # noqa: V105
+        """Return the counts a functools cache gives, with its size in files and no maximum."""
+        with self._lock:
+            return _CacheInfo(self._hits, self._misses, None, len(self._held))
+
+
+def _charge(raw: bytes) -> int:
+    return max(len(raw), _PARSED_MIN_CHARGE)
+
+
 _PARSED_MAX_BYTES = 4 * 1024 * 1024
-"""Source bytes of the files :func:`yaml_load_cached` keeps, least recently used out first.
+"""Source bytes of the files :func:`yaml_load_cached` keeps.
 
 A parse holds about 12 times its source, so this keeps the cache near 50 MiB.
 """
@@ -174,12 +240,7 @@ A parse holds about 12 times its source, so this keeps the cache near 50 MiB.
 _PARSED_MAX_FILE_BYTES = 16 * 1024
 """Larger files are parsed every time."""
 
-_PARSED_MIN_CHARGE = 512
-"""What each kept file counts against the budget at least, so empty files still evict."""
-
-_parsed: OrderedDict[str, tuple[bytes, Any]] = OrderedDict()
-_parsed_bytes = 0
-_parsed_lock = threading.Lock()
+_parsed = _KeptParses(_PARSED_MAX_BYTES)
 
 
 def yaml_load_cached(source: str | Path) -> Any:
@@ -200,34 +261,13 @@ def yaml_load_cached(source: str | Path) -> Any:
         YAMLError: If the YAML is invalid
         FileNotFoundError: If the file doesn't exist
     """
-    global _parsed_bytes
     path = Path(source)
-    name = str(path)
     if path.stat().st_size > _PARSED_MAX_FILE_BYTES:
         return yaml_load(path)
     raw = path.read_bytes()
-    with _parsed_lock:
-        hit = _parsed.get(name)
-        if hit is not None and hit[0] == raw:
-            _parsed.move_to_end(name)
-            return copy.deepcopy(hit[1])
-    data = yaml_load_bytes(raw, name)
-    if len(raw) > _PARSED_MAX_FILE_BYTES or b"&" in raw:
-        return data  # An anchor lets aliases expand a small file far past its charged size.
-    with _parsed_lock:
-        old = _parsed.pop(name, None)
-        if old is not None:
-            _parsed_bytes -= _charge(old[0])
-        _parsed[name] = (raw, copy.deepcopy(data))
-        _parsed_bytes += _charge(raw)
-        while _parsed_bytes > _PARSED_MAX_BYTES:
-            _, (evicted, _) = _parsed.popitem(last=False)
-            _parsed_bytes -= _charge(evicted)
-    return data
-
-
-def _charge(raw: bytes) -> int:
-    return max(len(raw), _PARSED_MIN_CHARGE)
+    # An anchor lets aliases expand a small file far past its charged size.
+    keep = len(raw) <= _PARSED_MAX_FILE_BYTES and b"&" not in raw
+    return _parsed.load(raw, str(path), keep=keep)
 
 
 def yaml_load_bytes(raw: bytes, name: str) -> Any:
@@ -238,6 +278,104 @@ def yaml_load_bytes(raw: bytes, name: str) -> Any:
         UnicodeDecodeError: If it isn't UTF-8
     """
     return _safe_load(raw.decode("utf-8"), name)
+
+
+class _NeedsRuamelError(Exception):
+    """A document libyaml might read otherwise than ruamel does."""
+
+
+# The parsers part on tabs, odd line breaks, a BOM, directives, "..." and spaces-only lines, and a block header's "#".
+_PARSERS_DIFFER = re.compile(
+    "[\t\x85\u2028\u2029\ufeff]|\r(?!\n)|^%|^[.]{3}|^ +\r?$|[|>][-+0-9]*#", re.MULTILINE
+)
+
+_MOST_NESTED = 100
+
+# What a YAML 1.2 plain scalar can be besides a string, by ruamel's own patterns.
+_TYPED = tuple(pattern for version, _, pattern, _ in implicit_resolvers if (1, 2) in version)
+_NULLS = frozenset({"", "~", "null", "Null", "NULL"})
+_BOOLS = {
+    "true": True,
+    "True": True,
+    "TRUE": True,
+    "false": False,
+    "False": False,
+    "FALSE": False,
+}
+_DECIMAL = re.compile(r"0|-?[1-9][0-9]*")
+
+
+def _scalar(event: yaml.ScalarEvent) -> Any:
+    if event.anchor or event.tag:
+        raise _NeedsRuamelError
+    value = event.value
+    if not event.implicit[0]:  # quoted or a block, so a string
+        return value
+    if not any(pattern.match(value) for pattern in _TYPED):
+        return value
+    if value in _NULLS:
+        return None
+    if value in _BOOLS:
+        return _BOOLS[value]
+    if _DECIMAL.fullmatch(value):
+        return int(value)
+    raise _NeedsRuamelError
+
+
+def _libyaml_load(text: str) -> Any:
+    """Build *text*'s document from libyaml's events, where only one reading is possible."""
+    if _PARSERS_DIFFER.search(text):
+        raise _NeedsRuamelError
+    documents: list[Any] = []
+    # Each open collection's items, a mapping's as key, value, key, value.
+    nested: list[list[Any]] = [documents]
+    flow_depth = 0
+    for event in yaml.parse(text, Loader=yaml.CSafeLoader):
+        if isinstance(event, yaml.ScalarEvent):
+            nested[-1].append(_scalar(event))
+        elif isinstance(event, yaml.CollectionStartEvent):
+            if event.anchor or event.tag or len(nested) > _MOST_NESTED:
+                raise _NeedsRuamelError
+            flow_depth += bool(event.flow_style)  # what a flow collection holds is flow too
+            nested.append([])
+        elif isinstance(event, yaml.CollectionEndEvent):
+            items = nested.pop()
+            if flow_depth:
+                if items:  # flow context is where the two scanners part
+                    raise _NeedsRuamelError
+                flow_depth -= 1
+            if isinstance(event, yaml.SequenceEndEvent):
+                nested[-1].append(items)
+                continue
+            keys = items[::2]
+            found = dict(zip(keys, items[1::2], strict=True))
+            if len(found) != len(keys):
+                raise _NeedsRuamelError
+            nested[-1].append(found)
+        elif isinstance(event, yaml.AliasEvent):
+            raise _NeedsRuamelError
+    # A scalar or list at the root is rare, and a block scalar there reads two ways.
+    if len(documents) != 1 or not isinstance(documents[0], dict):
+        raise _NeedsRuamelError
+    return documents[0]
+
+
+def yaml_load_stored(raw: bytes, name: str) -> Any:
+    """:func:`yaml_load_bytes`, many times faster for the plain YAML the engine writes.
+
+    libyaml reads a file only where it gives what ruamel would, and ruamel reads the
+    rest, so what is accepted and every error stay ruamel's.
+
+    Raises:
+        YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
+        UnicodeDecodeError: If it isn't UTF-8
+    """
+    if yaml.__with_libyaml__:
+        try:
+            return _libyaml_load(raw.decode("utf-8"))
+        except _NeedsRuamelError, yaml.YAMLError, TypeError, ValueError:
+            pass  # ruamel reads it, and words what is wrong with it
+    return yaml_load_bytes(raw, name)
 
 
 _scoped_parses: ContextVar[dict[bytes, Any] | None] = ContextVar("yaml_scoped_parses", default=None)
@@ -277,6 +415,36 @@ def yaml_load_scoped(source: str | Path) -> Any:
     data = yaml_load_bytes(raw, str(path))
     parses[raw] = copy.deepcopy(data)
     return data
+
+
+_SCHEMAS_MAX_BYTES = 8 * 1024 * 1024
+"""Source bytes of the files :func:`yaml_load_kept` keeps, at about 7 bytes of memory each.
+
+The bundled pack's four sources read 0.3 MB of schemas, and the largest file shipped is 0.5 MB.
+"""
+
+_schemas = reseed_clears(_KeptParses(_SCHEMAS_MAX_BYTES))
+
+
+def yaml_load_kept(source: str | Path) -> Any:
+    """Load YAML from a file of any size, keeping the parse while the file holds the same bytes.
+
+    For the few files an engine reads on most requests, such as its schema tree.
+    The least recently used go first past 8 MiB of source, and a re-seed drops them all.
+    Each caller gets its own copy.
+
+    Args:
+        source: Path to the YAML file
+
+    Returns:
+        Parsed YAML content
+
+    Raises:
+        YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
+        FileNotFoundError: If the file doesn't exist
+    """
+    path = Path(source)
+    return _schemas.load(path.read_bytes(), str(path))
 
 
 def yaml_load_string_scoped(content: str) -> Any:

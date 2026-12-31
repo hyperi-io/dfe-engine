@@ -7,7 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Sigma rules as feed items, over the shipped field maps."""
 
-from typing import override
+from typing import Any, override
 
 import pytest
 
@@ -332,9 +332,22 @@ class _Counted(FieldMapRegistry):
         return super().rule_steps(standard)
 
 
-def test_a_copy_for_one_pass_resolves_each_source_once(sigma):
+class _Parsing(SigmaFeedType):
+    """The Sigma type, noting each rule text that it or a copy of it parses."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.loaded: list[str] = []
+
+    @override
+    def _load(self, body: str) -> Any:
+        self.loaded.append(body)
+        return super()._load(body)
+
+
+def test_a_copy_for_one_pass_parses_each_rule_and_resolves_each_source_once(sigma):
     maps = _Counted(field_maps_directory="")
-    held = SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
+    held = _Parsing(field_maps=lambda: maps, default_standard=lambda: "ecs")
     view = _view("windows")
     other = _view("windows", "_org_id winlog.event_data.EventKind", name="audit")
     asks = [(_rule(), view), (_rule(level="low"), view), (_rule(), other)]
@@ -342,9 +355,11 @@ def test_a_copy_for_one_pass_resolves_each_source_once(sigma):
     one_pass = held.for_pass()
     bound = [one_pass.bind(*ask) for ask in asks]
 
-    assert maps.resolved == 2
+    assert (maps.resolved, len(held.loaded)) == (2, 2)
     assert bound == [sigma.bind(*ask) for ask in asks]
     assert bound[0] != bound[2]
+    assert one_pass.describe(_rule()) == sigma.describe(_rule())
+    assert len(held.loaded) == 2
     held.for_pass().bind(_rule(), view)
     held.bind(_rule(), view)
-    assert maps.resolved == 4
+    assert (maps.resolved, len(held.loaded)) == (4, 4)

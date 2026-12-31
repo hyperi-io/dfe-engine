@@ -10,9 +10,11 @@
 import itertools
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,7 @@ from dfe_engine.feeds.store import (
     read_feed_files,
     take_running_rules,
 )
+from dfe_engine.gitcrud import engine
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import pr_branch_name
 from dfe_engine.gitops.repo import GitopsRepo
@@ -144,6 +147,13 @@ def add_group(api: TestClient, name: str = "windows", **changes: Any) -> None:
         pytest.param({"every": "5s"}, NEW, 422, None, id="too_often"),
         pytest.param({"location": "file:///etc"}, NEW, 422, None, id="file_url"),
         pytest.param({"location": "https://[r.git"}, NEW, 422, "validation_error", id="no_url"),
+        pytest.param(
+            {"location": "https://name:pa55/w0rd@git.invalid/x"},
+            NEW,
+            422,
+            "validation_error",
+            id="port_in_words",
+        ),
         pytest.param(
             {"location": "https://127.0.0.1/r.git"}, NEW, 422, "host_blocked", id="loopback"
         ),
@@ -943,7 +953,7 @@ def _join_work_outs() -> None:
             assert not thread.is_alive()
 
 
-def test_a_work_out_that_fails_after_its_reader_left_answers_the_next_read(api, app):
+def test_a_work_out_that_fails_after_its_reader_left_is_done_again(api, app):
     add_feed(api)
     app.state.gitcrud.repo.publish({"config/feeds/core.yaml": "[not: valid"}, "cfg: damage")
     app.state.settings.feeds.read_wait_seconds = 0
@@ -951,14 +961,15 @@ def test_a_work_out_that_fails_after_its_reader_left_answers_the_next_read(api, 
     with _tree_held(app):
         gave_up = api.get("/api/v1/rule-decisions")
     _join_work_outs()
-    told = api.get("/api/v1/rule-decisions")
     with _tree_held(app):
         afresh = api.get("/api/v1/rule-decisions")
     _join_work_outs()
+    app.state.settings.feeds.read_wait_seconds = 60
+    told = api.get("/api/v1/rule-decisions")
 
-    codes = [(read.status_code, read.json()["code"]) for read in (gave_up, told, afresh)]
+    codes = [(read.status_code, read.json()["code"]) for read in (gave_up, afresh, told)]
     loading = (503, "feeds_loading")
-    assert codes == [loading, (409, "file_unreadable"), loading]
+    assert codes == [loading, loading, (409, "file_unreadable")]
     assert "core" in told.json()["detail"]
 
 
@@ -985,6 +996,7 @@ def test_a_group_and_an_item_say_what_runs_for_the_orgs_a_caller_sees(
     counter.ready_tenants = {"org_a", "org_b"}
     counter.matches = {("x", "org_a"): 500, ("x", "org_b"): 600}
     app.state.rule_trials = counter
+    app.state.settings.feeds.count_wait_seconds = 60
 
     def counts() -> dict[str, int]:
         [listed] = api.get("/api/v1/rule-groups").json()["items"]
@@ -1019,48 +1031,71 @@ def _limits(**limits: int) -> dict[str, Any]:
 
 
 _TO_DECIDE = {"noisy", "unmeasured", "version_waiting", "name_taken"}
+_NOISY_A = {("x", "org_a"): 500}
+_MINE = ("rule", "name: mine\n")
+
+
+def _choice_now(**use: Any) -> dict[str, Any]:
+    return {"sources": {"test-source": {"org_a": use}}}
 
 
 @pytest.mark.parametrize(
     ("matches", "fails", "then", "decide"),
     [
-        pytest.param({}, {}, {}, (0, 0), id="runs_for_both"),
-        pytest.param({("x", "org_a"): 500}, {}, {}, (1, 1), id="noisy_for_the_caller"),
-        pytest.param({("x", "org_b"): 500}, {}, {}, (1, 0), id="noisy_for_another"),
+        pytest.param({}, {}, [], (0, 0), id="runs_for_both"),
+        pytest.param(_NOISY_A, {}, [], (1, 1), id="noisy_for_the_caller"),
+        pytest.param({("x", "org_b"): 500}, {}, [], (1, 0), id="noisy_for_another"),
+        pytest.param({**_NOISY_A, ("x", "org_b"): 600}, {}, [], (1, 1), id="noisy_for_both"),
+        pytest.param({}, {("x", "org_b"): "too slow"}, [], (1, 0), id="not_measured"),
         pytest.param(
-            {("x", "org_a"): 500, ("x", "org_b"): 600}, {}, {}, (1, 1), id="noisy_for_both"
+            {}, {("x", "org_a"): "too slow"}, [("day", 1)], (0, 0), id="not_measured_the_day_before"
         ),
-        pytest.param({}, {("x", "org_b"): "too slow"}, {}, (1, 0), id="not_measured"),
         pytest.param(
-            {("y", "org_b"): 500}, {}, {"body": "wants: y"}, (1, 0), id="newer_version_noisy"
+            {("y", "org_b"): 500},
+            {},
+            [("body", "wants: y"), ("pass", None)],
+            (1, 0),
+            id="newer_version_noisy",
         ),
         pytest.param(
             {},
             {("y", "org_a"): "too slow"},
-            {"body": "wants: y"},
+            [("body", "wants: y"), ("pass", None)],
             (1, 1),
             id="newer_version_not_measured",
         ),
-        pytest.param({}, {}, {"rule": "name: mine\n"}, (1, 1), id="a_person_s_rule_has_the_name"),
-        pytest.param({}, {}, {"rule": "[broken\n"}, (1, 1), id="its_file_cannot_be_read"),
+        pytest.param({}, {}, [_MINE], (1, 1), id="a_person_s_rule_has_the_name"),
+        pytest.param({}, {}, [("rule", "[broken\n")], (1, 1), id="its_file_cannot_be_read"),
         pytest.param(
-            {("x", "org_a"): 500}, {}, {"choice": _limits(org_a=500)}, (0, 0), id="limit_raised"
+            {}, {}, [_MINE, ("hunt", "[broken\n")], (0, 0), id="named_but_the_hunt_is_broken"
         ),
+        pytest.param({}, {}, [_MINE, ("schema", "[broken\n")], (0, 0), id="named_but_no_table"),
+        pytest.param({}, {}, [_MINE, ("disabled", None)], (0, 0), id="named_but_disabled"),
+        pytest.param(_NOISY_A, {}, [("disabled", None)], (0, 0), id="noisy_but_disabled"),
+        pytest.param(_NOISY_A, {}, [("choice", _limits(org_a=500))], (0, 0), id="limit_raised"),
         pytest.param(
             {("x", "org_a"): 90, ("x", "org_b"): 500},
             {},
-            {"choice": _limits(org_a=50, org_b=500)},
+            [("choice", _limits(org_a=50, org_b=500))],
             (0, 0),
             id="limit_raised_for_another",
         ),
         pytest.param(
-            {("x", "org_a"): 500},
+            {**_NOISY_A, ("x", "org_b"): 500},
             {},
-            {"choice": {"sources": {"test-source": {"org_a": {"stop": True}}}}},
+            [("choice", {"edit": "wants: y"})],
             (0, 0),
-            id="stopped",
+            id="noisy_text_edited",
         ),
-        pytest.param({("x", "org_a"): 500}, {}, {"choice": {"off": True}}, (0, 0), id="off"),
+        pytest.param(_NOISY_A, {}, [("choice", _choice_now(stop=True))], (0, 0), id="stopped"),
+        pytest.param(
+            _NOISY_A,
+            {},
+            [("choice", _choice_now(stop=True)), ("pass", None), ("choice", _limits(org_b=100))],
+            (1, 1),
+            id="stop_taken_back",
+        ),
+        pytest.param(_NOISY_A, {}, [("choice", {"off": True})], (0, 0), id="off"),
     ],
 )
 def test_a_group_counts_the_rules_one_of_its_orgs_has_to_decide_on(
@@ -1076,15 +1111,35 @@ def test_a_group_counts_the_rules_one_of_its_orgs_has_to_decide_on(
     counter.ready_tenants = {"org_a", "org_b"}
     counter.matches, counter.fails = matches, fails
     app.state.rule_trials = counter
+    app.state.settings.feeds.count_wait_seconds = 60
     assert pass_now(app).state is PassState.DONE
-    if "body" in then:
-        add_items(app, "core", {**item, "body": then["body"]})
-        assert pass_now(app).state is PassState.DONE
-    if "rule" in then:
-        _write(app, f"rules/{rule_name('test-source', 'core', 'one')}", then["rule"])
-    if "choice" in then:
-        made = put(api, f"{FEEDS}/core/items/one/choice", then["choice"])
+
+    def later(days: int) -> None:
+        deps = app.state.rule_pass._deps
+        day = datetime.now(UTC).date() + timedelta(days=days)
+        app.state.rule_pass._deps = lambda: replace(deps(), today=lambda: day)
+
+    def choose(choice: dict[str, Any]) -> None:
+        path = f"{FEEDS}/core/items/one/choice"
+        made = put(api, path, choice, etag=api.get(path).headers.get("ETag"))
         assert made.status_code == 200, made.text
+
+    def pass_again(_: object) -> None:
+        assert pass_now(app).state is PassState.DONE
+
+    schema = Path(api_settings.schemas.schemas_dir) / "meta" / "events.yaml"
+    steps = {
+        "body": lambda body: add_items(app, "core", {**item, "body": body}),
+        "pass": pass_again,
+        "rule": lambda text: _write(app, f"rules/{rule_name('test-source', 'core', 'one')}", text),
+        "hunt": lambda text: _write(app, "hunts/feeds_test-source", text),
+        "schema": lambda text: schema.write_text(text, encoding="utf-8"),
+        "disabled": lambda _: api.patch("/api/v1/sources/test-source", json={"enabled": False}),
+        "choice": choose,
+        "day": later,
+    }
+    for step, given in then:
+        steps[step](given)
 
     def to_decide() -> int:
         [group] = api.get(GROUPS).json()["items"]
@@ -1097,6 +1152,45 @@ def test_a_group_counts_the_rules_one_of_its_orgs_has_to_decide_on(
     every = to_decide()
     _org_admin(api, app, "org_a")
     assert (every, to_decide()) == decide
+
+
+def test_a_group_has_no_count_to_decide_on_until_the_rules_are_worked_out(
+    api, app, api_settings, sample_source
+):
+    add_source(api, api_settings, sample_source)
+    add_feed(api)
+    add_items(app, "core", {"id": "one", "body": "wants: x", "labels": {"level": "high"}})
+    add_group(api)
+    counter = Counter()
+    let_go = threading.Event()
+    counter.on_ready = lambda: let_go.wait(60)
+    app.state.rule_trials = counter
+    app.state.settings.feeds.count_wait_seconds = 0
+    app.state.settings.feeds.read_wait_seconds = 30
+
+    def to_decide() -> list[int | None]:
+        [group] = api.get(GROUPS).json()["items"]
+        rows = [group, api.get(f"{GROUPS}/windows").json()]
+        assert [row["counts"]["items"] for row in rows] == [1, 1]
+        return [row["counts"]["to_decide"] for row in rows]
+
+    try:
+        started = time.monotonic()
+        assert to_decide() == [None, None]
+        # A count read gives up after its own wait, not after a decisions read's.
+        assert time.monotonic() - started < 20
+    finally:
+        let_go.set()
+    _join_work_outs()
+    app.state.settings.feeds.count_wait_seconds = 60
+    assert to_decide() == [0, 0]
+
+    app.state.gitcrud.repo.publish({"config/feeds/bad.yaml": "[not: valid"}, "cfg: damage")
+    assert to_decide() == [None, None]
+    told = api.get("/api/v1/rule-decisions")
+    assert (told.status_code, told.json()["code"]) == (409, "file_unreadable")
+    app.state.gitcrud.repo.publish({}, "cfg: repair", ["config/feeds/bad.yaml"])
+    assert to_decide() == [0, 0]
 
 
 def test_a_source_no_rule_is_written_for_is_named_in_the_feed(api, sample_source):
@@ -1160,7 +1254,9 @@ def test_a_sync_whose_fetch_fails_is_a_failed_operation(api, app):
     done = _sync_operation(api, app, "core")
 
     assert done["response"] is None, done
-    assert "absent" in done["error"]["detail"], done
+    detail = done["error"]["detail"]
+    assert "there is no directory at the feed's location and subdir" in detail, done
+    assert "absent" not in detail, done
     assert api.get(f"{FEEDS}/core").json()["last_fetch"]["state"] == "failed"
 
 
@@ -1340,6 +1436,48 @@ _FIRST = _item_text("one", "first")
 _OUTSIDE = Path("outside.yaml")
 
 
+_HELD = "hunter2pw"
+_ADDRESS = f"https://bot:{_HELD}@x.example/r.git"
+
+
+@pytest.mark.parametrize(
+    ("stored", "says"),
+    [
+        pytest.param(
+            f"location: {_ADDRESS}\nlocation: {_ADDRESS}\n", "line 2 is not valid", id="twice"
+        ),
+        pytest.param(
+            f"type: sigma\nfrom: git\nlocation: [{_ADDRESS}]\n",
+            "the value of location is not valid",
+            id="a_value_of_the_wrong_kind",
+        ),
+        pytest.param(
+            "type: sigma\nfrom: git\n", "the value of location is missing", id="a_key_missing"
+        ),
+        pytest.param(
+            f"type: sigma\nfrom: git\nlocation: {_ADDRESS}\n",
+            "its content is not valid",
+            id="the_whole_refused",
+        ),
+        pytest.param(f"every: !!int {_HELD}\n", "its content is not valid", id="unbuildable"),
+    ],
+)
+def test_a_feed_file_that_does_not_load_gives_its_reason_in_fixed_words(api, app, stored, says):
+    app.state.gitcrud.repo.publish({"config/feeds/held.yaml": stored}, "cfg: held")
+
+    one = api.get(f"{FEEDS}/held")
+    over = put(api, f"{FEEDS}/held", feed_body())
+    [swept] = read_feed_files(app.state.gitcrud).broken
+
+    # A file that parses is there for a create, whatever its model says of it.
+    assert (one.status_code, over.status_code) in ((409, 409), (409, 412)), one.text
+    given = [one.json()["detail"], str(swept)]
+    if over.status_code == 409:
+        given.append(over.json()["detail"])
+    assert all(says in text for text in given), given
+    assert _HELD not in " ".join([*given, over.text])
+
+
 @pytest.mark.parametrize(
     ("writes", "titles", "broken"),
     [
@@ -1395,15 +1533,13 @@ def test_no_read_parses_the_files_that_grow_with_a_feed_while_it_holds_the_tree(
     _write(app, "hunts/feeds_wef", hunt)
     gc = app.state.gitcrud
     held: list[str] = []
-    load = yaml_utils._safe_load
 
-    def noted(text: str, name: str) -> Any:
+    def noted(name: str) -> None:
         scaled = any(folder in name for folder in ("/catalogue/", "/rules/", "/hunts/"))
         if scaled and gc.repo._lock._is_owned():
             held.append(Path(name).stem)
-        return load(text, name)
 
-    monkeypatch.setattr(yaml_utils, "_safe_load", noted)
+    _on_parse(monkeypatch, noted)
     asked = {"feed": "core", "match": {"level": ["high"]}, "orgs": ["org_a"]}
     reads = {
         "feeds": lambda: api.get(FEEDS),
@@ -1471,18 +1607,53 @@ def test_reads_on_two_threads_see_whole_files_while_a_third_writes(api, app):
 _SIGMAHQ = 3163
 
 
+def _on_parse(monkeypatch, note: Callable[[str], None]) -> None:
+    """Call *note* with the name of each YAML text parsed, by either of the two parsers."""
+    for module, attr in ((yaml_utils, "_safe_load"), (engine, "yaml_load_stored")):
+        load = getattr(module, attr)
+
+        def noted(raw: Any, name: str, load: Callable = load) -> Any:
+            note(name)
+            return load(raw, name)
+
+        monkeypatch.setattr(module, attr, noted)
+
+
 @pytest.fixture
 def parsed(monkeypatch) -> list[str]:
     """The name of each YAML text parsed from here on."""
     names: list[str] = []
-    load = yaml_utils._safe_load
-
-    def counted(text: str, name: str) -> Any:
-        names.append(name)
-        return load(text, name)
-
-    monkeypatch.setattr(yaml_utils, "_safe_load", counted)
+    _on_parse(monkeypatch, names.append)
     return names
+
+
+def test_a_read_parses_a_schema_file_only_after_it_changes(
+    api, api_settings, sample_source, parsed
+):
+    add_source(api, api_settings, sample_source)
+    schemas = Path(api_settings.schemas.schemas_dir)
+    decisions = "/api/v1/rule-decisions"
+
+    def of_the_schema() -> list[str]:
+        folders = {"registries", "common-header"}
+        return [
+            name
+            for name in parsed
+            if Path(name).is_relative_to(schemas) or folders & set(Path(name).parts)
+        ]
+
+    assert api.get(decisions).status_code == 200
+    parsed.clear()
+    assert [api.get(url).status_code for url in (decisions, FEEDS)] == [200, 200]
+    assert of_the_schema() == []
+
+    events = schemas / "meta" / "events.yaml"
+    events.write_text(
+        "columns:\n  - {name: event_name, type: string}\n  - {name: event_code, type: string}\n",
+        encoding="utf-8",
+    )
+    assert api.get(decisions).status_code == 200
+    assert of_the_schema() == [str(events)]
 
 
 def test_a_feed_the_size_of_sigmahq_is_read_again_without_parsing_it(api, app, parsed):

@@ -66,6 +66,7 @@ class Lab:
         # One table for every source, where set.
         self.table: str | None = None
         self.read_wait: float = 60
+        self.count_wait: float = 60
         self.names = ["wef"]
         self.pass_ = RulePass(self.deps)
 
@@ -106,6 +107,7 @@ class Lab:
             cron="*/15 * * * *",
             today=lambda: self.today,
             read_wait_seconds=self.read_wait,
+            count_wait_seconds=self.count_wait,
         )
 
     def put(self, cls: str, name: str, doc: dict[str, Any]) -> None:

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx2
 from scalo.api import ProblemError
 from scalo.logger import logger
 from scalo.outbound import BlockedUrlError
@@ -48,6 +49,8 @@ from dfe_engine.feeds.store import (
     CHOICES,
     FEEDS,
     GROUPS,
+    HUNTS,
+    RULES,
     FeedFiles,
     FeedRule,
     item_name,
@@ -61,6 +64,8 @@ from dfe_engine.feeds.upstream import (
     Deadline,
     Upstream,
     UpstreamError,
+    failure_reason,
+    host_of,
     read_directory,
     read_git,
     read_valhalla,
@@ -179,15 +184,30 @@ class _Snapshot:
         return any(group.asks_for(item.id, item.labels) for group in self.groups.values())
 
 
+# What each code of a BlockedUrlError means for a feed.
+_BLOCKED = {
+    "bad_url": "location isn't a URL",
+    "bad_url_scheme": "location must be http(s)",
+    "host_blocked": "the host is blocked",
+    "host_not_allowed": "the host isn't an allowed host",
+}
+
+
 class _Refused(Exception):
     """The fetch can't run, for the reason given."""
 
 
 def _snapshot(crud: GitCrud, name: str) -> _Snapshot:
-    with crud.reading():
-        head = crud.head_revision()
-        feed_files = take_feed_files(crud)
-        running = take_running_rules(crud, name)
+    try:
+        with crud.reading():
+            head = crud.head_revision()
+            feed_files = take_feed_files(crud)
+            running = take_running_rules(crud, name)
+    except OSError as exc:
+        kinds = (FEEDS, GROUPS, CHOICES, CATALOGUE, RULES, HUNTS)
+        within = Path(str(exc.filename or "").removeprefix(str(crud.repo_path))).parts
+        kind = next((kind for kind in kinds if kind in within), "a file")
+        raise _Refused(f"{kind} in the deploy repo can't be read: {failure_reason(exc)}") from None
     files: FeedFiles = feed_files()
     rules = running()
     broken = [error.path for error in files.broken]
@@ -368,7 +388,10 @@ def _review_of(
     except ForgeError as exc:
         if not exc.exists:
             logger.warning(
-                "A review was not found or opened", feed=name, branch=branch, reason=str(exc)
+                "A review was not found or opened",
+                feed=name,
+                branch=branch,
+                reason=failure_reason(exc),
             )
         return None
 
@@ -376,7 +399,11 @@ def _review_of(
 def _read_upstream(
     deps: FetchDeps, name: str, feed: Feed, known: str | None, deadline: Deadline
 ) -> Upstream | None:
-    check_reach(feed, deps.settings)
+    try:
+        check_reach(feed, deps.settings)
+    except BlockedUrlError as exc:
+        why = _BLOCKED.get(exc.code, "the engine may not call it")
+        raise _Refused(f"couldn't fetch from {host_of(feed.location)}: {why}") from None
     feed_type = deps.types.get(feed.type)
     if feed_type is None:
         raise _Refused(f"this engine reads no feed type {feed.type!r}")
@@ -387,7 +414,11 @@ def _read_upstream(
         try:
             token = deps.secrets.get(feed.secret_path)
         except Exception as exc:  # whatever the backend raises, the feed isn't fetched
-            raise _Refused(f"secret_path can't be read: {type(exc).__name__}") from exc
+            fault, why = type(exc).__name__, failure_reason(exc)
+            said = why if fault in why else f"{fault}, {why}"
+            raise _Refused(
+                f"secret_path can't be read from the {deps.secrets.provider} backend: {said}"
+            ) from exc
     tls = OutboundTls(deps.settings.crypto_profile)
     most = deps.settings.feeds
     bounds = Bounds(bytes=most.max_bytes, files=most.max_files)
@@ -620,6 +651,15 @@ def _fetch(
     return FetchResult(FetchState.BUSY, "the deploy repo kept changing under the fetch")
 
 
+def _fault(exc: ForgeError | OSError) -> str:
+    """:func:`failure_reason`, naming the forge's host where the forge refused."""
+    refused = exc.__cause__
+    if isinstance(exc, ForgeError) and isinstance(refused, httpx2.HTTPStatusError):
+        host = host_of(str(refused.request.url))
+        return f"the forge at {host} answered HTTP {refused.response.status_code}"
+    return failure_reason(exc)
+
+
 def fetch_feed(
     deps: FetchDeps, name: str, *, actor: str, confirm: str = "", dry_run: bool = False
 ) -> FetchResult:
@@ -637,14 +677,9 @@ def fetch_feed(
             if held is None:
                 return FetchResult(FetchState.BUSY, "another engine is fetching it")
             return _fetch(deps, name, held, actor=actor, confirm=confirm, dry_run=dry_run)
-    except (
-        _Refused,
-        UpstreamError,
-        LeaseLostError,
-        ForgeError,
-        ProblemError,
-        BlockedUrlError,
-        OSError,
-    ) as exc:
-        logger.warning("A feed was not fetched", feed=name, reason=str(exc))
-        return FetchResult(FetchState.FAILED, str(exc))
+    except (_Refused, UpstreamError, LeaseLostError, ProblemError) as exc:
+        why = str(exc)
+    except (ForgeError, OSError) as exc:
+        why = f"the fetch failed: {_fault(exc)}"
+    logger.warning("A feed was not fetched", feed=name, reason=why)
+    return FetchResult(FetchState.FAILED, why)

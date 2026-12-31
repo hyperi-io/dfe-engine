@@ -117,6 +117,11 @@ class Decision:
     matches: int | None = None
     detail: str = ""
 
+    @property
+    def needs_a_person(self) -> bool:
+        """Whether a person decides on it, rather than it settling by itself."""
+        return self.state in {"noisy", "unmeasured", "version_waiting", "name_taken"}
+
 
 @dataclass(slots=True)
 class Change:
@@ -298,12 +303,12 @@ class Limits:
     usual: int
 
     def of(self, org: str) -> int:
-        """Return the matches a day the org accepts for this rule."""
+        """The most matches a day that *org* lets the rule have."""
         held = self.choice.for_org(self.source, org) if self.choice else None
         return held.limit if held and held.limit is not None else self.usual
 
     def stopped(self, org: str) -> bool:
-        """Return whether the org stopped this rule."""
+        """Whether *org* chose to stop the rule."""
         held = self.choice.for_org(self.source, org) if self.choice else None
         return held is not None and held.stop
 
