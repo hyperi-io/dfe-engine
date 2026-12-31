@@ -387,6 +387,7 @@ def install_exception_handlers(app: FastAPI) -> None:
         GitopsRemoteError,
         GitopsUnavailableError,
     )
+    from dfe_engine.governance import UnloadableActionError
     from dfe_engine.names import InvalidNameError
     from dfe_engine.orgs.ingest_credentials import RecordNotChangedError
     from dfe_engine.orgs.registry import UnreadableOrgError
@@ -445,6 +446,10 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(SourceUnreadableError)
     async def source_unreadable(request: Request, exc: SourceUnreadableError):
         return _answer(409, ErrorCode.CONFLICT, str(exc))
+
+    @app.exception_handler(UnloadableActionError)
+    async def action_unloadable(_request: Request, exc: UnloadableActionError):
+        return _answer(409, "file_unreadable", str(exc))
 
     # ``waking`` is true while a ClickHouse Cloud auto-wake is in flight, so the
     # console can say "warming up" and back off rather than report an outage.

@@ -197,6 +197,56 @@ def test_only_a_fire_that_meets_the_hunts_triggers_sends(tmp_path, rows, yaml_te
     assert len(hook.bodies) == delivered
 
 
+def test_a_stored_hunt_sends_to_its_own_channel(tmp_path):
+    with Webhook() as hook:
+        own = HUNT_YAML.replace("destinations:\n    - ops-webhook", f"channels:\n    - {hook.url}")
+        _tick(tmp_path, rows=5, webhook_url="json://127.0.0.1:1/unused", yaml_text=own)
+
+    assert [body["title"] for body in hook.bodies] == ["DFE Hunt Alert: brute-force"]
+
+
+_NOWHERE = [
+    "hunt alerts resolve to no destination",
+    "hunt auto-disabled with no alert destination",
+]
+
+
+@pytest.mark.parametrize(
+    ("alerts", "want"),
+    [
+        pytest.param({"channels": [{"url": "json://made-up-7731/x"}]}, _NOWHERE, id="mapping"),
+        pytest.param({"channels": [["json://made-up-7731/x"]]}, _NOWHERE, id="nested_list"),
+        pytest.param(
+            {"channels": ["json://example.invalid/x"], "enabled": "json://made-up-7731/x"},
+            ["hunt alert not written"],
+            id="in_the_wrong_field",
+        ),
+        pytest.param(
+            {"channels": ["json://example.invalid/x"], "triggers": ["json://made-up-7731/x"]},
+            ["hunt alert not written"],
+            id="as_a_trigger",
+        ),
+        pytest.param(
+            {
+                "channels": ["json://example.invalid/x"],
+                "triggers": [{"when": "json://made-up-7731/x"}],
+            },
+            ["hunt alert not written"],
+            id="as_a_condition",
+        ),
+    ],
+)
+def test_a_malformed_channel_is_logged_with_no_address(audit_events, alerts, want):
+    spec = HuntSpec(hunt_id="h", interval_seconds=60, alerts=alerts)
+
+    assert MatchNotifier().compose(spec, 3, None, 0) is None
+    notice = MatchNotifier().compose_auto_disabled(spec, "resource_limit:241", 0)
+
+    logged = [e["event"] for e in audit_events if e.get("hunt_id") == "h"]
+    assert logged == want
+    assert "made-up-7731" not in f"{audit_events} {notice}"
+
+
 def test_a_destination_that_cannot_be_reached_does_not_fail_the_fire(tmp_path):
     spec = HuntSpec(
         hunt_id="brute-force",

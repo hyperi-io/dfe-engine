@@ -3848,6 +3848,41 @@ class TestARelayCredential:
         assert resp.status_code == 200, resp.text
         assert on_loop == [False]
 
+    @pytest.mark.parametrize("deployed", [True, False], ids=["receiver", "no-receiver"])
+    @pytest.mark.parametrize("site", [True, False], ids=["site", "sender"])
+    def test_a_create_says_when_no_receiver_has_it_and_the_next_one_deployed_gets_it(
+        self, client, app, admin_headers, sources, tmp_path, site, deployed
+    ):
+        gc = _wire(app, tmp_path)
+        if not deployed:
+            gone = client.delete(RECEIVER_APP, headers=admin_headers)
+            assert gone.status_code == 200, gone.text
+
+        if site:
+            made = _site(client, admin_headers, "north", writes=_writes(acme=["dns"]))
+        else:
+            made = _create(client, admin_headers, "north", listeners=["http"])
+
+        assert made.status_code == 201, made.text
+        assert made.json()["token"]
+        if deployed:
+            assert made.json()["apps_sync_error"] is None
+        else:
+            assert "No receiver has this credential yet" in made.json()["apps_sync_error"]
+            assert not any("dfe-receiver" in line for line in made.json()["apps_synced"])
+            again = client.post(
+                "/api/v1/apps/dfe-receiver/instances",
+                json={"instance": "main"},
+                headers=admin_headers,
+            )
+            assert again.status_code == 200, again.text
+            # The pass the engine's timer runs.
+            outcome = client.portal.call(sources_api.converge_merged_deploys, app)
+            assert outcome.drift == ["dfe-receiver/main: sync routing"]
+        config = gc.get("helmvars", RECEIVER_OVERLAY)["config"]
+        assert list(config["ingest_bindings"]["credentials"]) == ["north"]
+        assert _bearer(app, "http") == f"north:{made.json()['token']}\n"
+
     def test_an_operator_makes_reads_changes_and_deletes_one(
         self, client, app, admin_headers, sources, tmp_path
     ):
@@ -4066,8 +4101,8 @@ class TestARelayCredential:
         reads = {
             "/api/v1/gitops/log": False,
             "/api/v1/apps/dfe-fetcher/main/history": False,
-            f"{classes}/actions/resources/broken/vars": True,
         }
+        unloadable = f"{classes}/actions/resources/broken/vars"
         for name in changes:
             reads[f"/api/v1/governance/actions/{name}"] = True
             reads[f"{classes}/actions/resources/{name}/vars"] = True
@@ -4078,6 +4113,12 @@ class TestARelayCredential:
             assert ("north" in shown.text) is operator_sees, (url, shown.text)
             assert "north" not in resp.text, (url, resp.text)
             assert "signed_files" not in resp.text, (url, resp.text)
+        for caller in (client, engineer):
+            headers = admin_headers if caller is client else None
+            resp = caller.get(unloadable, headers=headers)
+            assert resp.status_code == 409, resp.text
+            assert "north" not in resp.text, resp.text
+            assert "signed_files" not in resp.text, resp.text
 
     @pytest.mark.parametrize(
         ("overlay", "path", "value", "removable"),

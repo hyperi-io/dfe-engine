@@ -219,10 +219,10 @@ A raw query needs `raw_query:execute`, which only `admin` holds.
 | `/feeds/{feed}/items` | GET | The catalogue a feed brought |
 | `/feeds/{feed}/items/{item}` | GET | One item, with its text and where it runs |
 | `/feeds/{feed}/items/{item}/choice` | GET, PUT, DELETE | Overrule the engine for one item |
-| `/rule-groups` | GET | Which items run for which orgs, and how many do |
+| `/rule-groups` | GET | Which items run for which orgs, how many do and how many wait on a person |
 | `/rule-groups/{name}` | GET, PUT, DELETE | One group |
 | `/rule-groups/preview` | POST | The items a group would ask for, writing nothing |
-| `/rule-decisions` | GET | What waits on a person |
+| `/rule-decisions` | GET | What isn't running as asked, and why |
 
 [Rule feeds and rule groups](../data-plane/sigma.md) says how they work.
 
@@ -296,6 +296,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - An ingest credential update or delete that loses a race changes nothing and answers `412` when its own `If-Match` no longer matches, else `409 conflict` because another write won. The exception is a delete that has revoked the token by then.
 - A credential delete revokes the token before it removes the credential, so one that answers `503` leaves the credential there to delete again. A credential another write changes by then is kept without that token and answers `409 conflict`. A rotate gives it a new one.
 - An org disable or delete, and an edit that drops a listener, take the token off the receiver before the record changes. A `503` there leaves the record, so send the request again.
+- A create with no dfe-receiver in the deploy repo answers `201`, and `apps_sync_error` says no receiver has the credential yet. One deployed later gets it on the engine's next sync (`gitops.converge_interval_seconds`).
 - A stored update answers `200`, and `apps_sync_error` says when the receiver's bearer secrets were not rewritten.
 - An org update that changes `org_ids` or `enabled` answers `restart_required` and `apps_sync_error` as a credential write does.
 - A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.

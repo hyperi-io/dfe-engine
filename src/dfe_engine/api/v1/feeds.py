@@ -133,7 +133,11 @@ class FetchStatus(BaseModel):
     branch: str | None = None
     pr_url: str | None = None
     stops: list[str] = Field(
-        default_factory=list, description="The running rules a held fetch would stop"
+        default_factory=list,
+        description="The names of the running rules a held fetch would stop",
+    )
+    stops_titles: dict[str, str] = Field(
+        default_factory=dict, description="The title of each rule in stops, by its name"
     )
     stops_hash: str = Field(
         default="", description="What a sync sends back to let a held fetch stop them"

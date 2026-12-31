@@ -599,7 +599,7 @@ def generated(api, app, api_settings, sample_source) -> tuple[str, str]:
     add_source(api, api_settings, sample_source)
     upstream = Path(api_settings.config_dir) / "upstream"
     upstream.mkdir(parents=True)
-    wanted = {"id": "one", "wants": "x", "labels": {"level": "high"}}
+    wanted = {"id": "one", "title": "The one", "wants": "x", "labels": {"level": "high"}}
     (upstream / "a.yaml").write_text(item_file(wanted), encoding="utf-8")
     add_feed(api, **{"from": "files", "location": "upstream", "trial": {"days": 0}})
     add_group(api)
@@ -608,6 +608,24 @@ def generated(api, app, api_settings, sample_source) -> tuple[str, str]:
     assert result.state is PassState.DONE, result.detail
     [rule] = app.state.gitcrud.list("rules")
     return "feeds_test-source", rule
+
+
+def test_a_held_fetch_names_each_rule_it_would_stop_with_its_title(
+    api, app, api_settings, generated
+):
+    _, rule = generated
+    app.state.settings.feeds.large_removal_rules = 0
+    (Path(api_settings.config_dir) / "upstream" / "a.yaml").write_text("items: []\n")
+
+    result = _synced(api, app, "core")
+
+    fetched = api.get(f"{FEEDS}/core").json()["last_fetch"]
+    [listed] = api.get(FEEDS).json()["items"]
+    for said in (result, fetched, listed["last_fetch"]):
+        found = (said["state"], said["stops"], said["stops_titles"])
+        assert found == ("held", [rule], {rule: "The one"})
+    _org_admin(api, app, "org_a")
+    assert api.get(f"{FEEDS}/core").status_code == 403
 
 
 _SIGMA_RULE = """\
@@ -811,26 +829,50 @@ def test_a_rule_a_feed_takes_while_it_is_deleted_is_a_conflict(api, app, monkeyp
     assert gc.get("rules", name)["origin"] == origin
 
 
-def test_what_waits_is_listed_to_each_org_for_itself(api, app, api_settings, sample_source):
+def test_what_waits_is_listed_and_counted_to_each_org_for_itself(
+    api, app, api_settings, sample_source
+):
     add_source(api, api_settings, sample_source)
     add_feed(api, trial={"days": 1})
+    high = {"level": "high", "labels": {"level": "high"}}
     add_items(
-        app, "core", {"id": "one", "level": "high", "labels": {"level": "high"}, "body": "wants: x"}
+        app,
+        "core",
+        {"id": "one", "body": "wants: x", **high},
+        {"id": "two", "body": "reads: [nowhere]", **high},
+        {"id": "low", "body": "reads: [nowhere]"},
     )
-    add_group(api, orgs=["org_a", "org_b"])
+    assert api.post("/api/v1/orgs", json={"name": "org_c"}).status_code == 201
+    add_group(api, orgs=["org_a", "org_b", "org_c"])
+    add_group(api, "theirs", orgs=["org_b"], match={}, include=["low"])
     counter = Counter()
     counter.ready_tenants = {"org_a", "org_b"}
     counter.matches = {("x", "org_a"): 500, ("x", "org_b"): 600}
     app.state.rule_trials = counter
     assert pass_now(app).state is PassState.DONE
 
-    every = api.get("/api/v1/rule-decisions").json()["items"]
-    _org_admin(api, app, "org_a")
-    own = api.get("/api/v1/rule-decisions").json()["items"]
+    def rows() -> list[tuple[str, str, str, int | None]]:
+        read = api.get("/api/v1/rule-decisions").json()
+        [first] = api.get("/api/v1/rule-decisions", params={"page_size": 1}).json()["items"]
+        assert first == read["items"][0]
+        for page_size in (1, 50):
+            page = api.get("/api/v1/rule-decisions", params={"page_size": page_size}).json()
+            assert page["total_size"] == len(read["items"])
+        return sorted((r["item"], r["org"], r["state"], r["matches"]) for r in read["items"])
 
-    assert [(row["org"], row["matches"]) for row in every] == [("org_a", 500), ("org_b", 600)]
-    assert [(row["state"], row["org"]) for row in own] == [("noisy", "org_a")]
-    assert [(row["title"], row["level"], row["limit"]) for row in own] == [("one", "high", 100)]
+    both = [("one", "org_a", "noisy", 500), ("one", "org_b", "noisy", 600)]
+    assert rows() == [
+        ("low", "", "waiting", None),
+        *both,
+        ("one", "org_c", "waiting", None),
+        ("two", "", "waiting", None),
+    ]
+    refused = api.get("/api/v1/rule-decisions", params={"filter": 'state = "noisy"'})
+    assert (refused.status_code, refused.json()["code"]) == (400, "unsupported_parameter")
+    _org_admin(api, app, "org_a")
+    assert rows() == [both[0], ("two", "", "waiting", None)]
+    own = api.get("/api/v1/rule-decisions").json()["items"][0]
+    assert (own["title"], own["level"], own["limit"]) == ("one", "high", 100)
 
 
 @pytest.mark.parametrize(
@@ -954,20 +996,107 @@ def test_a_group_and_an_item_say_what_runs_for_the_orgs_a_caller_sees(
         assert {run["source"] for run in found} <= {"test-source"}
         return [(run["org"], run["state"], run["matches"], run["limit"]) for run in found]
 
-    assert (counts(), runs()) == ({"items": 2, "running": 0, "held": 0, "idle": 2}, [])
+    untried = {"items": 2, "running": 0, "held": 0, "idle": 2, "to_decide": 0}
+    assert (counts(), runs()) == (untried, [])
     assert pass_now(app).state is PassState.DONE
 
-    assert (counts(), runs()) == ({"items": 2, "running": 1, "held": 0, "idle": 1}, _RUNNING_B)
+    tried = {"items": 2, "running": 1, "held": 0, "idle": 1, "to_decide": 1}
+    assert (counts(), runs()) == (tried, _RUNNING_B)
     gc = app.state.gitcrud
     hunt = gc.get("hunts", "feeds_test-source")
     for stops in ({"enabled": False}, {"customer_tenant_ids": {"org_b": ["org_b"]}}):
         gc.put("hunts", "feeds_test-source", hunt | stops, "test")
-        assert counts() == {"items": 2, "running": 0, "held": 1, "idle": 1}
+        assert counts() == {**tried, "running": 0, "held": 1}
         assert runs()[1][:2] == ("org_b", "paused")
     gc.put("hunts", "feeds_test-source", hunt, "test")
     _org_admin(api, app, "org_a")
-    assert counts() == {"items": 2, "running": 0, "held": 1, "idle": 1}
+    assert counts() == {**tried, "running": 0, "held": 1}
     assert runs() == _RUNNING_B[:1]
+
+
+def _limits(**limits: int) -> dict[str, Any]:
+    return {"sources": {"test-source": {org: {"limit": at} for org, at in limits.items()}}}
+
+
+_TO_DECIDE = {"noisy", "unmeasured", "version_waiting", "name_taken"}
+
+
+@pytest.mark.parametrize(
+    ("matches", "fails", "then", "decide"),
+    [
+        pytest.param({}, {}, {}, (0, 0), id="runs_for_both"),
+        pytest.param({("x", "org_a"): 500}, {}, {}, (1, 1), id="noisy_for_the_caller"),
+        pytest.param({("x", "org_b"): 500}, {}, {}, (1, 0), id="noisy_for_another"),
+        pytest.param(
+            {("x", "org_a"): 500, ("x", "org_b"): 600}, {}, {}, (1, 1), id="noisy_for_both"
+        ),
+        pytest.param({}, {("x", "org_b"): "too slow"}, {}, (1, 0), id="not_measured"),
+        pytest.param(
+            {("y", "org_b"): 500}, {}, {"body": "wants: y"}, (1, 0), id="newer_version_noisy"
+        ),
+        pytest.param(
+            {},
+            {("y", "org_a"): "too slow"},
+            {"body": "wants: y"},
+            (1, 1),
+            id="newer_version_not_measured",
+        ),
+        pytest.param({}, {}, {"rule": "name: mine\n"}, (1, 1), id="a_person_s_rule_has_the_name"),
+        pytest.param({}, {}, {"rule": "[broken\n"}, (1, 1), id="its_file_cannot_be_read"),
+        pytest.param(
+            {("x", "org_a"): 500}, {}, {"choice": _limits(org_a=500)}, (0, 0), id="limit_raised"
+        ),
+        pytest.param(
+            {("x", "org_a"): 90, ("x", "org_b"): 500},
+            {},
+            {"choice": _limits(org_a=50, org_b=500)},
+            (0, 0),
+            id="limit_raised_for_another",
+        ),
+        pytest.param(
+            {("x", "org_a"): 500},
+            {},
+            {"choice": {"sources": {"test-source": {"org_a": {"stop": True}}}}},
+            (0, 0),
+            id="stopped",
+        ),
+        pytest.param({("x", "org_a"): 500}, {}, {"choice": {"off": True}}, (0, 0), id="off"),
+    ],
+)
+def test_a_group_counts_the_rules_one_of_its_orgs_has_to_decide_on(
+    api, app, api_settings, sample_source, matches, fails, then, decide
+):
+    add_source(api, api_settings, sample_source)
+    add_feed(api, trial={"days": 1})
+    item = {"id": "one", "body": "wants: x", "labels": {"level": "high"}}
+    waits = {"id": "two", "body": "reads: [nowhere]", "labels": {"level": "high"}}
+    add_items(app, "core", item, waits)
+    add_group(api, orgs=["org_a", "org_b"])
+    counter = Counter()
+    counter.ready_tenants = {"org_a", "org_b"}
+    counter.matches, counter.fails = matches, fails
+    app.state.rule_trials = counter
+    assert pass_now(app).state is PassState.DONE
+    if "body" in then:
+        add_items(app, "core", {**item, "body": then["body"]})
+        assert pass_now(app).state is PassState.DONE
+    if "rule" in then:
+        _write(app, f"rules/{rule_name('test-source', 'core', 'one')}", then["rule"])
+    if "choice" in then:
+        made = put(api, f"{FEEDS}/core/items/one/choice", then["choice"])
+        assert made.status_code == 200, made.text
+
+    def to_decide() -> int:
+        [group] = api.get(GROUPS).json()["items"]
+        assert api.get(f"{GROUPS}/windows").json()["counts"] == group["counts"]
+        listed = api.get("/api/v1/rule-decisions").json()["items"]
+        waiting = {row["item"] for row in listed if row["state"] in _TO_DECIDE}
+        assert group["counts"]["to_decide"] == len(waiting)
+        return len(waiting)
+
+    every = to_decide()
+    _org_admin(api, app, "org_a")
+    assert (every, to_decide()) == decide
 
 
 def test_a_source_no_rule_is_written_for_is_named_in_the_feed(api, sample_source):

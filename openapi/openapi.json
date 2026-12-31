@@ -18638,7 +18638,7 @@
           "hunts"
         ],
         "summary": "List Hunts",
-        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.",
+        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.\nOne whose file doesn't read is listed by its name, with an ``error``.",
         "operationId": "hunts.list",
         "parameters": [
           {
@@ -33719,7 +33719,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Create Action",
-        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``\nwhere it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves\na ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over\nevery org.",
+        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``\nwhere it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves\na ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over\nevery org. 409 ``file_unreadable`` where the stored action of that name can't be loaded,\nso delete it first.",
         "operationId": "governance.admin.actions",
         "requestBody": {
           "content": {
@@ -33812,7 +33812,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Delete Action",
-        "description": "Remove a defined action.",
+        "description": "Remove a defined action, one that can't be loaded included.",
         "operationId": "governance.admin.actions.delete",
         "parameters": [
           {
@@ -38514,7 +38514,7 @@
           "Rule groups"
         ],
         "summary": "List Rule Decisions",
-        "description": "What waits on a person, worked out from main. A caller bound to orgs sees theirs.",
+        "description": "List what isn't running as asked, worked out from main. A caller bound to orgs sees theirs.\n\n``total_size`` counts every row the caller sees, those in a ``state`` that needs no\ndecision included.",
         "operationId": "rule-decisions.list",
         "parameters": [
           {
@@ -46145,7 +46145,15 @@
             },
             "type": "array",
             "title": "Stops",
-            "description": "The running rules a held fetch would stop"
+            "description": "The names of the running rules a held fetch would stop"
+          },
+          "stops_titles": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Stops Titles",
+            "description": "The title of each rule in stops, by its name"
           },
           "stops_hash": {
             "type": "string",
@@ -48851,7 +48859,7 @@
               }
             ],
             "title": "Apps Sync Error",
-            "description": "Why the app overlays were not brought into step, or after an edit or a rotate the receiver's bearer secrets, if not"
+            "description": "Why the app overlays were not brought into step, or after an edit or a rotate the receiver's bearer secrets, if not. After a create, also that no dfe-receiver is deployed to take the credential"
           },
           "restart_required": {
             "items": {
@@ -56985,7 +56993,7 @@
           "state": {
             "type": "string",
             "title": "State",
-            "description": "noisy, unmeasured, version_waiting, waiting, rejected or name_taken"
+            "description": "noisy, unmeasured, version_waiting or name_taken, which a person decides on, or waiting or rejected, which need no decision"
           },
           "feed": {
             "type": "string",
@@ -57335,6 +57343,11 @@
             "type": "integer",
             "title": "Idle",
             "description": "Those turned off, not tried yet or taken by no source"
+          },
+          "to_decide": {
+            "type": "integer",
+            "title": "To Decide",
+            "description": "Those a person has to decide on for one of its orgs or more: noisy, unmeasured, version_waiting or name_taken in /rule-decisions. Each is in running, held or idle as well"
           }
         },
         "type": "object",
@@ -57342,7 +57355,8 @@
           "items",
           "running",
           "held",
-          "idle"
+          "idle",
+          "to_decide"
         ],
         "title": "RuleGroupCounts",
         "description": "How many of a group's items run, as main has them."
