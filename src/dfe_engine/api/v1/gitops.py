@@ -182,7 +182,7 @@ def _require_class_read(request: Request, user: AuthContext, rc: ResourceClass) 
             check_platform_action(request, user, scopes_dict["packs_read"])
         case "feeds":
             check_platform_action(request, user, scopes_dict["feeds_read"])
-        case "rule_groups" | "rule_choices" | "catalogue":
+        case "rule_groups" | "rule_tunings" | "rule_choices" | "catalogue":
             check_platform_action(request, user, scopes_dict["rule_groups_read"])
         case "roles":
             check_action(request, user, scopes_dict["role_read"])

@@ -148,7 +148,16 @@ _.slot
 _.retired_names, _.retired_attributes, _.ch_overrides
 
 # Rule feed response fields, and what a fetch came to, which pydantic reads.
-_.also_in, _.branch_at, _.last_fetch, _.not_fetched, _.stops_titles, _.unreachable, _.waiting_since
+(
+    _.also_in,
+    _.branch_at,
+    _.last_fetch,
+    _.not_fetched,
+    _.stops_titles,
+    _.touches_total,
+    _.unreachable,
+    _.waiting_since,
+)
 
 # What a feed type calls on the data it parses.
 _.refuse_deep

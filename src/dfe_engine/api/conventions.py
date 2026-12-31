@@ -39,6 +39,7 @@ ROOTS = frozenset(
         "pipelines",
         "rule-decisions",
         "rule-groups",
+        "rule-tunings",
         "schemas",
         "sources",
         "system",

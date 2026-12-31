@@ -17,10 +17,11 @@ from uuid import UUID, uuid4
 import pytest
 
 from dfe_engine.feeds import runner_trials
+from dfe_engine.feeds.models import RuleTuning
 from dfe_engine.feeds.rule_pass import PassState, Sources
 from dfe_engine.feeds.runner_trials import RunnerTrials
 from dfe_engine.feeds.trial import Condition
-from dfe_engine.feeds.types import Bound, SourceView
+from dfe_engine.feeds.types import Bound, SourceView, Tuning
 from dfe_engine.fieldmap.registry import FieldMapRegistry
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.runner import HuntRunner
@@ -47,12 +48,20 @@ level: high
 """
 
 
-def _land(client, db: str, kind: str, *, org: str, at: float) -> UUID:
+def _land(client, db: str, kind: str, *, org: str, at: float, **data: str) -> UUID:
     when = datetime.fromtimestamp(at, UTC)
     event = uuid4()
     client.insert(
         f"{db}.main",
-        [[when, when, org, event, json.dumps({"winlog": {"event_data": {"EventKind": kind}}})]],
+        [
+            [
+                when,
+                when,
+                org,
+                event,
+                json.dumps({"winlog": {"event_data": {"EventKind": kind, **data}}}),
+            ]
+        ],
         column_names=["_timestamp", "_timestamp_load", "_org_id", "_uuid", "_json"],
     )
     return event
@@ -94,7 +103,7 @@ def test_a_trial_reads_the_org_it_is_for_whatever_the_statement_asks(
     maps = FieldMapRegistry(field_maps_directory="")
     sigma = SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
     view = _view(ch_client, dfe_db)
-    bound = sigma.bind(_RULE, view)
+    bound = sigma.bind(_RULE, (), view)
     assert isinstance(bound, Bound)
     built = runner_trials._rule
     # A converter fault: the statement asks for beta's rows, which the rule matches.
@@ -121,7 +130,7 @@ def test_an_edited_rule_is_counted_by_its_where_clause(ch_client, hunt_client, d
     maps = FieldMapRegistry(field_maps_directory="")
     sigma = SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
     view = _view(ch_client, dfe_db)
-    bound = sigma.bind(_RULE, view)
+    bound = sigma.bind(_RULE, (), view)
     assert isinstance(bound, Bound)
     edited = bound.where_clause.replace("hit", "other")
     assert edited != bound.where_clause
@@ -195,3 +204,43 @@ def test_an_org_over_the_limit_is_held_and_gets_no_detection(
         f"SELECT hunt_name, _org_id, matched_uuid FROM `{dfe_db}`.detection"
     ).result_rows
     assert [tuple(row) for row in rows] == [("feeds_main", "acme", landed[0])]
+
+
+@pytest.mark.parametrize("tuned", [False, True], ids=["untuned", "tuned"])
+def test_an_event_a_tuning_names_is_not_matched_and_the_next_one_is(
+    ch_client, hunt_client, dfe_db, tuned: bool
+):
+    yesterday = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+    yesterday -= timedelta(days=1)
+    for account in ("svc_backup", "alice"):
+        _land(
+            ch_client, dfe_db, "hit", org="acme", at=yesterday.timestamp(), TargetUserName=account
+        )
+    _land(ch_client, dfe_db, "hit", org="acme", at=yesterday.timestamp())
+    maps = FieldMapRegistry(field_maps_directory="")
+    sigma = SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
+    view = _view(ch_client, dfe_db)
+    doc = {
+        "title": "Backup account",
+        "logsource": {"product": "windows"},
+        "filter": {
+            "rules": "any",
+            "selection": {"TargetUserName": "svc_backup"},
+            "condition": "not selection",
+        },
+    }
+    held = Tuning("backup", RuleTuning.model_validate(doc).text)
+    bound = sigma.bind(_RULE, (held,) if tuned else (), view)
+    assert isinstance(bound, Bound), bound
+
+    counted = RunnerTrials(lambda: hunt_client, FeedsSettings).count(
+        {"rule": Condition(bound.block, bound.where_clause)},
+        view,
+        ["acme"],
+        yesterday.date(),
+        check=lambda: None,
+    )
+
+    assert not counted.failed
+    # The event with no account at all is one the tuning doesn't name.
+    assert counted.matches["rule"] == {"acme": 2 if tuned else 3}

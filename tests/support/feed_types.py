@@ -12,6 +12,7 @@ it ``wants``, and binds to any source holding those columns. Its ``sql`` is anot
 of the same test.
 """
 
+import json
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import date
 from typing import Any, override
@@ -24,6 +25,7 @@ from dfe_engine.feeds.types import (
     Item,
     Rejected,
     SourceView,
+    Tuning,
     UnreadableFileError,
     Waiting,
     refuse_deep,
@@ -63,7 +65,13 @@ class MadeUpType(FeedType):
         )
 
     @override
-    def bind(self, body: str, source: SourceView) -> Binding:
+    def touches(self, tuning: Tuning, item: Item) -> bool:
+        rules = json.loads(tuning.text)["filter"]["rules"]
+        return rules == "any" or item.id in rules
+
+    @override
+    def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
+        """Bind *body*, which wants what it says and nothing a tuning's selection holds."""
         entry: dict[str, Any] = yaml_load_string(body)
         if reason := entry.get("reject"):
             return Rejected(str(reason))
@@ -71,6 +79,11 @@ class MadeUpType(FeedType):
         if missing := sorted(set(reads) - source.columns):
             return Waiting(f"{source.name} has no column {', '.join(missing)}")
         wants = str(entry.get("wants", ""))
+        for tuning in tunings:
+            [(column, value)] = json.loads(tuning.text)["filter"]["selection"].items()
+            if column not in source.columns:
+                return Waiting(f"the rule tuning {tuning.name!r} tests {column}")
+            wants += f" not {value}"
         where = str(entry.get("sql") or " AND ".join(f"{column} = '{wants}'" for column in reads))
         return Bound(
             block={"form": NAME, "reads": reads, "wants": wants, "digest": where},
@@ -95,10 +108,10 @@ class TallyingType(MadeUpType):
         self.setting = 1
 
     @override
-    def bind(self, body: str, source: SourceView) -> Binding:
+    def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
         self.binds += 1
         if yaml_load_string(body).get("wants") == "bound":
-            return super().bind(body, source)
+            return super().bind(body, tunings, source)
         read: list[object] = [source.name, body, source.database, source.table]
         read.append(sorted(source.columns))
         read.append(dict(source.column_types))

@@ -51,6 +51,7 @@ from dfe_engine.feeds.store import (
     GROUPS,
     HUNTS,
     RULES,
+    TUNINGS,
     FeedFiles,
     FeedRule,
     item_name,
@@ -204,7 +205,7 @@ def _snapshot(crud: GitCrud, name: str) -> _Snapshot:
             feed_files = take_feed_files(crud)
             running = take_running_rules(crud, name)
     except OSError as exc:
-        kinds = (FEEDS, GROUPS, CHOICES, CATALOGUE, RULES, HUNTS)
+        kinds = (FEEDS, GROUPS, TUNINGS, CHOICES, CATALOGUE, RULES, HUNTS)
         within = Path(str(exc.filename or "").removeprefix(str(crud.repo_path))).parts
         kind = next((kind for kind in kinds if kind in within), "a file")
         raise _Refused(f"{kind} in the deploy repo can't be read: {failure_reason(exc)}") from None

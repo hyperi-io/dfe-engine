@@ -594,3 +594,111 @@ def test_rule_names_are_bounded_and_tell_feeds_apart():
     assert len(rule_name("wef", "core", "a" * 200)) <= 128
     assert rule_name("wef", "core", "a.b") != rule_name("wef", "other", "a.b")
     assert "." not in rule_name("wef", "core", "a..b")
+
+
+def _wants(world: World) -> str:
+    return world.rule()["bound_condition"]["wants"]
+
+
+def test_a_new_tuning_is_in_the_running_rule_with_no_trial_and_holds_through_a_sync():
+    world = World()
+    world.settle()
+
+    world.tune("backup", "backup", ["one", "two"])
+    world.settle()
+    assert (_wants(world), world.counted) == ("x not backup", [])
+    assert world.rule()["origin"]["tunings"] == ["backup"]
+
+    world.set_item(wants="y")
+    world.settle()
+    assert _wants(world) == "y not backup"
+
+    world.choose(edit=item(wants="mine").body)
+    world.settle()
+    assert _wants(world) == "mine not backup"
+
+
+@pytest.mark.parametrize("then", ["other", None], ids=["changed", "removed"])
+@pytest.mark.parametrize("quiet", [True, False], ids=["quiet", "noisy"])
+def test_a_tuning_changed_or_removed_goes_the_way_a_new_text_does(then: str | None, quiet: bool):
+    world = World()
+    world.tune("backup", "backup")
+    world.settle()
+    after = f"x not {then}" if then else "x"
+    if not quiet:
+        world.matches[after, "acme"] = 500
+
+    if then:
+        world.tune("backup", then)
+    else:
+        del world.tunings["backup"]
+    change = world.settle()
+
+    assert after in world.counted
+    assert _wants(world) == (after if quiet else "x not backup")
+    assert ("version_waiting" in {state for state, _ in states(change)}) is not quiet
+
+
+def test_a_new_tuning_is_in_the_running_version_while_a_newer_text_waits():
+    world = World()
+    world.settle()
+    world.matches = {("y", "acme"): 500, ("y not backup", "acme"): 400}
+    world.set_item(wants="y")
+    world.settle()
+
+    world.tune("backup", "backup")
+    change = world.settle()
+
+    assert _wants(world) == "x not backup"
+    assert ("version_waiting", "acme") in states(change)
+
+
+def test_a_new_tuning_tries_a_held_org_again():
+    world = World()
+    world.matches["x", "beta"] = 500
+    world.settle()
+
+    world.tune("backup", "backup")
+
+    assert states(world.settle()) == []
+    [entry] = world.hunts["wef"]["rules"]
+    assert "held" not in entry
+
+
+@pytest.mark.parametrize("runs", [True, False], ids=["rule_runs", "no_rule_yet"])
+def test_a_tuning_on_a_field_the_source_lacks_is_named_and_starts_no_rule(runs: bool):
+    world = World()
+    if runs:
+        world.settle()
+    world.tune("backup", "backup", on="nowhere")
+
+    [decision] = world.settle().decisions[-1:]
+
+    assert decision.state == "waiting"
+    assert "'backup' tests nowhere" in decision.detail
+    assert bool(world.rules) is runs
+
+
+def test_a_tuning_that_names_no_rule_here_changes_nothing():
+    world = World()
+    world.settle()
+    before = world.rule()
+
+    world.tune("backup", "backup", ["another"])
+    world.settle()
+
+    assert world.rule() == before
+
+
+def test_a_tuning_changed_as_another_is_added_is_tried_first():
+    world = World()
+    world.tune("backup", "backup")
+    world.settle()
+    world.matches["x not other not third", "acme"] = 500
+
+    world.tune("backup", "other")
+    world.tune("later", "third")
+    change = world.settle()
+
+    assert _wants(world) == "x not backup"
+    assert ("version_waiting", "acme") in states(change)

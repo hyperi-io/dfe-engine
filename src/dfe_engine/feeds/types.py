@@ -167,6 +167,19 @@ class Rejected:
 type Binding = Bound | Waiting | Rejected
 
 
+@dataclass(frozen=True, slots=True)
+class Tuning:
+    """A person's exclusion, joined to the condition of each rule it touches.
+
+    Attributes:
+        name: The name of its file.
+        text: Its Sigma Filter, as JSON.
+    """
+
+    name: str
+    text: str
+
+
 class FeedType(Protocol):
     """How one type of feed is read and bound."""
 
@@ -187,8 +200,12 @@ class FeedType(Protocol):
         """Return what an item's text says of itself, for a text :meth:`bind` has bound."""
         ...
 
-    def bind(self, body: str, source: SourceView) -> Binding:
-        """Bind an item's text to *source*."""
+    def touches(self, tuning: Tuning, item: Item) -> bool:
+        """Return whether *tuning* applies to *item*, from its id, labels and body."""
+        ...
+
+    def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
+        """Bind an item's text to *source*, matching only what every tuning lets through."""
         ...
 
     def for_pass(self) -> FeedType:

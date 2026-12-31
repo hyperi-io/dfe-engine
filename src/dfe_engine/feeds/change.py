@@ -13,13 +13,20 @@ same change, and the trials it still needs.
 
 import hashlib
 import json
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 
-from dfe_engine.feeds.models import CatalogueItem, Feed, FetchRecord, RuleChoice, RuleGroup
+from dfe_engine.feeds.models import (
+    CatalogueItem,
+    Feed,
+    FetchRecord,
+    RuleChoice,
+    RuleGroup,
+    RuleTuning,
+)
 from dfe_engine.feeds.trial import Condition
-from dfe_engine.feeds.types import Bound, FeedType, Rejected, SourceView, Waiting
+from dfe_engine.feeds.types import Bound, FeedType, Item, Rejected, SourceView, Tuning, Waiting
 from dfe_engine.gitcrud.commit_policy import NAME_MAX
 from dfe_engine.hunts.customers import ORG_LISTS
 from dfe_engine.hunts.rule_model import SEVERITIES
@@ -65,6 +72,7 @@ class Inputs:
     sources: Mapping[str, SourceIn]
     orgs: Mapping[str, tuple[str, ...]]
     today: str
+    tunings: Mapping[str, RuleTuning] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,11 +189,13 @@ def is_hunt_whole(doc: Mapping[str, Any]) -> bool:
 def is_rule_whole(doc: Mapping[str, Any]) -> bool:
     """Whether a generated rule says what it came from, what it reads and what it tests."""
     origin = feed_origin(doc) or {}
-    columns = origin.get("columns", [])
     return (
         all(isinstance(origin.get(key), str) for key in ("feed", "item", "source"))
-        and isinstance(columns, list)
-        and all(isinstance(column, str) for column in columns)
+        and all(
+            isinstance(names := origin.get(key, []), list)
+            and all(isinstance(name, str) for name in names)
+            for key in ("columns", "tunings")
+        )
         and _is_condition(doc.get("bound_condition"))
     )
 
@@ -394,6 +404,28 @@ def is_wanted(item: CatalogueItem, choice: RuleChoice | None) -> bool:
     return not choice.off and (not item.dropped or choice.edit is not None)
 
 
+def named_tunings(tunings: Mapping[str, RuleTuning]) -> tuple[Tuning, ...]:
+    """The tunings as a feed type takes them, in the order a condition joins them."""
+    return tuple(Tuning(name, held.text) for name, held in sorted(tunings.items()))
+
+
+def text_of(item: CatalogueItem, choice: RuleChoice | None) -> str:
+    """The text *item* runs as: a person's edit, else upstream's."""
+    return item.body if choice is None or choice.edit is None else choice.edit
+
+
+def touching(
+    feed_type: FeedType, tunings: Sequence[Tuning], item: CatalogueItem, text: str
+) -> tuple[Tuning, ...]:
+    """The tunings that apply to *item* where it runs as *text*."""
+    if not tunings:
+        return ()
+    # An edit may change the log source, but the item keeps the id a tuning names.
+    labels = item.labels if text == item.body else feed_type.describe(text).labels
+    held = Item(id=item.id, body=text, labels=labels)
+    return tuple(tuning for tuning in tunings if feed_type.touches(tuning, held))
+
+
 @dataclass(slots=True)
 class _Rule:
     """A rule as it will be: the file, the orgs it was tried for and what each accepts."""
@@ -414,6 +446,7 @@ class _Work:
         self.inputs = inputs
         self.outputs = outputs
         self.types = types
+        self.tunings = named_tunings(inputs.tunings)
         self.trials = _Trials(results)
         self.change = Change()
         # A scan of a hunt for each of its rules is quadratic.
@@ -471,12 +504,15 @@ class _Work:
         feed_type = self.types.get(self.inputs.feeds[feed].type)
         if feed_type is None:
             return Waiting(f"this engine reads no feed type {self.inputs.feeds[feed].type!r}")
-        choice = self.inputs.choices.get((feed, item.id))
-        body = item.body if choice is None or choice.edit is None else choice.edit
+        text = text_of(item, self.inputs.choices.get((feed, item.id)))
         try:
-            return feed_type.bind(body, source.view)
+            return feed_type.bind(text, self.touching(feed, item, text), source.view)
         except Exception as exc:  # one item's text never stops the others
             return Rejected(f"the feed type can't read it: {type(exc).__name__}")
+
+    def touching(self, feed: str, item: CatalogueItem, text: str) -> tuple[Tuning, ...]:
+        """The tunings of *item* as *text*."""
+        return touching(self.types[self.inputs.feeds[feed].type], self.tunings, item, text)
 
     def limits(self, source: str, feed: str, item: CatalogueItem) -> Limits:
         """What *item* may match on *source*."""
@@ -519,10 +555,14 @@ class _Work:
                 self.decide(
                     "waiting", feed, item.id, source=source.view.name, detail=binding.reason
                 )
-            elif version_of(binding.block) == version_of(doc["bound_condition"]):
-                doc = self.document(name, source, feed, item, binding)
             else:
-                doc, tried = self.newer(name, source, feed, item, binding, doc, tried, limits)
+                version = version_of(binding.block)
+                if version != version_of(doc["bound_condition"]):
+                    doc, tried = self.narrowed(name, source, feed, item, doc, tried)
+                if version == version_of(doc["bound_condition"]):
+                    doc = self.document(name, source, feed, item, binding)
+                else:
+                    doc, tried = self.newer(name, source, feed, item, binding, doc, tried, limits)
 
         for org, tenants in asked.items():
             if org in tried:
@@ -540,6 +580,44 @@ class _Work:
         if existing is None and not tried:
             return None, binding
         return _Rule(doc, tried, limits), binding
+
+    def narrowed(
+        self,
+        name: str,
+        source: SourceIn,
+        feed: str,
+        item: CatalogueItem,
+        doc: dict[str, Any],
+        tried: dict[str, _Org],
+    ) -> tuple[dict[str, Any], dict[str, _Org]]:
+        """The running version with the tunings added since, which only take matches away.
+
+        An org held on it is untried again. One where a tuning it had was changed or
+        removed is returned as it is.
+        """
+        origin = feed_origin(doc) or {}
+        text, had = origin.get("text"), set(origin.get("tunings", []))
+        if not isinstance(text, str):
+            return doc, tried
+        feed_type = self.types[self.inputs.feeds[feed].type]
+        try:
+            now = self.touching(feed, item, text)
+            if not had < {tuning.name for tuning in now}:
+                return doc, tried
+            before = feed_type.bind(text, [t for t in now if t.name in had], source.view)
+            binding = feed_type.bind(text, now, source.view)
+        except Exception:  # an old text the type no longer reads runs as it is
+            return doc, tried
+        if (
+            not isinstance(before, Bound)
+            or not isinstance(binding, Bound)
+            or version_of(before.block) != version_of(doc["bound_condition"])
+        ):
+            return doc, tried
+        kept = {
+            org: state for org, state in tried.items() if not state.held or "stopped" in state.held
+        }
+        return self.document(name, source, feed, item, binding, text), kept
 
     def newer(
         self,
@@ -611,13 +689,18 @@ class _Work:
         return doc, tried
 
     def document(
-        self, name: str, source: SourceIn, feed: str, item: CatalogueItem, binding: Bound
+        self,
+        name: str,
+        source: SourceIn,
+        feed: str,
+        item: CatalogueItem,
+        binding: Bound,
+        text: str | None = None,
     ) -> dict[str, Any]:
-        """The rule file of *item* as *binding* reads it."""
-        text = item.body
-        choice = self.inputs.choices.get((feed, item.id))
-        if choice is not None and choice.edit is not None:
-            text = choice.edit
+        """The rule file of *item* as *binding* reads it, from *text* where not its own."""
+        if text is None:
+            text = text_of(item, self.inputs.choices.get((feed, item.id)))
+        tunings = [tuning.name for tuning in self.touching(feed, item, text)]
         # A catalogue file committed by hand may disagree with its own body.
         said = self.types[self.inputs.feeds[feed].type].describe(text)
         created = self.outputs.rules.get(name, {}).get("created_at")
@@ -642,6 +725,7 @@ class _Work:
                 "tags": list(said.tags),
                 "columns": sorted(binding.columns),
                 "missing": list(binding.missing),
+                **({"tunings": tunings} if tunings else {}),
             },
             "created_at": created,
         }

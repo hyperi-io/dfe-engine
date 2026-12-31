@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         feeds/store.py
-#  Purpose:      Read the feed, group, choice and catalogue files of the deploy repo
+#  Purpose:      Read the feed, group, tuning, choice and catalogue files of the deploy repo
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -23,6 +23,7 @@ from dfe_engine.feeds.models import (
     FetchRecord,
     RuleChoice,
     RuleGroup,
+    RuleTuning,
 )
 from dfe_engine.gitcrud.engine import GitCrud, UnreadableResourceError, load_fault
 from dfe_engine.hunts.customers import orgs_of
@@ -31,6 +32,7 @@ from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 FEEDS = "feeds"
 GROUPS = "rule_groups"
+TUNINGS = "rule_tunings"
 CHOICES = "rule_choices"
 CATALOGUE = "catalogue"
 HUNTS = "hunts"
@@ -75,6 +77,10 @@ def _feed_file(_name: str, doc: dict) -> Feed:
 
 def _group_file(_name: str, doc: dict) -> RuleGroup:
     return _validated(GROUPS, RuleGroup, doc)
+
+
+def _tuning_file(_name: str, doc: dict) -> RuleTuning:
+    return _validated(TUNINGS, RuleTuning, doc)
 
 
 def _choice_file(_name: str, doc: dict) -> RuleChoice:
@@ -147,6 +153,7 @@ class FeedFiles:
     Attributes:
         feeds: Each feed, by name.
         groups: Each group, by name.
+        tunings: Each tuning, by name.
         choices: Each choice, by feed and item id.
         items: Each feed's catalogue, by item id.
         fetched: Each feed's fetch record.
@@ -156,6 +163,7 @@ class FeedFiles:
 
     feeds: dict[str, Feed] = field(default_factory=dict)
     groups: dict[str, RuleGroup] = field(default_factory=dict)
+    tunings: dict[str, RuleTuning] = field(default_factory=dict)
     choices: dict[tuple[str, str], RuleChoice] = field(default_factory=dict)
     items: dict[str, dict[str, CatalogueItem]] = field(default_factory=dict)
     fetched: dict[str, FetchRecord] = field(default_factory=dict)
@@ -164,7 +172,7 @@ class FeedFiles:
 
 
 def read_feed_files(crud: GitCrud) -> FeedFiles:
-    """Read every feed, group, choice and catalogue file.
+    """Read every feed, group, tuning, choice and catalogue file.
 
     The models are shared with every other reader, so no caller may change one.
     """
@@ -186,6 +194,7 @@ def take_feed_files(crud: GitCrud) -> Callable[[], FeedFiles]:
     with crud.reading():
         feeds = take(FEEDS, _feed_file)
         groups = take(GROUPS, _group_file)
+        tunings = take(TUNINGS, _tuning_file)
         choices = take(CHOICES, _choice_file)
         catalogue = take(CATALOGUE, _catalogue_file)
 
@@ -201,6 +210,7 @@ def take_feed_files(crud: GitCrud) -> Callable[[], FeedFiles]:
 
         found.feeds.update(readable(FEEDS, feeds()))
         found.groups.update(readable(GROUPS, groups()))
+        found.tunings.update(readable(TUNINGS, tunings()))
         for name, choice in readable(CHOICES, choices()):
             feed_name, _, item_id = name.partition("/")
             found.choices[feed_name, item_id] = choice

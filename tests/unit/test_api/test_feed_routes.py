@@ -47,7 +47,7 @@ from dfe_engine.sigma.feed_type import SIGMA
 from tests.support.deploy_remote import remote_files, seeded_remote, write_meanwhile
 from tests.support.feed_pass import pass_now
 from tests.support.feed_types import NAME, MadeUpType, NoTrials, item_file
-from tests.support.feed_world import Counter
+from tests.support.feed_world import Counter, tuning
 
 FEEDS = "/api/v1/feeds"
 GROUPS = "/api/v1/rule-groups"
@@ -129,7 +129,7 @@ def add_items(app, feed: str, *items: dict[str, Any]) -> None:
 def _contents(app) -> dict[str, dict[str, Any]]:
     """Every feed file on main, by class and name, with what it holds."""
     gc = app.state.gitcrud
-    kinds = ("feeds", "rule_groups", "rule_choices", "catalogue")
+    kinds = ("feeds", "rule_groups", "rule_tunings", "rule_choices", "catalogue")
     return {f"{kind}/{name}": gc.get(kind, name) for kind in kinds for name in gc.list(kind)}
 
 
@@ -1698,3 +1698,40 @@ def test_a_feed_the_size_of_sigmahq_is_read_again_without_parsing_it(api, app, p
     assert answers["group"].json()["counts"]["running"] == _SIGMAHQ
     assert len(stopped_by_a_fetch) == _SIGMAHQ
     assert len(take_hunt_entries(gc)()["wef"]) == _SIGMAHQ
+
+
+TUNINGS = "/api/v1/rule-tunings"
+
+
+def test_a_tuning_is_written_changed_and_removed_and_names_what_it_touches(api, app, remote):
+    add_feed(api)
+    high = {"level": "high"}
+    add_items(app, "core", {"id": "a", "labels": high}, {"id": "b", "labels": high}, {"id": "c"})
+    add_group(api)
+    path = f"{TUNINGS}/backup"
+    before = _contents(app)
+
+    planned = put(api, path, tuning("backup"), dry_run=True)
+    assert planned.json()["touches_total"] == 2
+    assert _contents(app) == before
+
+    made = put(api, path, tuning("backup", ["a", "c"]))
+    assert made.status_code == 200, made.text
+    assert made.json()["touches"] == [{"feed": "core", "id": "a", "title": "a"}]
+    assert put(api, path, tuning("other")).status_code == 412
+    assert put(api, f"{TUNINGS}/BACKUP", tuning("other")).status_code in {409, 422}
+
+    changed = put(api, path, tuning("backup", ["c"]), etag=made.headers["ETag"])
+    assert (changed.json()["touches"], changed.json()["touches_total"]) == ([], 0)
+    assert "touches no rule" in changed.json()["detail"]
+    read = api.get(path)
+    assert (read.json()["tuning"], read.headers["ETag"]) == (
+        tuning("backup", ["c"]),
+        changed.headers["ETag"],
+    )
+    assert [row["name"] for row in api.get(TUNINGS).json()["items"]] == ["backup"]
+
+    gone = api.delete(path, headers={"If-Match": read.headers["ETag"]})
+    assert gone.status_code == 200, gone.text
+    assert api.get(path).status_code == 404
+    assert put(api, path, {"title": "no filter"}).status_code == 422

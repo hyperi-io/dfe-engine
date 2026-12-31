@@ -17,7 +17,7 @@ from datetime import date
 from typing import Any
 
 from dfe_engine.feeds.change import Change, Count, Inputs, Outputs, SourceIn, work_out
-from dfe_engine.feeds.models import CatalogueItem, Feed, RuleChoice, RuleGroup
+from dfe_engine.feeds.models import CatalogueItem, Feed, RuleChoice, RuleGroup, RuleTuning
 from dfe_engine.feeds.rule_pass import _MOST_ROUNDS
 from dfe_engine.feeds.trial import Condition, DayCounts, TrialUnavailableError
 from dfe_engine.feeds.types import SourceView
@@ -94,6 +94,15 @@ class Counter:
         )
 
 
+def tuning(value: str, rules: list[str] | str = "any", on: str = "a") -> dict[str, Any]:
+    """A Sigma Filter that leaves out the events whose *on* is *value*."""
+    return {
+        "title": f"Not {value}",
+        "logsource": {"product": "windows"},
+        "filter": {"rules": rules, "selection": {on: value}, "condition": "not selection"},
+    }
+
+
 class World:
     """Main, as far as the pass reads and writes it."""
 
@@ -103,6 +112,7 @@ class World:
         self.choices: dict[tuple[str, str], RuleChoice] = {}
         self.items = {"core": {"one": item()}}
         self.fetched: dict[str, Any] = {}
+        self.tunings: dict[str, RuleTuning] = {}
         self.sources = {"wef": source()}
         self.orgs = {"acme": ("acme",), "beta": ("beta",)}
         self.today = "2026-12-01"
@@ -123,6 +133,7 @@ class World:
             self.sources,
             self.orgs,
             self.today,
+            self.tunings,
         )
 
     def outputs(self) -> Outputs:
@@ -131,6 +142,9 @@ class World:
     def set_item(self, **kw: Any) -> None:
         made = item(**kw)
         self.items["core"][made.id] = made
+
+    def tune(self, name: str, value: str, rules: list[str] | str = "any", on: str = "a") -> None:
+        self.tunings[name] = RuleTuning.model_validate(tuning(value, rules, on))
 
     def choose(self, item_id: str = "one", **kw: Any) -> None:
         self.choices[("core", item_id)] = RuleChoice.model_validate(kw)

@@ -29,16 +29,22 @@ from dfe_engine.feeds.types import (
     Rejected,
     SourceView,
     StrictLoader,
+    Tuning,
     UnreadableFileError,
     Waiting,
     refuse_deep,
 )
 from dfe_engine.fieldmap.registry import FieldMapError, FieldMapRegistry
-from dfe_engine.sigma.convert import NoReadableFieldError, convert_detection_to_where
+from dfe_engine.sigma.convert import (
+    NoReadableFieldError,
+    TuningFieldError,
+    convert_detection_to_where,
+)
 from dfe_engine.sigma.log_source import UnboundLogSourceError
 from dfe_engine.sigma.naming import UnknownMappingError, lower_logsource
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import rule_fields, serves
+from dfe_engine.sigma.tuning import read_filter
 from dfe_engine.source.models import Source
 
 SIGMA = "sigma"
@@ -103,8 +109,25 @@ class SigmaFeedType:
         read = None if self._read is None else self._read.get(body)
         return _item(read[0] if isinstance(read, tuple) else self._load(body), body)
 
-    def bind(self, body: str, source: SourceView) -> Binding:
-        """Bind one rule to *source*."""
+    def touches(self, tuning: Tuning, item: Item) -> bool:
+        """Return whether the filter's log source and rules take in this rule."""
+        held = read_filter(tuning.text)
+        for label in ("product", "category", "service"):
+            wanted = _lowered(getattr(held.logsource, label))
+            if wanted and item.labels.get(label) != wanted:
+                return False
+        if isinstance(held.filter.rules, str):
+            return True
+        named = {reference.reference for reference in held.filter.rules}
+        if item.id in {_rule_id(name) for name in named}:
+            return True
+        # Parsing every rule of a feed for its name is slow, and few filters name one.
+        if not any(name in item.body for name in named):
+            return False
+        return self._load(item.body).get("name") in named
+
+    def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
+        """Bind one rule to *source*, with each filter's condition joined to its own."""
         read = self._read_once(body)
         if isinstance(read, Rejected):
             return read
@@ -124,16 +147,19 @@ class SigmaFeedType:
             return Waiting("the field maps aren't loaded")
         try:
             fields = self._fields(model, source, field_maps, standard)
-            converted = convert_detection_to_where(rule, fields)
+            filters = {tuning.name: read_filter(tuning.text) for tuning in tunings}
+            converted = convert_detection_to_where(rule, fields, filters)
+        except TuningFieldError as exc:
+            return Waiting(f"{source.name}: {exc}")
         except (
             UnboundLogSourceError,
             NoReadableFieldError,
             UnknownMappingError,
             FieldMapError,
         ) as exc:
-            return Waiting(f"{source.name}: {_with_requirement(exc, rule)}")
+            return Waiting(f"{source.name}: {_with_requirement(exc, rule)}{_tuned_by(tunings)}")
         except (SigmaError, ValueError) as exc:
-            return Rejected(_with_requirement(exc, rule))
+            return Rejected(_with_requirement(exc, rule) + _tuned_by(tunings))
         return Bound(
             converted.bound_condition,
             converted.where,
@@ -187,6 +213,11 @@ class SigmaFeedType:
         return found
 
 
+def _tuned_by(tunings: Sequence[Tuning]) -> str:
+    names = ", ".join(tuning.name for tuning in tunings)
+    return f" (with the rule tunings {names})" if names else ""
+
+
 def _with_requirement(error: Exception, rule: Mapping[str, Any]) -> str:
     """*error* with what the rule says its log source needs, such as an audit setting."""
     logsource = rule.get("logsource")
@@ -201,7 +232,7 @@ def _rules(text: str) -> list[Item]:
     refuse_deep(docs)
     mappings = [doc for doc in docs if isinstance(doc, dict)]
     if any("filter" in doc for doc in mappings):
-        raise UnreadableFileError("Sigma filters aren't supported")
+        raise UnreadableFileError("a Sigma filter goes in rule_tunings, not in a feed")
     collected = any("action" in doc for doc in mappings)
     if collected:
         # A shared document is written out again with every rule it is merged into, so each

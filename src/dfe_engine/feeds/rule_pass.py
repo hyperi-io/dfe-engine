@@ -50,11 +50,12 @@ from dfe_engine.feeds.store import (
     GROUPS,
     HUNTS,
     RULES,
+    TUNINGS,
     listed,
     take_feed_files,
 )
 from dfe_engine.feeds.trial import Trials, TrialUnavailableError
-from dfe_engine.feeds.types import Binding, FeedType, Item, SourceView
+from dfe_engine.feeds.types import Binding, FeedType, Item, SourceView, Tuning
 from dfe_engine.feeds.upstream import failure_reason
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud
@@ -235,9 +236,13 @@ class _Remembering(FeedType):
         return self._answers.of(key, lambda: self._type.describe(body))
 
     @override
-    def bind(self, body: str, source: SourceView) -> Binding:
-        key = (self._name, "bind", self._answers.view(source), body)
-        return self._answers.of(key, lambda: self._type.bind(body, source))
+    def touches(self, tuning: Tuning, item: Item) -> bool:
+        return self._type.touches(tuning, item)
+
+    @override
+    def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
+        key = (self._name, "bind", self._answers.view(source), body, tuple(tunings))
+        return self._answers.of(key, lambda: self._type.bind(body, tunings, source))
 
 
 class RulePass:
@@ -498,6 +503,7 @@ class RulePass:
             feeds=files.feeds,
             groups=files.groups,
             choices=files.choices,
+            tunings=files.tunings,
             items=files.items,
             fetched=files.fetched,
             sources=seen,
@@ -674,7 +680,7 @@ def _signature(
     crud: GitCrud, generation: int, sources: Sources, orgs: Mapping[str, tuple[str, ...]]
 ) -> str:
     """A hash of everything a pass works from."""
-    classes = (FEEDS, GROUPS, CHOICES, CATALOGUE, RULES, HUNTS)
+    classes = (FEEDS, GROUPS, TUNINGS, CHOICES, CATALOGUE, RULES, HUNTS)
     with crud.reading():
         trees = crud.repo.tree_ids([crud.resource_class(c).directory for c in classes])
     seen = {name: _seen(view) for name, view in sources.views.items()}

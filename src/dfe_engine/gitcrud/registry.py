@@ -60,7 +60,7 @@ def _check_relay_delivery(
 
 
 def _check_feed_document(cls: str, name: str, doc: dict) -> None:
-    """Refuse a feed, group, choice or catalogue item its own route would refuse.
+    """Refuse a feed, group, tuning, choice or catalogue item its own route would refuse.
 
     An action and the generic key routes write these files too, and a pass that meets one
     it can't read holds back every rule that rests on it.
@@ -69,13 +69,21 @@ def _check_feed_document(cls: str, name: str, doc: dict) -> None:
     from pydantic import ValidationError
 
     from dfe_engine.appmgmt.contract import RefusedConfigError
-    from dfe_engine.feeds.models import FETCH_RECORD, CatalogueItem, Feed, RuleChoice, RuleGroup
+    from dfe_engine.feeds.models import (
+        FETCH_RECORD,
+        CatalogueItem,
+        Feed,
+        RuleChoice,
+        RuleGroup,
+        RuleTuning,
+    )
 
     if name.rpartition("/")[2] == FETCH_RECORD:
         return
     models = {
         "feeds": Feed,
         "rule_groups": RuleGroup,
+        "rule_tunings": RuleTuning,
         "rule_choices": RuleChoice,
         "catalogue": CatalogueItem,
     }
@@ -245,8 +253,8 @@ def default_registry() -> ResourceClassRegistry:
             ),
             # packs class - one install record a pack: what it wrote, and for which orgs.
             ResourceClass("packs", "packs", rbac_prefix="packs"),
-            # rule feeds: where rules come from, which run for which orgs, where a person
-            # overrules the engine, and each item as fetched (<feed>/<id>).
+            # rule feeds: where rules come from, which run for which orgs, what a
+            # person leaves out of them, where one overrules the engine, and each item as fetched (<feed>/<id>).
             ResourceClass(
                 "feeds",
                 "config/feeds",
@@ -258,10 +266,10 @@ def default_registry() -> ResourceClassRegistry:
                     name,
                     f"config/{name}",
                     rbac_prefix="rule_groups",
-                    nested=name != "rule_groups",
+                    nested=name in ("rule_choices", "catalogue"),
                     check=partial(_check_feed_document, name),
                 )
-                for name in ("rule_groups", "rule_choices", "catalogue")
+                for name in ("rule_groups", "rule_tunings", "rule_choices", "catalogue")
             ),
             # governance class - RBAC + curated actions + protected-var policies
             ResourceClass("accounts", "governance/rbac/accounts", rbac_prefix="governance"),
