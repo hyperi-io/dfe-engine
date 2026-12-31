@@ -115,6 +115,7 @@ class Decision:
 
     Attributes:
         state: noisy, unmeasured, version_waiting, waiting, rejected or name_taken.
+        tuning: The rule tuning *detail* tells of, where it tells of one.
     """
 
     state: str
@@ -124,6 +125,7 @@ class Decision:
     org: str = ""
     matches: int | None = None
     detail: str = ""
+    tuning: str = ""
 
     @property
     def needs_a_person(self) -> bool:
@@ -612,7 +614,8 @@ class _Work:
             does = "waits for" if existing is None else "goes on without"
             for tuning, why in fit.left_out.items():
                 detail = f"the rule {does} the rule tuning {tuning!r}: {why}"
-                self.decide("waiting", feed, item.id, source=source.view.name, detail=detail)
+                about = {"source": source.view.name, "detail": detail, "tuning": tuning}
+                self.decide("waiting", feed, item.id, **about)
 
         origin = (feed_origin(existing) if existing else None) or {}
         lost = set(origin.get("columns", [])) - source.view.columns

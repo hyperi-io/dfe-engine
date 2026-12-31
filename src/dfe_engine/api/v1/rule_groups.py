@@ -15,6 +15,8 @@ POST   /api/v1/rule-groups/preview   -> The items a group asks for, writing noth
 GET    /api/v1/rule-decisions        -> What isn't running, and why
 """
 
+from dataclasses import replace
+
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from scalo.api import (
@@ -467,5 +469,7 @@ def list_rule_decisions(
                 group.feed == feed and group.asks_for(item, held.labels) for group in groups
             )
 
-        found = [d for d in found if (d.org in orgs if d.org else asked(d.feed, d.item))]
+        plain = {"detail": "a rule tuning can't be used on this source", "tuning": ""}
+        shown = [d for d in found if (d.org in orgs if d.org else asked(d.feed, d.item))]
+        found = list(dict.fromkeys(replace(d, **plain) if d.tuning else d for d in shown))
     return paginate([_described(decision, files) for decision in found], query)

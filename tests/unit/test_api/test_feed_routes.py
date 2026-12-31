@@ -1836,3 +1836,24 @@ def test_a_caller_bound_to_an_org_is_turned_away_from_tunings(api, app, method):
 
     assert answer.status_code == 403, answer.text
     assert app.state.gitcrud.get("rule_tunings", "backup") == tuning("backup")
+
+
+def test_a_caller_bound_to_an_org_reads_a_tuning_decision_in_general_words(api, app):
+    add_feed(api)
+    add_items(app, "core", {"id": "a", "labels": {"level": "high"}, "body": "reads: [a]"})
+    add_group(api)
+    _sources(app, wef={"a"})
+    for name in ("backup", "scanner"):
+        made = put(api, f"{TUNINGS}/{name}", tuning(name, on="user"))
+        assert made.status_code == 200, made.text
+
+    def said() -> list[tuple[str, str]]:
+        rows = api.get("/api/v1/rule-decisions").json()["items"]
+        return [(row["source"], row["detail"]) for row in rows if row["source"]]
+
+    whole = said()
+    _org_admin(api, app, "org_a")
+
+    assert all(name in row[1] for name, row in zip(("backup", "scanner"), whole, strict=True))
+    assert all("tests user" in detail for _, detail in whole)
+    assert said() == [("wef", "a rule tuning can't be used on this source")]

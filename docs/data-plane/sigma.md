@@ -262,6 +262,7 @@ filter:
 - `cim` has no field for a domain, so there only a name in any domain can be tested. A source that maps `User` to a column of its own is tested for the account as written.
 - A regular expression, more than one backslash, or `contains` with the backslash at either end is refused where an account is split.
 - A tuning that can't be read stops the pass, which names it.
+- The values in a tuning show in the rule's SQL, which every org the rule runs for can read.
 
 `PUT /api/v1/rule-tunings/{name}` writes one, and `dfe rule-tunings apply` does the same. The API takes names of up to 128 ASCII letters, digits, `_` and `-`, so change a file whose name has a `.` in the repo.
 
