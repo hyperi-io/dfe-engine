@@ -32,13 +32,14 @@ from dfe_engine.derived_files import DerivedFiles
 from dfe_engine.feeds.change import rule_name
 from dfe_engine.feeds.fetch import _snapshot
 from dfe_engine.feeds.lease import Held
-from dfe_engine.feeds.rule_pass import FeedsLoadingError, PassState
+from dfe_engine.feeds.rule_pass import FeedsLoadingError, PassState, Sources
 from dfe_engine.feeds.states import take_hunt_entries
 from dfe_engine.feeds.store import (
     log_skipped,
     read_feed_files,
     take_running_rules,
 )
+from dfe_engine.feeds.types import SourceView
 from dfe_engine.gitcrud import engine
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import pr_branch_name
@@ -51,7 +52,7 @@ from dfe_engine.sigma.feed_type import SIGMA
 from tests.support.deploy_remote import remote_files, seeded_remote, write_meanwhile
 from tests.support.feed_pass import pass_now
 from tests.support.feed_types import NAME, MadeUpType, NoTrials, item_file
-from tests.support.feed_world import Counter
+from tests.support.feed_world import Counter, tuning
 
 FEEDS = "/api/v1/feeds"
 GROUPS = "/api/v1/rule-groups"
@@ -133,7 +134,7 @@ def add_items(app, feed: str, *items: dict[str, Any]) -> None:
 def _contents(app) -> dict[str, dict[str, Any]]:
     """Every feed file on main, by class and name, with what it holds."""
     gc = app.state.gitcrud
-    kinds = ("feeds", "rule_groups", "rule_choices", "catalogue")
+    kinds = ("feeds", "rule_groups", "rule_tunings", "rule_choices", "catalogue")
     return {f"{kind}/{name}": gc.get(kind, name) for kind in kinds for name in gc.list(kind)}
 
 
@@ -1702,6 +1703,164 @@ def test_a_feed_the_size_of_sigmahq_is_read_again_without_parsing_it(api, app, p
     assert answers["group"].json()["counts"]["running"] == _SIGMAHQ
     assert len(stopped_by_a_fetch) == _SIGMAHQ
     assert len(take_hunt_entries(gc)()["wef"]) == _SIGMAHQ
+
+
+TUNINGS = "/api/v1/rule-tunings"
+
+
+def test_a_tuning_is_written_changed_and_removed_and_names_what_it_touches(api, app, remote):
+    add_feed(api)
+    high = {"level": "high"}
+    add_items(app, "core", {"id": "a", "labels": high}, {"id": "b", "labels": high}, {"id": "c"})
+    add_group(api)
+    path = f"{TUNINGS}/backup"
+    before = _contents(app)
+
+    planned = put(api, path, tuning("backup"), dry_run=True)
+    assert planned.json()["touches_total"] == 2
+    assert _contents(app) == before
+
+    made = put(api, path, tuning("backup", ["a", "c"]))
+    assert made.status_code == 200, made.text
+    assert made.json()["touches"] == [{"feed": "core", "id": "a", "title": "a", "left_out": {}}]
+    assert put(api, path, tuning("other")).status_code == 412
+    taken = put(api, f"{TUNINGS}/BACKUP", tuning("other"))
+    assert (taken.status_code, taken.json()["code"]) == (409, "name_taken")
+
+    changed = put(api, path, tuning("backup", ["c"]), etag=made.headers["ETag"])
+    assert (changed.json()["touches"], changed.json()["touches_total"]) == ([], 0)
+    assert "touches no rule" in changed.json()["detail"]
+    read = api.get(path)
+    assert (read.json()["tuning"], read.headers["ETag"]) == (
+        tuning("backup", ["c"]),
+        changed.headers["ETag"],
+    )
+    assert [row["name"] for row in api.get(TUNINGS).json()["items"]] == ["backup"]
+
+    gone = api.delete(path, headers={"If-Match": read.headers["ETag"]})
+    assert gone.status_code == 200, gone.text
+    assert api.get(path).status_code == 404
+    assert put(api, path, {"title": "no filter"}).status_code == 422
+
+
+def test_a_tuning_value_of_another_type_is_a_change(api):
+    path = f"{TUNINGS}/backup"
+    etag = put(api, path, tuning(1) | {"title": "One"}).headers["ETag"]
+
+    changed = put(api, path, tuning(True) | {"title": "One"}, etag=etag)
+
+    assert changed.status_code == 200, changed.text
+    read = api.get(path)
+    assert read.json()["tuning"]["filter"]["selection"]["a"] is True
+    assert read.headers["ETag"] == changed.headers["ETag"]
+
+
+def test_a_dry_run_refuses_a_tuning_whose_file_would_be_too_large(api):
+    # Each id takes a line of its own in the file, past what the values alone come to.
+    body = tuning("backup", [f"{number:05}" for number in range(8000)])
+
+    planned = put(api, f"{TUNINGS}/backup", body, dry_run=True)
+
+    written = put(api, f"{TUNINGS}/backup", body)
+    assert (planned.status_code, written.status_code) == (400, 400)
+    assert "the most is 65536" in planned.text
+
+
+def _sources(app, **columns: set[str]) -> None:
+    """Have the pass bind to a source of each name with these columns."""
+    views = {
+        name: SourceView(name, "dfe", name, frozenset(held), {}) for name, held in columns.items()
+    }
+    deps = app.state.rule_pass._deps
+    app.state.rule_pass._deps = lambda: replace(deps(), sources=lambda: Sources(views))
+
+
+def test_a_tuning_write_says_which_rules_cannot_take_it(api, app):
+    add_feed(api)
+    high = {"labels": {"level": "high"}, "body": "reads: [a]"}
+    add_items(app, "core", {"id": "a", **high}, {"id": "b", **high, "body": "reads: [c]"})
+    add_group(api)
+    _sources(app, wef={"a"}, dns={"a", "user"})
+    path, body = f"{TUNINGS}/backup", tuning("backup", on="user")
+
+    planned = put(api, path, body, dry_run=True)
+    made = put(api, path, body)
+
+    why = {"wef": "the rule tuning 'backup' tests user"}
+    for answer in (planned, made):
+        said = {row["id"]: row["left_out"] for row in answer.json()["touches"]}
+        assert said == {"a": why, "b": {}}
+    assert api.get(path).json()["touches"][0]["left_out"] == {}
+
+
+def test_a_tuning_touches_a_rule_by_the_text_it_runs(api, app):
+    add_feed(api)
+    linux = {"labels": {"level": "high", "product": "linux"}}
+    add_items(app, "core", {"id": "a", **linux})
+    add_group(api)
+    body = tuning("backup")
+    assert put(api, f"{TUNINGS}/backup", body, dry_run=True).json()["touches_total"] == 0
+    origin = {"feed": "core", "item": "a", "source": "wef", "text": "labels: {product: windows}"}
+    app.state.gitcrud.put("rules", "wef_a", {"name": "a", "origin": origin}, "test")
+
+    planned = put(api, f"{TUNINGS}/backup", body, dry_run=True)
+
+    assert [row["id"] for row in planned.json()["touches"]] == ["a"]
+
+
+def test_a_tuning_names_the_files_that_can_hide_rules(api, app):
+    add_feed(api)
+    broken = app.state.gitcrud.repo_path / "config/rule_groups/broken.yaml"
+    broken.parent.mkdir(parents=True, exist_ok=True)
+    broken.write_text("feed: [")
+
+    planned = put(api, f"{TUNINGS}/backup", tuning("backup"), dry_run=True).json()
+
+    assert planned["unreachable"] == ["rule_groups/broken"]
+    assert planned["detail"] == "It touches no rule that can be read"
+
+
+@pytest.mark.parametrize("method", ["list", "get", "put", "delete", "file"])
+def test_a_caller_bound_to_an_org_is_turned_away_from_tunings(api, app, method):
+    path = f"{TUNINGS}/backup"
+    etag = put(api, path, tuning("backup")).headers["ETag"]
+    _org_admin(api, app, "org_a")
+
+    match method:
+        case "list":
+            answer = api.get(TUNINGS)
+        case "get":
+            answer = api.get(path)
+        case "put":
+            answer = put(api, path, tuning("other"), etag=etag)
+        case "delete":
+            answer = api.delete(path, headers={"If-Match": etag})
+        case _:
+            answer = api.get("/api/v1/gitops/classes/rule_tunings/resources/backup/vars")
+
+    assert answer.status_code == 403, answer.text
+    assert app.state.gitcrud.get("rule_tunings", "backup") == tuning("backup")
+
+
+def test_a_caller_bound_to_an_org_reads_a_tuning_decision_in_general_words(api, app):
+    add_feed(api)
+    add_items(app, "core", {"id": "a", "labels": {"level": "high"}, "body": "reads: [a]"})
+    add_group(api)
+    _sources(app, wef={"a"})
+    for name in ("backup", "scanner"):
+        made = put(api, f"{TUNINGS}/{name}", tuning(name, on="user"))
+        assert made.status_code == 200, made.text
+
+    def said() -> list[tuple[str, str]]:
+        rows = api.get("/api/v1/rule-decisions").json()["items"]
+        return [(row["source"], row["detail"]) for row in rows if row["source"]]
+
+    whole = said()
+    _org_admin(api, app, "org_a")
+
+    assert all(name in row[1] for name, row in zip(("backup", "scanner"), whole, strict=True))
+    assert all("tests user" in detail for _, detail in whole)
+    assert said() == [("wef", "a rule tuning can't be used on this source")]
 
 
 def _pack_record(app, name: str, *refs: str, orgs: tuple[str, ...] = ("org_a",)) -> None:

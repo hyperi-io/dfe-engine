@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         api/feed_writes.py
-#  Purpose:      What the feed and rule group routes share: reads, ETags and governed writes
+#  Purpose:      What the feed, rule group and tuning routes share: reads, ETags and governed writes
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -87,7 +87,12 @@ def listed_page[T](
     return Listed[T](**dict(paginate(rows, query)), unreachable=sorted(named))
 
 
-_KINDS = {"feeds": "Feed", "rule_groups": "Rule group", "rule_choices": "Rule choice"}
+_KINDS = {
+    "feeds": "Feed",
+    "rule_groups": "Rule group",
+    "rule_tunings": "Rule tuning",
+    "rule_choices": "Rule choice",
+}
 
 
 def deploy_repo(request: Request) -> GitCrud:

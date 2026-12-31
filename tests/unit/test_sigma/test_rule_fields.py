@@ -13,16 +13,29 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from sigma.rule import SigmaLogSource
+from sigma.rule import SigmaLogSource, SigmaRule
 
 import dfe_engine.sigma
 from dfe_engine.clickhouse.quoting import quote_literal
 from dfe_engine.fieldmap.models import LogSources, Renames, Values
 from dfe_engine.fieldmap.registry import FieldMapRegistry, known_standards
+from dfe_engine.sigma.condition import rule_condition
 from dfe_engine.sigma.convert import Converted, NoReadableFieldError, convert_detection_to_where
 from dfe_engine.sigma.log_source import UnboundLogSourceError, log_source_test
-from dfe_engine.sigma.naming import UnknownMappingError, UnknownValueError
-from dfe_engine.sigma.nodes import AllOf, AnyOf, Constant, Number, Text, Truth
+from dfe_engine.sigma.naming import UnknownMappingError, UnknownValueError, marked
+from dfe_engine.sigma.nodes import (
+    ANY,
+    ONE,
+    AllOf,
+    AnyOf,
+    Constant,
+    Missing,
+    Node,
+    Not,
+    Number,
+    Text,
+    Truth,
+)
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.source.models import FieldTarget, LogSource
 from tests.support.clickhouse_local import clickhouse_local
@@ -541,6 +554,178 @@ def test_a_lost_value_is_refused_unless_the_source_holds_the_field_elsewhere(own
             _where(fields, detection, **PROCESS_RULE)
     else:
         assert "`account`" in _where(fields, detection, **PROCESS_RULE).condition
+
+
+def _tested(fields: RuleFields, detection: dict, **logsource: str) -> Node:
+    rule = SigmaRule.from_dict(
+        {
+            "title": "t",
+            "logsource": logsource,
+            "detection": {"selection": detection, "condition": "selection"},
+        }
+    )
+    return rule_condition(rule, fields.renaming(rule.logsource))
+
+
+def _domain(*parts, cased: bool = False) -> Text:
+    return Text("user.domain", parts, cased=cased)
+
+
+def _name(*parts, cased: bool = False) -> Text:
+    return Text("user.name", parts, cased=cased)
+
+
+@pytest.mark.parametrize(
+    ("test", "value", "tree"),
+    [
+        ("User", "D\\n", AllOf((_domain("D"), _name("n")))),
+        ("User", "*\\n", _name("n")),
+        ("User|endswith", "\\n", _name("n")),
+        ("User", "D\\\\*", _domain("D")),
+        ("User|startswith", "D\\", _domain("D")),
+        ("User", "*\\\\*", _domain(ANY)),
+        ("User", "**\\n", _name("n")),
+        ("User", "D\\\\**", _domain("D")),
+        ("User", "D\\adm_*", AllOf((_domain("D"), _name("adm_", ANY)))),
+        ("User", "D?\\n", AllOf((_domain("D", ONE), _name("n")))),
+        ("User|contains", "D\\n", AllOf((_domain(ANY, "D"), _name("n", ANY)))),
+        ("User|cased", "D\\n", AllOf((_domain("D", cased=True), _name("n", cased=True)))),
+        ("User", "NT AUTHORITY\\SYSTEM", AllOf((_domain("NT AUTHORITY"), _name("SYSTEM")))),
+        ("User", "n", _name("n")),
+        ("User", None, Missing("user.name")),
+        (
+            "User",
+            ["D\\a", "b", "*\\c"],
+            AnyOf((_name("b"), AllOf((_domain("D"), _name("a"))), _name("c"))),
+        ),
+        (
+            "User|contains|all",
+            ["D\\a", "b"],
+            AllOf((_name(ANY, "b", ANY), AllOf((_domain(ANY, "D"), _name("a", ANY))))),
+        ),
+        (
+            "User|neq",
+            ["D\\a", "b"],
+            AllOf((Not(_name("b")), AnyOf((Not(_domain("D")), Not(_name("a")))))),
+        ),
+    ],
+)
+def test_an_account_is_tested_by_its_domain_and_its_name(test, value, tree):
+    assert _tested(_fields(JSON), {test: value}, **PROCESS_RULE) == tree
+
+
+APART = r"the domain and the name of User.* apart, .* as AccountDomain and User"
+
+
+@pytest.mark.parametrize(
+    ("test", "value", "says"),
+    [
+        ("User", "A\\B\\n", APART),
+        ("User", "\\n", APART),
+        ("User|endswith", "D\\", APART),
+        ("User|contains", "\\n", APART),
+        ("User|contains", "D\\", APART),
+        ("User|windash|contains", " -D\\n", APART),
+        ("User|re", "D\\\\n", APART),
+        ("User|re", "svc_\\d", "no regex can test it"),
+        ("User", "D\\AUTHORI", "don't hold User 'AUTHORI'"),
+        ("User", ["D\\n", "AUTHORI"], "don't hold User 'AUTHORI'"),
+    ],
+)
+def test_an_account_no_test_can_split_is_refused(test, value, says):
+    with pytest.raises(UnknownValueError, match=says):
+        _tested(_fields(JSON), {test: value}, **PROCESS_RULE)
+
+
+SPLIT = Values(refused={"User": ["\\"]})
+APART_NAMES = Renames(fields={"User": "who", "AccountDomain": "where"})
+
+
+@pytest.mark.parametrize(
+    ("steps", "mapped", "own", "tree"),
+    [
+        ([SPLIT, APART_NAMES], {}, {}, AllOf((Text("where", ("D",)), Text("who", ("n",))))),
+        (
+            [SPLIT],
+            {"AccountDomain": "realm"},
+            {},
+            AllOf((Text("AccountDomain", ("D",)), Text("User", ("n",)))),
+        ),
+        (
+            [SPLIT, APART_NAMES],
+            {},
+            {"AccountDomain": "realm"},
+            AllOf((Text(marked("AccountDomain"), ("D",)), Text("who", ("n",)))),
+        ),
+        (
+            [SPLIT],
+            {},
+            {"AccountDomain": "realm"},
+            AllOf((Text(marked("AccountDomain"), ("D",)), Text("User", ("n",)))),
+        ),
+        (
+            [Values(values={"AccountDomain": {"D": "corp"}}), SPLIT, APART_NAMES],
+            {},
+            {},
+            AllOf((Text("where", ("corp",)), Text("who", ("n",)))),
+        ),
+        ([Renames(fields={"AccountDomain": "where"})], {}, {}, Text("User", ("D\\n",))),
+        ([SPLIT], {}, {}, None),
+    ],
+    ids=[
+        "both_renamed",
+        "domain_placed",
+        "source_maps_a_renamed_domain",
+        "source_alone_maps_the_domain",
+        "domain_written_another_way",
+        "account_kept_whole",
+        "no_domain_field",
+    ],
+)
+def test_an_account_is_split_only_where_the_standard_splits_it(steps, mapped, own, tree):
+    fields = RuleFields(
+        JSON | {"realm": "String"}, standard="ours", steps={"*": steps}, mapped=mapped, own=own
+    )
+    if tree is None:
+        with pytest.raises(UnknownValueError, match="ours's events don't hold User"):
+            _tested(fields, {"User": "D\\n"}, **PROCESS_RULE)
+    else:
+        assert _tested(fields, {"User": "D\\n"}, **PROCESS_RULE) == tree
+
+
+@pytest.mark.parametrize("mapped", [{"AccountDomain": "realm"}, {}], ids=["no_column", "no_field"])
+def test_an_account_of_any_domain_needs_no_domain(mapped):
+    fields = RuleFields(
+        {"User": "String"}, standard="ours", steps={"*": [SPLIT]}, mapped=mapped, own={}
+    )
+    assert _tested(fields, {"User|endswith": "\\n"}, **PROCESS_RULE) == Text("User", ("n",))
+
+
+@pytest.mark.parametrize(
+    ("test", "name"),
+    [("AccountName", "user.name"), ("TargetUserName", "winlog.event_data.TargetUserName")],
+)
+def test_a_field_that_holds_a_bare_name_is_not_split(test, name):
+    assert _tested(_fields(JSON), {test: "D\\n"}, **PROCESS_RULE) == Text(name, ("D\\n",))
+
+
+def test_a_source_that_holds_the_account_itself_reads_it_whole():
+    fields = _fields(JSON | {"account": "String"}, own={"User": "account"})
+    condition = _where(fields, {"User": "D\\n"}, **PROCESS_RULE).condition
+    assert ("`account`" in condition, "user.domain" in condition) == (True, False)
+
+
+def test_a_standard_with_no_domain_refuses_an_account():
+    with pytest.raises(UnknownValueError, match=r"cim's events don't hold User"):
+        _tested(_fields(JSON, "cim"), {"User": "D\\n"}, **PROCESS_RULE)
+    any_domain = _tested(_fields(JSON, "cim"), {"User": "*\\n"}, **PROCESS_RULE)
+    assert any_domain == _tested(_fields(JSON, "cim"), {"User": "n"}, **PROCESS_RULE)
+
+
+def test_a_source_with_no_domain_cant_answer_a_test_that_names_one():
+    table = dict.fromkeys(("user_name", "winlog_channel", "event_code"), "String")
+    with pytest.raises(NoReadableFieldError, match=r"user\.domain"):
+        _where(_fields(table), {"User": "D\\n"}, **PROCESS_RULE)
 
 
 def test_a_field_mapped_to_the_column_its_name_would_find_is_not_refused():

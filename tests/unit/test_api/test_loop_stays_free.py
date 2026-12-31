@@ -50,6 +50,7 @@ from dfe_engine.api.v1 import (
     packs,
     repository,
     rule_groups,
+    rule_tunings,
     rules,
     schemas,
     sources,
@@ -488,6 +489,7 @@ _THREADED_ROUTERS = [
     fieldmaps.router,
     feeds.router,
     rule_groups.router,
+    rule_tunings.router,
     orgs.router,
     packs.router,
 ]

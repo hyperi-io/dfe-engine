@@ -40,6 +40,7 @@ from dfe_engine.api.v1.repository import router as repository_router
 from dfe_engine.api.v1.roles import router as roles_router
 from dfe_engine.api.v1.rule_groups import decisions_router as rule_decisions_router
 from dfe_engine.api.v1.rule_groups import router as rule_groups_router
+from dfe_engine.api.v1.rule_tunings import router as rule_tunings_router
 from dfe_engine.api.v1.rules import router as rules_router
 from dfe_engine.api.v1.rulesV2 import router as rules_v2_router
 from dfe_engine.api.v1.sampler import router as sampler_router
@@ -153,6 +154,7 @@ def build_v1_router() -> APIRouter:
     # Rule feeds, and which of their rules run for which orgs
     v1_router.include_router(feeds_router)
     v1_router.include_router(rule_groups_router)
+    v1_router.include_router(rule_tunings_router)
     v1_router.include_router(rule_decisions_router)
     v1_router.include_router(lifecycle_router)
     v1_router.include_router(authoring_router)

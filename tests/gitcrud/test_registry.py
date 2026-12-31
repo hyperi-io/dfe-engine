@@ -17,6 +17,7 @@ from dfe_engine.gitcrud import (
     UnknownResourceClassError,
     default_registry,
 )
+from tests.support.feed_world import tuning
 
 
 def test_default_registry_classes_are_the_rbac_prefixes():
@@ -110,6 +111,9 @@ _ITEM = {"id": "one", "body": "title: x", "path": "one.yml"}
         ("feeds", "core", _FEED | {"every": "1s"}, "every"),
         ("rule_groups", "night", {"feed": "core"}, None),
         ("rule_groups", "night", {"feed": "core", "surprise": 1}, "surprise"),
+        ("rule_tunings", "backup", tuning("backup"), None),
+        ("rule_tunings", "backup", {"title": "x"}, "logsource"),
+        ("rule_tunings", "_fetch", {"title": "x"}, "logsource"),
         ("rule_choices", "core/one", {"off": True}, None),
         ("rule_choices", "core/one", {"sources": {"wef": {"acme": {"limit": -1}}}}, "sources"),
         ("rule_choices", "core/one", {}, "core/one"),

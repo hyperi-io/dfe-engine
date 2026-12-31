@@ -7,10 +7,12 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Bind a Sigma rule to a source's fields, and write it as the runner and a person read it."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from sigma.rule import SigmaRule
+from sigma.filters import SigmaFilter
+from sigma.rule import SigmaLogSource, SigmaRule
 
 from dfe_engine.hunts.rule_condition import MAX_WHERE_BYTES, refuse_labels
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
@@ -18,13 +20,18 @@ from dfe_engine.hunts.rule_rewriter import strip_time_placeholder
 from dfe_engine.sigma.bound_condition import to_yaml
 from dfe_engine.sigma.condition import bind, rule_condition
 from dfe_engine.sigma.naming import lower_logsource, unmarked
-from dfe_engine.sigma.nodes import Constant, Node
+from dfe_engine.sigma.nodes import AllOf, Constant, Node
 from dfe_engine.sigma.plain_sql import write_condition
 from dfe_engine.sigma.rule_fields import RuleFields
+from dfe_engine.sigma.tuning import as_rule
 
 
 class NoReadableFieldError(ValueError):
     """A rule can't do without the fields its source lacks."""
+
+
+class TuningFieldError(ValueError):
+    """A tuning tests a field the source lacks."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +75,9 @@ def _both(log_source: str, condition: str) -> str:
     return f"({log_source} AND {condition})" if log_source else condition
 
 
-def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
+def bind_rule(
+    rule_dict: dict[str, Any], fields: RuleFields, passed: Sequence[Node] = ()
+) -> BoundRule:
     """Bind a Sigma rule to a source's table.
 
     A test on a field the source lacks is false, as on an event without that field, so an
@@ -77,6 +86,7 @@ def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
     Args:
         rule_dict: The rule, as the catalogue holds it.
         fields: How to read each of the source's fields.
+        passed: What an event must also meet, as :func:`tuning_condition` gives it.
 
     Returns:
         The log source test, the rule's condition and the fields the source lacks.
@@ -103,22 +113,44 @@ def bind_rule(rule_dict: dict[str, Any], fields: RuleFields) -> BoundRule:
         raise NoReadableFieldError(
             f"the source has no field for {gone}, which the rule leaves events out by"
         )
-    return BoundRule(scope, bound.condition, sorted({*missing, *dropped}))
+    condition = AllOf((bound.condition, *passed)) if passed else bound.condition
+    return BoundRule(scope, condition, sorted({*missing, *dropped}))
 
 
-def convert_detection_to_where(rule_dict: dict[str, Any], fields: RuleFields) -> Converted:
+def tuning_condition(
+    name: str, held: SigmaFilter, log_source: SigmaLogSource, fields: RuleFields
+) -> Node:
+    """What the tuning *name* lets through, its fields read as a rule of *log_source* reads its own.
+
+    Raises:
+        TuningFieldError: It tests a field the source lacks.
+    """
+    # Joined to a rule here and not by pySigma, whose joined rule can't say whose field is missing.
+    bound = bind(rule_condition(as_rule(held, log_source), fields.renaming(log_source)), fields)
+    if bound.missing:
+        gone = ", ".join(sorted(unmarked(field) or field for field in bound.missing))
+        raise TuningFieldError(
+            f"the rule tuning {name!r} tests {gone}, which the source has no field for"
+        )
+    return bound.condition
+
+
+def convert_detection_to_where(
+    rule_dict: dict[str, Any], fields: RuleFields, passed: Sequence[Node] = ()
+) -> Converted:
     """Write a Sigma rule as ClickHouse conditions over a source's table.
 
     Args:
         rule_dict: The rule, as the catalogue holds it.
         fields: How to read each of the source's fields.
+        passed: What an event must also meet, as :func:`tuning_condition` gives it.
 
     Raises:
         SigmaError: The rule doesn't parse, or holds something no condition can say.
         ValueError: The source can't run the rule, for any reason :func:`bind_rule` gives,
             or the hunt runner would refuse its condition, title, author or tags.
     """
-    bound = bind_rule(rule_dict, fields)
+    bound = bind_rule(rule_dict, fields, passed)
     scope = bound.log_source
     log_source = "" if isinstance(scope, Constant) else write_condition(scope, fields)
     condition = write_condition(bound.condition, fields)

@@ -5,12 +5,13 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""The documents of ``config/feeds``, ``rule_groups``, ``rule_choices`` and ``catalogue``.
+"""The documents of rule feeds, each in its directory of ``config``.
 
-A feed says where rules come from, a group which of them run for which orgs, and a choice
-where a person overrules the engine. The catalogue holds each item as it was fetched.
+A feed says where rules come from, a group which of them run for which orgs, a tuning what
+they leave out, and a choice where a person overrules the engine. The catalogue holds each item as it was fetched.
 """
 
+import json
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -21,16 +22,20 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StringConstraints,
     ValidationInfo,
     field_validator,
     model_validator,
 )
 
+from dfe_engine.feeds.types import Tuning, refuse_deep
 from dfe_engine.gitcrud.commit_policy import NAME_MAX
+from dfe_engine.gitcrud.models import MAX_TUNING_BYTES
 from dfe_engine.hunts.schedule import duration_to_seconds
 from dfe_engine.names import FeedName
 from dfe_engine.orgs.models import ORG_NAME_PATTERN
+from dfe_engine.sigma.tuning import HeldFilter, read_filter
 
 SECRET_PREFIX = "feeds/"  # noqa: S105, RUF100 - a path prefix in the secret store
 """Where a feed's secret sits, so a feed can't send another of the engine's secrets away."""
@@ -217,6 +222,44 @@ class RuleGroup(_Doc):
     def without_org(self, org: str) -> RuleGroup:
         """The group with *org* taken off."""
         return self.model_copy(update={"orgs": [other for other in self.orgs if other != org]})
+
+
+class RuleTuning(_Doc):
+    """``config/rule_tunings/<name>.yaml``: a Sigma Filter, which every org's rules take."""
+
+    # A Sigma Filter may carry keys of its author's own.
+    model_config = ConfigDict(extra="allow")
+
+    title: str = Field(max_length=256, description="A line that says what it is")
+    logsource: dict[str, Any] = Field(
+        description="The product, category and service a rule must have to be touched"
+    )
+    filter: dict[str, Any] = Field(
+        description=(
+            "`rules`, which is `any` or a list of rule ids, names or titles, the selections, and the "
+            "`condition` an event must also meet to match, such as `not selection`"
+        )
+    )
+
+    _text: str = PrivateAttr()
+    _held: HeldFilter = PrivateAttr()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _bounded(cls, data: Any) -> Any:
+        refuse_deep(data, most_text=MAX_TUNING_BYTES)
+        return data
+
+    @model_validator(mode="after")
+    def _a_sigma_filter(self) -> Self:
+        doc = self.to_doc()
+        self._held = read_filter(doc)
+        self._text = json.dumps(doc, sort_keys=True)
+        return self
+
+    def named(self, name: str) -> Tuning:
+        """Return the tuning as a feed type takes it, under the name of its file."""
+        return Tuning(name, self._text, self._held)
 
 
 class OrgChoice(_Doc):

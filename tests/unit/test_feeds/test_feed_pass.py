@@ -9,7 +9,7 @@
 
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import date
@@ -29,13 +29,14 @@ from dfe_engine.feeds.rule_pass import (
     _take_rules,
 )
 from dfe_engine.feeds.trial import TrialUnavailableError
-from dfe_engine.feeds.types import Binding, SourceView
+from dfe_engine.feeds.types import Binding, SourceView, Tuning
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.yaml_utils import yaml_dump_string
 from tests.support.deploy_remote import remote_files
 from tests.support.feed_pass_lab import Lab
 from tests.support.feed_types import NAME, TallyingType
-from tests.support.feed_world import item
+from tests.support.feed_world import item, tuning
 
 _OUTPUTS = ("config/rules/", "config/hunts/")
 _RULE = rule_name("wef", "core", "one")
@@ -655,11 +656,11 @@ class _Held(TallyingType):
         self.bound = threading.Event()
 
     @override
-    def bind(self, body: str, source: SourceView) -> Binding:
+    def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
         self.inside.set()
         self.let_go.wait(60)
         self.bound.set()
-        return super().bind(body, source)
+        return super().bind(body, tunings, source)
 
 
 @pytest.mark.parametrize(
@@ -847,3 +848,30 @@ def test_each_rule_is_named_from_its_own_text(lab):
 
     names = [lab.crud.get("rules", name)["name"] for name in lab.crud.list("rules")]
     assert sorted(names) == ["First", "Second"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "title: cut short\n",
+        yaml_dump_string(tuning("a")) + "# " + "x" * 65_536,
+        yaml_dump_string(tuning("a")).replace("not selection", "not " * 9000 + "selection"),
+    ],
+    ids=["cut_short", "too_long", "too_deep"],
+)
+def test_a_tuning_is_worked_in_by_the_next_pass_and_a_broken_one_stops_it(lab, text: str):
+    lab.seed()
+    lab.pass_.run()
+    lab.put("rule_tunings", "backup", tuning("backup"))
+
+    assert lab.pass_.run().state is PassState.DONE
+    [name] = lab.crud.list("rules")
+    tuned = lab.crud.get("rules", name)
+    assert tuned["bound_condition"]["wants"] == "x not backup"
+
+    lab.write_file("config/rule_tunings/broken.yaml", text)
+    stopped = lab.pass_.run()
+
+    assert stopped.state is PassState.STOPPED
+    assert "rule_tunings/broken" in stopped.detail
+    assert lab.crud.get("rules", name) == tuned

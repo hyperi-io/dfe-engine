@@ -6,17 +6,17 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 345 operations, by what happens to each:
+The 349 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
 | moved | 88 | A new path, method or both |
 | merged into | 10 | Folded into the operation **New** names |
-| unchanged | 73 | Same method and path |
+| unchanged | 77 | Same method and path |
 | frozen | 31 | Kept as it is |
 | decide | 143 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 345 | - |
+| total | 349 | - |
 
 ## Questions
 
@@ -449,6 +449,26 @@ The operation id and CLI command of each new path under rule-groups:
 | `GET /rule-groups/{name}` | `rule-groups.get` | `dfe rule-groups get` |
 | `PUT /rule-groups/{name}` | `rule-groups.apply` | `dfe rule-groups apply` |
 | `DELETE /rule-groups/{name}` | `rule-groups.delete` | `dfe rule-groups delete` |
+
+## rule-tunings
+
+4 operations under rule-tunings, where each goes and how many consumer files name its old path:
+
+| Old | New | Status | Consumers |
+| --- | --- | --- | ---: |
+| `GET /rule-tunings` | `GET /rule-tunings` | unchanged | 0 |
+| `GET /rule-tunings/{name}` | `GET /rule-tunings/{name}` | unchanged | 0 |
+| `PUT /rule-tunings/{name}` | `PUT /rule-tunings/{name}` | unchanged | 0 |
+| `DELETE /rule-tunings/{name}` | `DELETE /rule-tunings/{name}` | unchanged | 0 |
+
+The operation id and CLI command of each new path under rule-tunings:
+
+| New | Operation id | CLI |
+| --- | --- | --- |
+| `GET /rule-tunings` | `rule-tunings.list` | `dfe rule-tunings list` |
+| `GET /rule-tunings/{name}` | `rule-tunings.get` | `dfe rule-tunings get` |
+| `PUT /rule-tunings/{name}` | `rule-tunings.apply` | `dfe rule-tunings apply` |
+| `DELETE /rule-tunings/{name}` | `rule-tunings.delete` | `dfe rule-tunings delete` |
 
 ## schemas
 

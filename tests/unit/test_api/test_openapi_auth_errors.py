@@ -61,6 +61,7 @@ MOUNTED_ROUTERS = (
     "/api/v1/queries",
     "/api/v1/rule-decisions",
     "/api/v1/rule-groups",
+    "/api/v1/rule-tunings",
     "/api/v1/rules",
     "/api/v1/schemas",
     "/api/v1/services",

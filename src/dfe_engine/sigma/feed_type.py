@@ -12,7 +12,6 @@ An item is one rule, its text as upstream wrote it. A group matches on the rule'
 """
 
 import copy
-import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from typing import Any, Self
@@ -29,16 +28,24 @@ from dfe_engine.feeds.types import (
     Rejected,
     SourceView,
     StrictLoader,
+    Tuning,
     UnreadableFileError,
     Waiting,
     refuse_deep,
 )
 from dfe_engine.fieldmap.registry import FieldMapError, FieldMapRegistry
-from dfe_engine.sigma.convert import NoReadableFieldError, convert_detection_to_where
+from dfe_engine.sigma.convert import (
+    NoReadableFieldError,
+    TuningFieldError,
+    convert_detection_to_where,
+    tuning_condition,
+)
 from dfe_engine.sigma.log_source import UnboundLogSourceError
 from dfe_engine.sigma.naming import UnknownMappingError, lower_logsource
+from dfe_engine.sigma.nodes import Node
 from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import rule_fields, serves
+from dfe_engine.sigma.tuning import rule_id
 from dfe_engine.source.models import Source
 
 SIGMA = "sigma"
@@ -77,11 +84,12 @@ class SigmaFeedType:
         self._resolved: dict[tuple[str, str], RuleFields] | None = None
         self._read: dict[str, _Read] | None = None
         self._models: dict[str, Source] | None = None
+        self._tuned: dict[Any, Node | TuningFieldError] | None = None
 
     def for_pass(self) -> Self:
         """Return a copy that parses each rule and resolves each source once."""
         held = copy.copy(self)
-        held._resolved, held._read, held._models = {}, {}, {}
+        held._resolved, held._read, held._models, held._tuned = {}, {}, {}, {}
         return held
 
     def parse(self, path: str, text: str) -> list[Item]:
@@ -103,8 +111,12 @@ class SigmaFeedType:
         read = None if self._read is None else self._read.get(body)
         return _item(read[0] if isinstance(read, tuple) else self._load(body), body)
 
-    def bind(self, body: str, source: SourceView) -> Binding:
-        """Bind one rule to *source*."""
+    def touches(self, tuning: Tuning, item: Item) -> bool:
+        """Return whether the filter's log source and rules take in this rule."""
+        return tuning.held.touches(item)
+
+    def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
+        """Bind one rule to *source*, with each filter's condition joined to its own."""
         read = self._read_once(body)
         if isinstance(read, Rejected):
             return read
@@ -124,7 +136,10 @@ class SigmaFeedType:
             return Waiting("the field maps aren't loaded")
         try:
             fields = self._fields(model, source, field_maps, standard)
-            converted = convert_detection_to_where(rule, fields)
+            passed = [self._passes(tuning, logsource, source, fields) for tuning in tunings]
+            converted = convert_detection_to_where(rule, fields, passed)
+        except TuningFieldError as exc:
+            return Waiting(f"{source.name}: {exc}")
         except (
             UnboundLogSourceError,
             NoReadableFieldError,
@@ -140,6 +155,22 @@ class SigmaFeedType:
             fields.columns_behind(field["text"] for field in converted.bound_condition["fields"]),
             tuple(converted.missing),
         )
+
+    def _passes(
+        self, tuning: Tuning, logsource: SigmaLogSource, source: SourceView, fields: RuleFields
+    ) -> Node:
+        """:func:`tuning_condition` on *source*, kept where this copy is for one pass."""
+        kept = {} if self._tuned is None else self._tuned
+        key = (tuning, source.name, logsource.product, logsource.category, logsource.service)
+        if (found := kept.get(key)) is None:
+            try:
+                found = tuning_condition(tuning.name, tuning.held.parsed, logsource, fields)
+            except TuningFieldError as exc:
+                found = exc
+            kept[key] = found
+        if isinstance(found, TuningFieldError):
+            raise found.with_traceback(None)
+        return found
 
     def _read_once(self, body: str) -> _Read:
         """:meth:`_parsed` of *body*, kept where this copy is for one pass."""
@@ -201,7 +232,7 @@ def _rules(text: str) -> list[Item]:
     refuse_deep(docs)
     mappings = [doc for doc in docs if isinstance(doc, dict)]
     if any("filter" in doc for doc in mappings):
-        raise UnreadableFileError("Sigma filters aren't supported")
+        raise UnreadableFileError("a Sigma filter goes in rule_tunings, not in a feed")
     collected = any("action" in doc for doc in mappings)
     if collected:
         # A shared document is written out again with every rule it is merged into, so each
@@ -263,15 +294,6 @@ def _merged(docs: Sequence[dict[str, Any]]) -> Iterator[dict[str, Any]]:
             yield previous
 
 
-def _rule_id(value: Any) -> str:
-    """A rule's id in the one spelling of a UUID, so two spellings of it are one rule."""
-    text = str(value or "")
-    try:
-        return str(uuid.UUID(text))
-    except ValueError:
-        return text
-
-
 def _written(doc: Mapping[str, Any]) -> str:
     return yaml.safe_dump(dict(doc), sort_keys=False, allow_unicode=True)
 
@@ -293,9 +315,12 @@ def _item(rule: Mapping[str, Any], body: str) -> Item:
         labels["level"] = level
     if status:
         labels["status"] = status
+    # A Sigma Filter may name a rule by it.
+    if isinstance(name := rule.get("name"), str) and name.strip():
+        labels["name"] = name
     tags = rule.get("tags")
     return Item(
-        id=_rule_id(rule.get("id")),
+        id=rule_id(rule.get("id")),
         body=body,
         title=str(rule.get("title") or ""),
         level=_SEVERITIES.get(level, ""),

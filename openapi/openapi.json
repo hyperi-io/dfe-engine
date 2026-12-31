@@ -38508,6 +38508,704 @@
         ]
       }
     },
+    "/api/v1/rule-tunings": {
+      "get": {
+        "tags": [
+          "Rule tunings"
+        ],
+        "summary": "List Tunings",
+        "description": "List the rule tunings, each with the rules it touches.",
+        "operationId": "rule-tunings.list",
+        "parameters": [
+          {
+            "name": "page_size",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items per page: 0 means 50, above 1000 is cut to it",
+              "default": 0,
+              "title": "Page Size"
+            },
+            "description": "Items per page: 0 means 50, above 1000 is cut to it"
+          },
+          {
+            "name": "page_token",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The next_page_token of the previous page",
+              "title": "Page Token"
+            },
+            "description": "The next_page_token of the previous page"
+          },
+          {
+            "name": "skip",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Items to skip, after page_token",
+              "default": 0,
+              "title": "Skip"
+            },
+            "description": "Items to skip, after page_token"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Listed_RuleTuningResponse_"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No deploy repo, where feeds and rule groups live",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rule-tunings",
+          "resource": "rule-tunings",
+          "hierarchy": [
+            "rule-tunings"
+          ],
+          "verb": "list",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule_groups:read",
+          "list": {
+            "page_size": {
+              "default": 50,
+              "max": 1000,
+              "over_max": "capped"
+            },
+            "skip": true,
+            "filter": false
+          }
+        }
+      }
+    },
+    "/api/v1/rule-tunings/{name}": {
+      "get": {
+        "tags": [
+          "Rule tunings"
+        ],
+        "summary": "Get Tuning",
+        "description": "Read one rule tuning. Its ``ETag`` is the ``If-Match`` a change takes.",
+        "operationId": "rule-tunings.get",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$",
+              "maxLength": 128,
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleTuningResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "The current entity-tag, for If-Match",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such rule tuning",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused: a stored file it needs can't be read (code file_unreadable)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No deploy repo, where feeds and rule groups live",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rule-tunings",
+          "resource": "rule-tunings",
+          "hierarchy": [
+            "rule-tunings"
+          ],
+          "verb": "get",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule_groups:read"
+        }
+      },
+      "put": {
+        "tags": [
+          "Rule tunings"
+        ],
+        "summary": "Apply Tuning",
+        "description": "Create a rule tuning, or replace it. It applies to every org that runs the rules.",
+        "operationId": "rule-tunings.apply",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$",
+              "maxLength": 128,
+              "title": "Name"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The current ETag: the write fails with 412 if it has changed",
+              "title": "If-Match"
+            },
+            "description": "The current ETag: the write fails with 412 if it has changed"
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`*` to create: the write fails with 412 if the resource exists",
+              "title": "If-None-Match"
+            },
+            "description": "`*` to create: the write fails with 412 if the resource exists"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RuleTuning"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleTuningResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The tag of the tuning as sent"
+              }
+            }
+          },
+          "202": {
+            "description": "Sent to a review branch, named in the body",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "The tag of the tuning as sent"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleTuningResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A tuning of the name, in any case, is there or in review (code name_taken), or a stored file it needs can't be read (code file_unreadable)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Someone else changed it (code etag_mismatch) or created it (code resource_exists): read it again",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "It isn't a Sigma Filter, tests what no hunt can or is too large",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Send If-Match, or If-None-Match: * to create",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No deploy repo, where feeds and rule groups live (code not_configured), or other writes kept moving it, so send this one again (code deploy_repo_busy)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rule-tunings",
+          "resource": "rule-tunings",
+          "hierarchy": [
+            "rule-tunings"
+          ],
+          "verb": "apply",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule_groups:write"
+        }
+      },
+      "delete": {
+        "tags": [
+          "Rule tunings"
+        ],
+        "summary": "Remove Tuning",
+        "description": "Remove a rule tuning. The answer names the rules it applied to.",
+        "operationId": "rule-tunings.delete",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$",
+              "maxLength": 128,
+              "title": "Name"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Validate and report the change without committing it",
+              "default": false,
+              "title": "Dry Run"
+            },
+            "description": "Validate and report the change without committing it"
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The current ETag: the write fails with 412 if it has changed",
+              "title": "If-Match"
+            },
+            "description": "The current ETag: the write fails with 412 if it has changed"
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`*` to create: the write fails with 412 if the resource exists",
+              "title": "If-None-Match"
+            },
+            "description": "`*` to create: the write fails with 412 if the resource exists"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleTuningResponse"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Sent to a review branch, named in the body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuleTuningResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such rule tuning",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused: a stored file it needs can't be read (code file_unreadable)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "Someone else changed it (code etag_mismatch) or created it (code resource_exists): read it again",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "Send If-Match, or If-None-Match: * to create",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "No deploy repo, where feeds and rule groups live (code not_configured), or other writes kept moving it, so send this one again (code deploy_repo_busy)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "x-scalo": {
+          "group": "rule-tunings",
+          "resource": "rule-tunings",
+          "hierarchy": [
+            "rule-tunings"
+          ],
+          "verb": "delete",
+          "read_only": false,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "action": "rule_groups:write"
+        }
+      }
+    },
     "/api/v1/rule-decisions": {
       "get": {
         "tags": [
@@ -50215,6 +50913,52 @@
         ],
         "title": "Listed[RuleGroupResponse]"
       },
+      "Listed_RuleTuningResponse_": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/RuleTuningResponse"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_page_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Page Token"
+          },
+          "total_size": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Size"
+          },
+          "unreachable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Unreachable",
+            "description": "Stored files that can't be read or whose name can't be used, and on the feed list each review branch whose name isn't UTF-8, so a list may be short. Empty for a caller bound to orgs"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "Listed[RuleTuningResponse]"
+      },
       "ListenerCredential": {
         "properties": {
           "org": {
@@ -58211,6 +58955,119 @@
         "title": "RuleSummary",
         "description": "A detection rule in a listing."
       },
+      "RuleTuning": {
+        "properties": {
+          "title": {
+            "type": "string",
+            "maxLength": 256,
+            "title": "Title",
+            "description": "A line that says what it is"
+          },
+          "logsource": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Logsource",
+            "description": "The product, category and service a rule must have to be touched"
+          },
+          "filter": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Filter",
+            "description": "`rules`, which is `any` or a list of rule ids, names or titles, the selections, and the `condition` an event must also meet to match, such as `not selection`"
+          }
+        },
+        "additionalProperties": true,
+        "type": "object",
+        "required": [
+          "title",
+          "logsource",
+          "filter"
+        ],
+        "title": "RuleTuning",
+        "description": "``config/rule_tunings/<name>.yaml``: a Sigma Filter, which every org's rules take."
+      },
+      "RuleTuningResponse": {
+        "properties": {
+          "review_required": {
+            "type": "boolean",
+            "title": "Review Required",
+            "description": "True when production+team sent the write to a review branch: main is unchanged and the apps follow once the branch is merged",
+            "default": false
+          },
+          "pr_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pr Url",
+            "description": "The review PR, where a forge is configured to open one"
+          },
+          "review_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Review Branch",
+            "description": "The branch carrying the write, while it awaits review"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "tuning": {
+            "$ref": "#/components/schemas/RuleTuning"
+          },
+          "touches": {
+            "items": {
+              "$ref": "#/components/schemas/TouchedRule"
+            },
+            "type": "array",
+            "title": "Touches",
+            "description": "The first 100 rules it applies to, of those a group asks for"
+          },
+          "touches_total": {
+            "type": "integer",
+            "title": "Touches Total",
+            "description": "How many rules it applies to"
+          },
+          "unreachable": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Unreachable",
+            "description": "Files that can't be read, which can hide more rules"
+          },
+          "detail": {
+            "type": "string",
+            "title": "Detail",
+            "description": "Why touches is empty, or left_out isn't known",
+            "default": ""
+          },
+          "dry_run": {
+            "type": "boolean",
+            "title": "Dry Run",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "tuning",
+          "touches",
+          "touches_total"
+        ],
+        "title": "RuleTuningResponse",
+        "description": "One rule tuning, and the rules it touches."
+      },
       "RuleUpdateRequest": {
         "properties": {
           "display_name": {
@@ -64962,6 +65819,38 @@
         "title": "TotalsResponse",
         "description": "How much an instance did over a window, counted across every run of every pod."
       },
+      "TouchedRule": {
+        "properties": {
+          "feed": {
+            "type": "string",
+            "title": "Feed"
+          },
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "title": {
+            "type": "string",
+            "title": "Title"
+          },
+          "left_out": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object",
+            "title": "Left Out",
+            "description": "Why its rule can't take the tuning, by source. Only a PUT works it out"
+          }
+        },
+        "type": "object",
+        "required": [
+          "feed",
+          "id",
+          "title"
+        ],
+        "title": "TouchedRule",
+        "description": "A rule a tuning applies to."
+      },
       "TransformDetect": {
         "properties": {
           "unmatched": {
@@ -66071,7 +66960,7 @@
         "additionalProperties": false,
         "type": "object",
         "title": "Values",
-        "description": "Where the standard's events hold other values than a Sigma rule writes.\n\nA rule is rejected when it tests a field of ``values`` for a value not listed, or a\nfield of ``refused`` for a value holding one of its texts. Both ignore case, and\napply before any field is renamed."
+        "description": "Where the standard's events hold other values than a Sigma rule writes.\n\nA rule is rejected when it tests a field of ``values`` for a value not listed, or a\nfield of ``refused`` for a value holding one of its texts. Both ignore case, and\napply before any field is renamed. A backslash refused for ``User`` splits a\n``DOMAIN\\name`` value where the standard has an ``AccountDomain``."
       },
       "ValuesResponse": {
         "properties": {

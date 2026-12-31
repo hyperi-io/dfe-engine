@@ -222,6 +222,8 @@ A raw query needs `raw_query:execute`, which only `admin` holds.
 | `/rule-groups` | GET | Which items run for which orgs, how many do and how many wait on a person |
 | `/rule-groups/{name}` | GET, PUT, DELETE | One group |
 | `/rule-groups/preview` | POST | The items a group would ask for, writing nothing |
+| `/rule-tunings` | GET | What is left out of the rules, and the rules each one touches |
+| `/rule-tunings/{name}` | GET, PUT, DELETE | One tuning, a Sigma Filter |
 | `/rule-decisions` | GET | What isn't running as asked, and why |
 
 A feed or group answer's `pack` names the installed pack it came with. It is null for one no pack installed, where the pack's install record can't be read, and where `GET /packs` wouldn't show the caller that pack.

@@ -65,11 +65,12 @@ class Renames(_Scoped):
 
 
 class Values(_Scoped):
-    """Where the standard's events hold other values than a Sigma rule writes.
+    r"""Where the standard's events hold other values than a Sigma rule writes.
 
     A rule is rejected when it tests a field of ``values`` for a value not listed, or a
     field of ``refused`` for a value holding one of its texts. Both ignore case, and
-    apply before any field is renamed.
+    apply before any field is renamed. A backslash refused for ``User`` splits a
+    ``DOMAIN\name`` value where the standard has an ``AccountDomain``.
     """
 
     values: Mapping[_Name, Annotated[Mapping[_Name, _Name], Field(min_length=1)]] = Field(

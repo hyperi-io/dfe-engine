@@ -186,6 +186,6 @@ def test_a_view_naming_no_standard_follows_the_deployment_s(standard: str, outco
         "detection:\n    s:\n        EventKind: hit\n    condition: s\n"
     )
 
-    binding = sigma.bind(rule, view)
+    binding = sigma.bind(rule, (), view)
 
     assert isinstance(binding, outcome), binding
