@@ -23,7 +23,7 @@ import faulthandler
 import os
 import sys
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -228,6 +228,38 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None]:
         return (yield)
     finally:
         faulthandler.cancel_dump_traceback_later()
+
+
+@pytest.fixture(autouse=True)
+def _stop_config_stores() -> Generator[None]:
+    """Stop what a test left polling: a second engine's registries, or one started by hand.
+
+    Each left store polls on a thread of its own for the rest of the worker's life.
+    """
+    from scalo.config.directory_store import DirectoryConfigStore
+
+    from dfe_engine.fieldmap.registry import FieldMapRegistry
+
+    stores: list[DirectoryConfigStore] = []
+    maps: list[FieldMapRegistry] = []
+    start, on_change = DirectoryConfigStore.start, FieldMapRegistry.on_change
+
+    def started(self: DirectoryConfigStore) -> None:
+        stores.append(self)
+        start(self)
+
+    def watched(self: FieldMapRegistry, listener: Callable[[], None]) -> None:
+        maps.append(self)
+        on_change(self, listener)
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(DirectoryConfigStore, "start", started)
+        patched.setattr(FieldMapRegistry, "on_change", watched)
+        yield
+    for registry in maps:
+        registry.close()
+    for store in stores:
+        store.stop()
 
 
 def pytest_collection_modifyitems(config, items):
