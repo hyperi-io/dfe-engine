@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpx2
 from scalo.api import ProblemError
 from scalo.logger import logger
 from scalo.outbound import BlockedUrlError
@@ -650,6 +651,15 @@ def _fetch(
     return FetchResult(FetchState.BUSY, "the deploy repo kept changing under the fetch")
 
 
+def _fault(exc: ForgeError | OSError) -> str:
+    """:func:`failure_reason`, naming the forge's host where the forge refused."""
+    refused = exc.__cause__
+    if isinstance(exc, ForgeError) and isinstance(refused, httpx2.HTTPStatusError):
+        host = host_of(str(refused.request.url))
+        return f"the forge at {host} answered HTTP {refused.response.status_code}"
+    return failure_reason(exc)
+
+
 def fetch_feed(
     deps: FetchDeps, name: str, *, actor: str, confirm: str = "", dry_run: bool = False
 ) -> FetchResult:
@@ -670,6 +680,6 @@ def fetch_feed(
     except (_Refused, UpstreamError, LeaseLostError, ProblemError) as exc:
         why = str(exc)
     except (ForgeError, OSError) as exc:
-        why = f"the fetch failed: {failure_reason(exc)}"
+        why = f"the fetch failed: {_fault(exc)}"
     logger.warning("A feed was not fetched", feed=name, reason=why)
     return FetchResult(FetchState.FAILED, why)

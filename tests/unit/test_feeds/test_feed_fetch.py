@@ -496,6 +496,7 @@ def test_a_waiting_branch_gets_a_pull_request_only_where_it_never_had_one(
         again = lab.fetch()
 
     assert first.state is FetchState.FAILED, first.detail
+    assert first.detail == "the fetch failed: the forge at 127.0.0.1 answered HTTP 500"
     assert (again.state, again.branch) == (FetchState.WAITING, branch)
     assert again.pr_url == (number and f"http://forge.example/pulls/{number}")
     assert len(pulls) == 1
@@ -1684,7 +1685,7 @@ _KINDS: list[tuple[str, tuple[str, ...], str, Callable[..., Any], str]] = [
         ("files",),
         "",
         _nowhere,
-        "part of the directory couldn't be read: Permission denied",
+        "f1le.yaml couldn't be read: Permission denied",
     ),
     (
         "secret_backend",
@@ -1749,6 +1750,8 @@ def test_a_failed_fetch_gives_its_reason_in_fixed_words(
     assert stored is not None
     assert logged
     given = " ".join([str(answer), str(stored.result), *logged, caplog.text])
+    if reader == "files":
+        given = given.replace(f"{_PARTS['file']}.yaml", "")
     assert not [spelling for spelling in _spellings() if spelling in given]
 
 
@@ -1769,19 +1772,6 @@ def test_a_reason_names_only_a_plain_host(url: str, host: str | None):
     assert upstream.host_of(url) == (host or "the repository")
 
 
-def test_a_directory_that_cannot_be_listed_is_not_read(tmp_path):
-    (tmp_path / "a.yaml").write_text("a: 1\n", encoding="utf-8")
-    closed = tmp_path / "closed"
-    closed.mkdir()
-    (closed / "b.yaml").write_text("b: 2\n", encoding="utf-8")
-    closed.chmod(0)
-    try:
-        with pytest.raises(UpstreamError, match="couldn't be read: Permission denied"):
-            read_directory(tmp_path, "", (".yaml",), known=None, bounds=ROOMY)
-    finally:
-        closed.chmod(0o755)
-
-
 class _WritesOnce(Deadline):
     """Appends to a file at the first check after the listing, as a sync would."""
 
@@ -1796,14 +1786,49 @@ class _WritesOnce(Deadline):
                 file.write("b: 2\n")
 
 
-def test_a_file_that_changes_under_the_read_fails_the_fetch(tmp_path):
-    path = tmp_path / "a.yaml"
-    path.write_text("a: 1\n", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("closed", "says"),
+    [
+        pytest.param(b"sub/closed", "rules/sub/closed couldn't be read", id="a_directory"),
+        pytest.param(b"sub/c.yaml", "rules/sub/c.yaml couldn't be read", id="a_file"),
+        pytest.param(b"sub/caf\xe9.yaml", "rules/sub/caf\\xe9.yaml couldn't", id="not_utf8"),
+        pytest.param(b"", "rules couldn't be read", id="the_subdir_itself"),
+        pytest.param(None, "rules/a.yaml changed while the directory was read", id="changed"),
+    ],
+)
+def test_a_directory_read_that_fails_names_the_path_inside_the_feed(
+    tmp_path: Path, closed: bytes | None, says: str
+):
+    root = tmp_path / "rules"
+    (root / "sub").mkdir(parents=True)
+    (root / "a.yaml").write_text("a: 1\n", encoding="utf-8")
+    deadline = _WritesOnce(root / "a.yaml") if closed is None else Deadline()
+    shut = None
+    if closed is not None:
+        shut = Path(os.fsdecode(os.path.join(os.fsencode(root), closed)))
+        if closed.endswith(b".yaml"):
+            shut.write_text("b: 2\n", encoding="utf-8")
+        else:
+            shut.mkdir(exist_ok=True)
+        shut.chmod(0)
+    try:
+        with pytest.raises(UpstreamError) as failed:
+            read_directory(
+                tmp_path, "rules", (".yaml",), known=None, bounds=ROOMY, deadline=deadline
+            )
+    finally:
+        if shut is not None:
+            shut.chmod(0o755)
 
-    with pytest.raises(UpstreamError, match="changed while"):
-        read_directory(
-            tmp_path, "", (".yaml",), known=None, bounds=ROOMY, deadline=_WritesOnce(path)
-        )
+    assert str(failed.value).startswith(says), failed.value
+    assert str(tmp_path) not in str(failed.value)
+    if closed == b"":
+        root.chmod(0)
+        try:
+            with pytest.raises(UpstreamError, match=r"^the directory couldn't be read"):
+                read_directory(root, "", (".yaml",), known=None, bounds=ROOMY)
+        finally:
+            root.chmod(0o755)
 
 
 def test_a_directory_is_read_without_following_links(origin):

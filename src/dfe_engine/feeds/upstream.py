@@ -536,18 +536,31 @@ def _read_commit(
     return Upstream(head.decode(), tuple(sorted(files, key=lambda f: f.path)), skipped)
 
 
-def _unreadable(exc: OSError) -> NoReturn:
-    raise UpstreamError(f"part of the directory couldn't be read: {failure_reason(exc)}") from None
+def _inside(path: Path, directory: Path) -> str:
+    """*path* as the feed's *directory* holds it, in characters an answer can send."""
+    held = path.relative_to(directory).as_posix()
+    return os.fsencode(held).decode("utf-8", "backslashreplace")
 
 
-def _listed(root: Path, most: int, deadline: Deadline) -> list[tuple[Path, os.stat_result]]:
+def _unreadable(exc: OSError, path: Path, directory: Path) -> NoReturn:
+    named = "the directory" if path == directory else _inside(path, directory)
+    raise UpstreamError(f"{named} couldn't be read: {failure_reason(exc)}") from None
+
+
+def _listed(
+    root: Path, directory: Path, most: int, deadline: Deadline
+) -> list[tuple[Path, os.stat_result]]:
     """Each regular file under *root* with its state, following no link.
 
     A directory that can't be listed stops the read, since it would read as removals.
     """
     found: list[tuple[Path, os.stat_result]] = []
     seen = 0
-    for base, directories, names in os.walk(root, onerror=_unreadable):
+
+    def unlistable(exc: OSError) -> None:
+        _unreadable(exc, Path(exc.filename), directory)
+
+    for base, directories, names in os.walk(root, onerror=unlistable):
         deadline.check()
         seen += len(directories) + len(names)
         if seen > most:
@@ -557,13 +570,13 @@ def _listed(root: Path, most: int, deadline: Deadline) -> list[tuple[Path, os.st
             try:
                 state = path.lstat()
             except OSError as exc:
-                _unreadable(exc)
+                _unreadable(exc, path, directory)
             if stat.S_ISREG(state.st_mode):
                 found.append((path, state))
     return sorted(found, key=lambda entry: entry[0])
 
 
-def _read_listed(found: Path, listed: os.stat_result) -> bytes:
+def _read_listed(found: Path, directory: Path, listed: os.stat_result) -> bytes:
     """A file's bytes, up to one past the limit, as it was when it was listed."""
     try:
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -571,9 +584,10 @@ def _read_listed(found: Path, listed: os.stat_result) -> bytes:
             data = file.read(MAX_FILE_BYTES + 1)
             now = os.fstat(file.fileno())
     except OSError as exc:
-        _unreadable(exc)
+        _unreadable(exc, found, directory)
     if (now.st_size, now.st_mtime_ns) != (listed.st_size, listed.st_mtime_ns):
-        raise UpstreamError("a file changed while the directory was read")
+        named = _inside(found, directory)
+        raise UpstreamError(f"{named} changed while the directory was read")
     return data
 
 
@@ -593,19 +607,20 @@ def read_directory(
             changed while it was, or it is past *bounds*.
     """
     deadline = deadline or Deadline()
-    root = (directory / subdir).resolve() if subdir else directory.resolve()
-    if not root.is_relative_to(directory.resolve()) or not root.is_dir():
+    directory = directory.resolve()
+    root = (directory / subdir).resolve() if subdir else directory
+    if not root.is_relative_to(directory) or not root.is_dir():
         raise UpstreamError("there is no directory at the feed's location and subdir")
     skipped: dict[str, str] = {}
     files: list[UpstreamFile] = []
     digest = hashlib.sha256()
     held = 0
-    for found, state in _listed(root, bounds.files, deadline):
-        path = found.relative_to(directory.resolve()).as_posix()
+    for found, state in _listed(root, directory, bounds.files, deadline):
+        path = found.relative_to(directory).as_posix()
         if not _within(path, suffixes):
             continue
         deadline.check()
-        data = _read_listed(found, state)
+        data = _read_listed(found, directory, state)
         digest.update(f"{path}\0{state.st_size}\0".encode())
         if len(data) > MAX_FILE_BYTES:
             skipped[path] = _TOO_LARGE

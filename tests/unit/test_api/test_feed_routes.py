@@ -1254,7 +1254,9 @@ def test_a_sync_whose_fetch_fails_is_a_failed_operation(api, app):
     done = _sync_operation(api, app, "core")
 
     assert done["response"] is None, done
-    assert "absent" in done["error"]["detail"], done
+    detail = done["error"]["detail"]
+    assert "there is no directory at the feed's location and subdir" in detail, done
+    assert "absent" not in detail, done
     assert api.get(f"{FEEDS}/core").json()["last_fetch"]["state"] == "failed"
 
 
