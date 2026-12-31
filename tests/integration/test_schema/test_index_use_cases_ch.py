@@ -110,6 +110,8 @@ HEADER_CASES: tuple[Case, ...] = (
 # The query condition cache answers a repeated filter from the last run, which hides
 # what the indexes themselves would do.
 _MEASURE = {"use_query_condition_cache": 0}
+# Column statistics drop granules before the primary key, so each layer is measured without them.
+_LAYERS = _MEASURE | {"use_statistics": 0, "use_statistics_for_part_pruning": 0}
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,8 +310,8 @@ class Pruning:
         )
 
 
-def _plan_indexes(client: Any, sql: str) -> list[dict[str, Any]]:
-    rows = client.query(f"EXPLAIN indexes = 1, json = 1 {sql}", settings=_MEASURE).result_rows
+def _plan_indexes(client: Any, sql: str, settings: dict[str, int]) -> list[dict[str, Any]]:
+    rows = client.query(f"EXPLAIN indexes = 1, json = 1 {sql}", settings=settings).result_rows
     plan = json.loads("\n".join(str(row[0]) for row in rows))[0]["Plan"]
     found: list[dict[str, Any]] = []
     stack = [plan]
@@ -320,9 +322,16 @@ def _plan_indexes(client: Any, sql: str) -> list[dict[str, Any]]:
     return found
 
 
+def _granules_kept(client: Any, sql: str, settings: dict[str, int]) -> int | None:
+    """Granules left after the last pruning step, or None where the plan prunes nothing."""
+    entries = _plan_indexes(client, sql, settings)
+    return min((e["Selected Granules"] for e in entries), default=None)
+
+
 def _pruning(client: Any, sql: str, index_names: set[str]) -> Pruning:
-    entries = _plan_indexes(client, sql)
-    part_steps = [e for e in entries if e.get("Type") in ("MinMax", "Partition")]
+    entries = _plan_indexes(client, sql, _LAYERS)
+    # ClickHouse 26.3 names the first part step MinMax and 26.8 names it Min-Max.
+    part_steps = [e for e in entries if e.get("Type") in ("MinMax", "Min-Max", "Partition")]
     parts = (
         Layer(part_steps[0]["Initial Parts"], part_steps[-1]["Selected Parts"])
         if part_steps
@@ -456,7 +465,12 @@ def _check(
     assert not extra, f"{case.id}: {len(extra)} rows that do not match, e.g. {extra[:5]}"
 
     pruning = _pruning(client, sql, set(expected))
-    print(f"\n[{key}] {case.id}: {pruning}")
+    kept = _granules_kept(client, sql, _LAYERS)
+    by_default = _granules_kept(client, sql, _MEASURE)
+    assert kept is None or (by_default is not None and by_default <= kept), (
+        f"{case.id}: the default plan keeps {by_default} granules, {kept} without statistics"
+    )
+    print(f"\n[{key}] {case.id}: {pruning} | kept by default {by_default}")
     return pruning
 
 

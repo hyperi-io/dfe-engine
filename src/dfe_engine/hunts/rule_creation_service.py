@@ -47,6 +47,7 @@ from scalo.expression import ExpressionError, TranspileError
 from scalo.logger import logger
 from scalo.resilience import ServiceUnavailable
 from sqlglot.errors import ParseError
+from sqlglot.tokens import TokenType
 
 from dfe_engine.hunts.org_fence import rule_client, rule_settings
 from dfe_engine.hunts.rule_rewriter import (
@@ -413,9 +414,10 @@ def _source_error(source_db: str, source_table: str) -> SqlValidationError | Non
 
 # ClickHouse refusing the SQL itself: BAD_ARGUMENTS, NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
 # ILLEGAL_TYPE_OF_ARGUMENT, ILLEGAL_COLUMN, UNKNOWN_FUNCTION, UNKNOWN_IDENTIFIER,
-# TYPE_MISMATCH, NO_COMMON_TYPE. A table not deployed yet (UNKNOWN_TABLE) does not block,
-# since a rule may be saved ahead of its source.
-_SQL_REFUSALS = frozenset({36, 42, 43, 44, 46, 47, 53, 386})
+# TYPE_MISMATCH, NO_COMMON_TYPE, CANNOT_COMPILE_REGEXP. A table not deployed yet
+# (UNKNOWN_TABLE) does not block, since a rule may be saved ahead of its source.
+_CANNOT_COMPILE_REGEXP = 427
+_SQL_REFUSALS = frozenset({36, 42, 43, 44, 46, 47, 53, 386, _CANNOT_COMPILE_REGEXP})
 
 # ClickHouse builds a condition for every skip index from the whole filter, which takes seconds
 # for a long filter on hundreds of indexes. Names, types and functions resolve without them.
@@ -426,6 +428,44 @@ _PLAN_SETTINGS = {
     "use_partition_pruning": 0,
     "use_statistics": 0,
 }
+# A whole quoted string, so splicing it into a query adds nothing but that string.
+_ONE_STRING = re.compile(r"'(?:[^'\\]|\\.|'')*'", re.DOTALL)
+_OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET, TokenType.L_BRACE})
+_CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET, TokenType.R_BRACE})
+
+
+def _match_patterns(where: WhereText) -> list[str]:
+    """The string literals *where* gives ``match()`` and ``REGEXP``, as written."""
+    tokens = where.tokens("A rule's condition")
+    patterns = []
+    for index, token in enumerate(tokens):
+        at = None
+        if token.token_type is TokenType.RLIKE:
+            at = index + 1
+        elif token.text.lower() == "match":
+            depth = 0
+            for here in range(index + 1, len(tokens)):
+                kind = tokens[here].token_type
+                if kind in _OPENING:
+                    depth += 1
+                elif kind in _CLOSING:
+                    depth -= 1
+                elif kind is TokenType.COMMA and depth == 1:
+                    at = here + 1
+                    break
+                if depth == 0:
+                    break
+        if at is None or at >= len(tokens) or tokens[at].token_type is not TokenType.STRING:
+            continue
+        # A concatenated pattern is only part of what ClickHouse compiles.
+        if at + 1 < len(tokens) and tokens[at + 1].token_type is TokenType.DPIPE:
+            continue
+        literal = where.text[tokens[at].start : tokens[at].end + 1]
+        if _ONE_STRING.fullmatch(literal):
+            patterns.append(literal)
+    return patterns
+
+
 # ClickHouse always plans with a part's own columns, such as _part and _partition_value. A
 # backslash in a quoted name can spell one.
 _NAMES_A_PART = re.compile(r"_part|[`\"][^`\"]*\\")
@@ -835,9 +875,15 @@ class RuleCreationService:
         """
         if not where_clause.strip():
             return [SqlValidationError(message="Rule has empty detection logic (WHERE clause).")]
-        errors = self.condition_errors(where_clause)
-        if errors or not source_db or not source_table:
+        where = WhereText(where_clause)
+        errors = self.condition_errors(where)
+        if errors:
             return errors
+        pattern_error = self._pattern_error(where)
+        if pattern_error is not None:
+            return [pattern_error]
+        if not source_db or not source_table:
+            return []
         plan_error = self._plan_error(source_db, source_table, where_clause, tenant_ids)
         return [plan_error] if plan_error is not None else []
 
@@ -1258,6 +1304,10 @@ class RuleCreationService:
             )
             if escape is not None:
                 errors.append(SqlValidationError(message=escape, suggestion=_ESCAPE_FIX))
+            if not errors and ask_clickhouse:
+                pattern_error = self._pattern_error(where)
+                if pattern_error is not None:
+                    errors.append(pattern_error)
             if not errors and plan and ask_clickhouse:
                 plan_error = self._plan_error(
                     parsed.source_db or "",
@@ -1269,6 +1319,33 @@ class RuleCreationService:
                     errors.append(plan_error)
 
         return errors
+
+    def _pattern_error(self, where: WhereText) -> SqlValidationError | None:
+        """ClickHouse's refusal of a ``match()`` pattern in the condition, or None.
+
+        The plan ``_plan_error`` asks for compiles no such pattern, so each is compiled
+        here against an empty string, reading no table. An unreachable ClickHouse leaves
+        it unchecked.
+        """
+        client = self._query_client()
+        if client is None:
+            return None
+        for pattern in _match_patterns(where):
+            try:
+                client.command(f"SELECT match('', {pattern})")
+            except Exception as exc:
+                if parse_code(exc) != _CANNOT_COMPILE_REGEXP:
+                    logger.warning("pattern not checked", error=str(exc))
+                    return None
+                logger.warning("rule refused for a pattern", error=str(exc))
+                return SqlValidationError(
+                    message=(
+                        "ClickHouse cannot compile a pattern in this rule: "
+                        f"{server_message(exc).splitlines()[0]}"
+                    ),
+                    suggestion="Fix the regular expression's brackets and escapes.",
+                )
+        return None
 
     def _plan_error(
         self, db: str, table: str, where_clause: str, tenant_ids: list[str] | None
