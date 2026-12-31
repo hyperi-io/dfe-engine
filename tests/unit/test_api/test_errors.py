@@ -153,6 +153,7 @@ class TestAnUnexpectedFailure:
 
         from dfe_engine.api.errors import install_exception_handlers
         from dfe_engine.api.v1.scim import SCIM_ROOT
+        from dfe_engine.gitcrud import ConcurrencyConflictError
 
         app = FastAPI()
         install_exception_handlers(app)
@@ -165,6 +166,10 @@ class TestAnUnexpectedFailure:
         def _native_broken():
             raise RuntimeError("volume went away")
 
+        @app.get(f"{SCIM_ROOT}/Users/conflict")
+        def _scim_conflict():
+            raise ConcurrencyConflictError("accounts", "kaz", {}, "abc")
+
         return TestClient(app, raise_server_exceptions=False)
 
     def test_a_scim_route_answers_a_scim_error(self):
@@ -175,6 +180,14 @@ class TestAnUnexpectedFailure:
         assert resp.json()["schemas"] == ["urn:ietf:params:scim:api:messages:2.0:Error"]
         assert resp.json()["detail"] == "An unexpected error occurred"
         assert "volume went away" not in resp.text
+
+    def test_a_scim_write_that_met_a_changed_deploy_repo_answers_a_scim_409(self):
+        resp = self._client().get("/api/v1/scim/v2/Users/conflict")
+
+        assert resp.status_code == 409
+        assert resp.headers["content-type"].startswith("application/scim+json")
+        assert resp.json()["schemas"] == ["urn:ietf:params:scim:api:messages:2.0:Error"]
+        assert "Send the request again" in resp.json()["detail"]
 
     def test_a_native_route_answers_a_problem(self):
         resp = self._client().get("/api/v1/broken")

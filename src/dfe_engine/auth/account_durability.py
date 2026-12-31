@@ -221,7 +221,10 @@ def publish_account(
     message = _commit_message(username, summary, actor, request_id)
 
     def _write(branch: str) -> PublishResult:
-        return gc.put(ACCOUNTS_CLASS, username, doc, actor, message, branch=branch)
+        # The live account has changed by now, so the caller can't send this again.
+        return gc.retry_on_conflict(
+            lambda: gc.put(ACCOUNTS_CLASS, username, doc, actor, message, branch=branch)
+        )
 
     return _route(
         gc,
@@ -822,13 +825,8 @@ def publish_direct(
     if gc is None:
         return
     doc = account.model_dump(exclude={"username"})
+    message = _commit_message(account.username, summary, actor, "")
     try:
-        gc.put(
-            ACCOUNTS_CLASS,
-            account.username,
-            doc,
-            actor,
-            _commit_message(account.username, summary, actor, ""),
-        )
+        gc.retry_on_conflict(lambda: gc.put(ACCOUNTS_CLASS, account.username, doc, actor, message))
     except Exception as exc:  # durability is best-effort, never break startup
         logger.warning("Account change not persisted to the deploy repo", error=str(exc))

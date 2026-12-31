@@ -15,7 +15,9 @@ hook refuses the commit, and an object directory that points nowhere refuses a b
 """
 
 import stat
+from contextlib import nullcontext
 from pathlib import Path
+from typing import Any, NoReturn
 
 import pytest
 from dulwich import porcelain
@@ -25,8 +27,14 @@ from dulwich.objects import Blob, Commit
 from dulwich.refs import Ref
 from dulwich.repo import Repo
 
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import (
+    GitopsPutBackError,
+    GitopsRefusedError,
+    GitopsRepo,
+    GitopsUnavailableError,
+)
 from tests.support.deploy_remote import seeded_remote
+from tests.support.held_clone import no_reset
 
 
 def _refuse_commits(repo: GitopsRepo) -> Path:
@@ -53,6 +61,14 @@ def _refuse_a_blob(repo: GitopsRepo, tmp_path: Path) -> tuple[bytes, Path]:
             fanout.symlink_to(tmp_path / "gone")
             return content, fanout
     raise AssertionError("every object directory a candidate blob maps to is in use")
+
+
+def _refused(*_args: Any, **_kwargs: Any) -> NoReturn:
+    raise PermissionError("the volume refused it")
+
+
+def _refuse_a_push(_refspec: bytes) -> NoReturn:
+    raise GitopsRefusedError("the remote refused the push")
 
 
 def _head_commit(repo_path: Path, ref: bytes = b"HEAD") -> tuple[bytes, dict[str, bytes]]:
@@ -123,14 +139,18 @@ def test_a_refused_commit_is_not_pushed_by_the_next_write(tmp_path: Path) -> Non
     assert files == {"README": b"seed\n", "b.yaml": b"b: 1\n"}
 
 
-def test_a_batch_whose_commit_is_refused_leaves_nothing_for_the_next_write(
-    tmp_path: Path,
+@pytest.mark.parametrize("fails", ["the commit", "the index read"])
+def test_a_batch_that_fails_to_land_leaves_nothing_for_the_next_write(
+    tmp_path: Path, monkeypatch, fails: str
 ) -> None:
     repo = _local_clone(tmp_path)
     hook = _refuse_commits(repo)
 
-    with pytest.raises(CommitError), repo.batch("batch A"):
-        repo.publish({"a.yaml": "a: 1\n"}, message="write A")
+    with monkeypatch.context() as broken:
+        if fails == "the index read":
+            broken.setattr(porcelain, "status", _refused)
+        with pytest.raises((CommitError, PermissionError)), repo.batch("batch A"):
+            repo.publish({"a.yaml": "a: 1\n"}, message="write A")
     hook.unlink()
 
     _assert_tree_is_head(repo)
@@ -181,3 +201,81 @@ def test_a_batch_write_that_fails_part_way_leaves_nothing_in_the_tree(tmp_path: 
     assert not (repo.path / "a.yaml").exists()
     assert not (repo.path / "b.yaml").exists()
     _assert_next_write_lands_alone(repo)
+
+
+@pytest.mark.parametrize("batched", [False, True], ids=["a publish", "a batch"])
+@pytest.mark.parametrize(
+    ("rollback_of", "stops_at"),
+    [
+        ("a review", "update_ref"),
+        ("a review", "reset"),
+        ("a refused commit", "reset"),
+        ("a refused push", "reset"),
+    ],
+)
+def test_a_failed_rollback_holds_the_clone_until_it_is_put_right(
+    tmp_path: Path, monkeypatch, rollback_of: str, stops_at: str, batched: bool
+) -> None:
+    """The next write answers that it's held, then that it's put right, and then lands."""
+    remote, main = seeded_remote(tmp_path)
+    repo = GitopsRepo(
+        local_path=str(tmp_path / "work"),
+        repo_url=remote.as_uri(),
+        branch=main,
+        push=True,
+        attach_retry_seconds=7.0,
+    )
+    repo.ensure()
+    seed = repo.head_revision()
+    ran: list[bool] = []
+
+    def write_b() -> None:
+        with repo.batch("write B") if batched else nullcontext():
+            ran.append(True)
+            repo.publish({"b.yaml": "b: 1\n"}, message="write B")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(porcelain, stops_at, _refused)
+        if rollback_of == "a refused commit":
+            broken.setattr(repo, "_commit", _refused)
+        if rollback_of == "a refused push":
+            broken.setattr(repo, "_push_refspec", _refuse_a_push)
+        branch = "review/a" if rollback_of == "a review" else None
+        with pytest.raises(PermissionError):
+            repo.publish({"a.yaml": "a: 1\n"}, message="write A", branch=branch)
+
+    repo.next_attach_seconds = 90.0
+    with no_reset(), pytest.raises(GitopsUnavailableError) as held:
+        write_b()
+    assert held.value.unrecovered
+    assert held.value.retry_after_seconds == 7
+    with pytest.raises(GitopsPutBackError) as put_back:
+        write_b()
+    assert put_back.value.head == repo.head_revision() == seed
+    assert ran == ([] if batched else [True, True])
+    write_b()
+
+    message, files = _head_commit(remote, f"refs/heads/{main}".encode())
+    assert message.startswith(b"write B")
+    assert files == {"README": b"seed\n", "b.yaml": b"b: 1\n"}
+    _assert_tree_is_head(repo)
+
+
+@pytest.mark.parametrize("caught", [True, False])
+@pytest.mark.parametrize("stops_at", ["update_ref", "reset"])
+def test_a_batch_lands_nothing_of_a_write_whose_rollback_failed(
+    tmp_path: Path, monkeypatch, stops_at: str, caught: bool
+) -> None:
+    repo = _local_clone(tmp_path)
+    refused = pytest.raises(PermissionError)
+    in_block, outside = (refused, nullcontext()) if caught else (nullcontext(), refused)
+
+    with outside, repo.batch("batch A"), in_block, monkeypatch.context() as broken:
+        broken.setattr(porcelain, stops_at, _refused)
+        repo.publish({"a.yaml": "a: 1\n"}, message="write A", branch="review/a")
+
+    if not caught:
+        with pytest.raises(GitopsPutBackError):
+            repo.publish({"next.yaml": "next: 1\n"}, message="write B")
+    _assert_next_write_lands_alone(repo)
+    _assert_tree_is_head(repo)

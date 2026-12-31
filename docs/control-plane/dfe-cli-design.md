@@ -26,7 +26,7 @@ Global options:
 - A list follows `next_page_token` to the end. `--no-paginate` fetches one page.
 - `--verbose`, `--quiet`, `--debug`, `--yes` (skip a delete's confirmation) and `--no-input` (never prompt).
 
-`dfe local` reads and writes a clone of the deploy repo through GitCrud with no daemon: `classes`, `ls`, `grep`, `get`, `log`, `versions`, `status`, `set`, `unset`, `rm`, `revert`, `restore` and `push`, plus `ch-cloud` for a ClickHouse Cloud service. `dfe local log` flags the commits made this way.
+`dfe local` reads and writes a clone of the deploy repo through GitCrud with no daemon: `classes`, `ls`, `grep`, `get`, `log`, `versions`, `status`, `set`, `unset`, `rm`, `revert`, `restore` and `push`, plus `ch-cloud` for a ClickHouse Cloud service. `dfe local log` flags the commits made this way. A command that writes or pushes first undoes any write a killed daemon left part done in the clone, and names every file on stderr. That undo can drop uncommitted edits too. It keeps a commit the remote already holds. If the remote can't be asked, it takes the commit off and prints its id. On a clone that is only behind the remote, `push` moves it on, but where that would write over uncommitted changes it stops and names the files. Stop a daemon that uses the same clone before you run one.
 
 ## Profiles and credentials
 

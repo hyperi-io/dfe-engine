@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.errors import DEPLOY_REPO_CHANGED_MESSAGE, GITOPS_UNRECOVERED_MESSAGE
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
 from dfe_engine.source.registry import SourceRegistry
+from tests.support.held_clone import hold, no_reset
 
 
 def _wire_gitcrud(app, tmp_path):
@@ -19,6 +23,43 @@ def _wire_gitcrud(app, tmp_path):
     app.state.gitcrud = gc
     app.state.policy_store = PolicyStore(gc)
     return gc
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+def test_a_write_to_a_held_clone_is_503_then_409_then_lands(
+    client, app, admin_headers, tmp_path, method
+):
+    """The route itself answers the PUT's conflict, and the app-wide handler the DELETE's."""
+    gc = _wire_gitcrud(app, tmp_path)
+    path = "/api/v1/helm/files/receiver-default/vars/keda.maxReplicas"
+    stored = {"keda": {"maxReplicas": 5, "minReplicas": 1}}
+    gc.put("helmvars", "receiver-default", stored, "seed")
+    hold(gc.repo, {"values/receiver-default.yaml": "keda:\n  maxReplicas: 99\n"})
+
+    def send():
+        body = {"json": {"value": 10}} if method == "PUT" else {}
+        return client.request(method, path, headers=admin_headers, **body)
+
+    with no_reset():
+        held = send()
+    assert held.status_code == 503, held.text
+    wait = held.headers["Retry-After"]
+    assert held.json()["detail"] == GITOPS_UNRECOVERED_MESSAGE.format(seconds=wait)
+
+    conflict = send()
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["code"] == "conflict"
+    told = conflict.json()["detail"]
+    if method == "DELETE":
+        assert told == DEPLOY_REPO_CHANGED_MESSAGE
+    else:
+        assert told.endswith("Read it again, then resend the change")
+    assert gc.get("helmvars", "receiver-default") == stored
+
+    landed = send()
+    assert landed.status_code == 200, landed.text
+    left = {"minReplicas": 1} | ({"maxReplicas": 10} if method == "PUT" else {})
+    assert gc.get("helmvars", "receiver-default")["keda"] == left
 
 
 class TestGitopsLogApi:

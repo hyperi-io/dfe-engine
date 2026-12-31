@@ -103,7 +103,7 @@ def conflict_error(exc: ConcurrencyConflictError, request: Request, user: Any) -
     """
     return ProblemError(
         409,
-        str(exc),
+        f"{exc}. Read it again, then resend the change",
         code="conflict",
         current=contract.shown_resource(shown_bindings(request, user, exc.current)),
         head=exc.head,
