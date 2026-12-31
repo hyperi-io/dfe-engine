@@ -132,14 +132,15 @@ def _alias_bounded(data: Any, text: str, name: str) -> Any:
 def _safe_load(text: str, name: str) -> Any:
     stream = StringIO(text)
     stream.name = name  # ruamel names the file in its errors from this.
+    loader = _safe()
+    _local.safe = None  # ruamel can carry state out of a document it refuses into the next load.
     try:
-        data = _safe().load(stream)
+        data = loader.load(stream)
     except RecursionError as exc:  # ruamel recurses per nesting level, and 1,000 levels hit it
         raise YamlLimitError(f"{name}: nested deeper than the parser can follow") from exc
-    finally:
-        # ruamel keeps a %YAML directive's version for every later load of the same loader.
-        if "%YAML" in text:
-            _local.safe = None
+    # ruamel keeps a %YAML directive's version for every later load of the same loader.
+    if "%YAML" not in text:
+        _local.safe = loader
     return _alias_bounded(data, text, name)
 
 

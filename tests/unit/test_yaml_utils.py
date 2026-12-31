@@ -642,6 +642,33 @@ class TestYamlLoadKept:
         assert yaml_load_kept(path) == {"k": [1, 2]}
 
 
+@pytest.mark.parametrize(
+    "refused",
+    [
+        "k0:\n  in: {0o17: [ ],\n    : [{010: {},\n    null: []}],\n"
+        "    ?: {a: {2024-01-01: <<},: 1.5}}\nk1:\n  in: {null: 'q'}\n",
+        'k0:\n  - [[[[]],\n    [{"k": []}],\n    []],\n    [{},\n    x y,\n    {}]]\n'
+        "k1:\n  in: [[ ],\n    {<<: yes},\n    [ ]]\nk2: =\n",
+    ],
+    ids=["duplicate_key", "bad_merge"],
+)
+@pytest.mark.parametrize(
+    "load",
+    [
+        yaml_load_string,
+        lambda text: yaml_load_bytes(text.encode(), "f.yaml"),
+        lambda text: yaml_load_stored(text.encode(), "f.yaml"),
+    ],
+    ids=["string", "bytes", "stored"],
+)
+def test_a_good_document_is_read_after_a_refused_one(load, refused):
+    with pytest.raises(YAMLError):
+        load(refused)
+
+    assert yaml_load_string("k0:\n  in: {}\nk1:\n  - []\n") == {"k0": {"in": {}}, "k1": [[]]}
+    assert yaml_dump_string({"k": []}) == "k: []\n"
+
+
 def _outcome(load, raw: bytes) -> str:
     """What *load* makes of *raw*, types and key order included, or how it refuses it."""
     try:
