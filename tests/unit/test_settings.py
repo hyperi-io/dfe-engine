@@ -489,6 +489,14 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_API_MAX_SESSION_MINUTES", "90")
         assert load_settings().api.max_session_minutes == 90
 
+    def test_api_thread_switch_seconds_override(self, monkeypatch):
+        assert load_settings().api.thread_switch_seconds == 0.0001
+        monkeypatch.setenv("DFE_ENGINE_API_THREAD_SWITCH_SECONDS", "0.001")
+        assert load_settings().api.thread_switch_seconds == 0.001
+        monkeypatch.setenv("DFE_ENGINE_API_THREAD_SWITCH_SECONDS", "0.0000001")
+        with pytest.raises(ValueError, match="thread_switch_seconds"):
+            load_settings()
+
     def test_login_throttle_defaults(self):
         throttle = load_settings().auth.login_throttle
         assert throttle.enabled is True
