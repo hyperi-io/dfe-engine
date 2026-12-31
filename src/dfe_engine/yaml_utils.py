@@ -209,7 +209,7 @@ class _KeptParses:
             self._held.clear()
             self._bytes = self._hits = self._misses = 0
 
-    def cache_info(self) -> _CacheInfo:
+    def cache_info(self) -> _CacheInfo:  # noqa: V105
         """Return the counts a functools cache gives, with its size in files and no maximum."""
         with self._lock:
             return _CacheInfo(self._hits, self._misses, None, len(self._held))
@@ -324,7 +324,7 @@ def _libyaml_load(text: str) -> Any:
         elif isinstance(event, yaml.CollectionStartEvent):
             if event.anchor or event.tag or len(nested) > _MOST_NESTED:
                 raise _NeedsRuamelError
-            flow_depth += event.flow_style  # what a flow collection holds is flow too
+            flow_depth += bool(event.flow_style)  # what a flow collection holds is flow too
             nested.append([])
         elif isinstance(event, yaml.CollectionEndEvent):
             items = nested.pop()
