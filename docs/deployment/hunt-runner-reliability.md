@@ -70,6 +70,7 @@ A hunt that is behind, as after an outage, reads one interval a fire and fires a
 - An alert ends unsent when its hunt is deleted, and for a destination that is disabled or taken off the hunt.
 - A fire that runs again adds its new matches to the message still waiting. That message holds the first ten and counts the rest, and always says when the runner stopped the hunt.
 - A fire that runs again waits at most one lease (300 seconds) for a resend of its alert, then writes its row, so a destination can get that message twice.
+- After a runner is killed, or a write of rules that share a read isn't confirmed, the next try's alert counts every match in the window again.
 - For a rule that runs by itself, a runner killed after its detections are stored and before the run is recorded sends no alert ([#1506](https://github.com/hyperi-io/dfe-engine/issues/1506)). The detections are there.
 - An org added to a hunt is read from the hunt's watermark on, so its earlier events aren't.
 

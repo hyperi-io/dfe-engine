@@ -490,6 +490,7 @@ class HuntRunner:
                         run_now=run_now,
                         alert=joined,
                     )
+                self._worker.alert_kept(hunt_id)
                 return
             except Exception as record_exc:
                 logger.warning(

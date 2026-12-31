@@ -25,17 +25,20 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 
 from dfe_engine.hunts import worker as worker_module
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
+from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_output import HuntResultSchema
 from dfe_engine.hunts.rule_batches import HuntFaultError, group_rules, window_parameters
 from dfe_engine.hunts.rule_condition import refuse_labels
 from dfe_engine.hunts.run_status import read_missed_rules, read_rule_executions, read_run_status
-from dfe_engine.hunts.runner import HuntFailures
+from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.sigma.nodes import Regex
 from dfe_engine.sigma.plain_sql import Column
 from tests.support.batch_rules import HUNT, INTERVAL, KIND, batch_rule, batch_spec
+from tests.support.lab_clock import LabClock
 from tests.support.recording_metrics import RecordingManager
+from tests.support.webhook import Webhook
 
 FIRE = int(time.time()) // INTERVAL * INTERVAL
 NIL = UUID(int=0)
@@ -649,17 +652,77 @@ def test_a_miss_that_cannot_be_recorded_holds_the_window(
 
     _land(ch_client, dfe_db, ["a"])
     spec = batch_spec([batch_rule("a", dfe_db), batch_rule("bad", dfe_db, column=DROPPED)])
-    with monkeypatch.context() as short, pytest.raises(DatabaseError):
-        short.setattr(coord, "record_misses", refused)
-        HuntWorker(hunt_client, coord).run(spec, FIRE)
-
-    assert coord.get_watermark(HUNT) is None
     notifier = Mock()
     notifier.compose.return_value = None
+    with monkeypatch.context() as short, pytest.raises(DatabaseError):
+        short.setattr(coord, "record_misses", refused)
+        HuntWorker(hunt_client, coord, notifier=notifier).run(spec, FIRE)
+
+    assert coord.get_watermark(HUNT) is None
     HuntWorker(hunt_client, coord, notifier=notifier).run(spec, FIRE)
     # The first try stored the detection and told nobody.
     notifier.compose.assert_called_once()
     assert notifier.compose.call_args.args[:3] == (spec, 1, {"a": 1})
+
+
+class _Stopped(BaseException):
+    """Ends a try where a killed process would."""
+
+
+@pytest.mark.parametrize(
+    ("cap", "tries", "want"),
+    [
+        pytest.param(9, ["fails"], [5], id="failed_once"),
+        pytest.param(3, ["fails", "fails"], [4], id="failed_twice_over_its_cap"),
+        pytest.param(9, ["stops"], [5], id="stopped"),
+        pytest.param(9, ["stops", "fails"], [5], id="stopped_then_failed"),
+    ],
+)
+def test_each_stored_match_is_alerted_once_however_many_tries_its_fire_takes(
+    ch_client, hunt_client, dfe_db, cap, tries, want
+):
+    faults = {"fails": DatabaseError("Code: 285. TOO_FEW_LIVE_REPLICAS"), "stops": _Stopped()}
+    _land(ch_client, dfe_db, ["a"] * 5)
+    ChCoordinator(ch_client, database=dfe_db).set_watermark(HUNT, FIRE - INTERVAL)
+
+    def tick(number: int, fault: BaseException | None) -> None:
+        # Each try is another runner's, which has only ClickHouse to know the last one by.
+        at = FIRE + INTERVAL + number * 1000
+        coord = ChCoordinator(
+            LabClock(ch_client, lambda: at),
+            database=dfe_db,
+            worker_id=f"w{number}",
+            clock=lambda: at,
+            sleep=lambda _s: None,
+            monotonic=lambda: 0.0,
+        )
+        if fault is not None:
+            coord.record_misses = Mock(side_effect=fault)
+        worker = HuntWorker(
+            hunt_client,
+            coord,
+            notifier=MatchNotifier(),
+            safe_horizon=False,
+            alerts_of=lambda _hunt_id: spec.alerts,
+        )
+        HuntRunner(coord, worker, {HUNT: spec}).tick(at)
+
+    with Webhook() as hook:
+        spec = batch_spec([batch_rule("a", dfe_db)], cap=cap).model_copy(
+            update={"alerts": {"channels": [hook.url]}}
+        )
+        for number, name in enumerate(tries):
+            if name == "stops":
+                with pytest.raises(_Stopped):
+                    tick(number, faults[name])
+            else:
+                tick(number, faults[name])
+        tick(len(tries), None)
+
+    reader = ChCoordinator(ch_client, database=dfe_db)
+    assert reader.get_watermark(HUNT) == FIRE
+    assert reader.get_safe_horizon_mark(HUNT, worker_module.UNTOLD) is None
+    assert hook.detected == want
 
 
 def test_what_a_rules_page_shows_follows_the_last_try_of_a_fire(ch_client, dfe_db, coord):

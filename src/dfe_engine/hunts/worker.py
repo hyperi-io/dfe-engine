@@ -50,6 +50,7 @@ fails the fire.
 import json
 import math
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -115,6 +116,9 @@ if TYPE_CHECKING:
     from dfe_engine.hunts.runner import HuntFailures
 
 WINDOW_TOKEN = "{window}"  # noqa: S105, RUF100 - a SQL template placeholder
+
+UNTOLD = "untold"
+"""The hunt's mark while its window may hold detections that no alert covers."""
 
 _ALERT_POLL_SECONDS = 1.0
 """Seconds between tries for the claim on a hunt's alerts."""
@@ -240,17 +244,33 @@ class _Stored:
     Attributes:
         rows: Rows written, none of them by an earlier try.
         matched: How many records each rule matched.
+        refused: How many of each rule's matches the results table refused.
+        refusals: The summary rows that say so.
         on_row: Whether the fire's run row holds its alert.
+        untold: Whether an earlier try may have stored detections no alert covers.
+        marked: Whether the hunt has its :data:`UNTOLD` mark.
+        unsure: Whether a write of shared rules began and wasn't confirmed.
     """
 
     rows: int = 0
-    matched: dict[str, int] = field(default_factory=dict)
+    matched: Counter[str] = field(default_factory=Counter)
+    refused: Counter[str] = field(default_factory=Counter)
+    refusals: int = 0
     on_row: bool = False
+    untold: bool = False
+    marked: bool = False
+    unsure: bool = False
 
     def add(self, rule_id: str, rows: int, matches: int) -> None:
         self.rows += rows
         if rule_id and matches:
-            self.matched[rule_id] = self.matched.get(rule_id, 0) + matches
+            self.matched[rule_id] += matches
+
+    def add_chunk(self, chunk: Iterable[tuple[Found, Event]]) -> None:
+        """Count confirmed detections, and with a rule's last what its cap left out."""
+        for one, event in chunk:
+            left_out = one.matches - len(one.first) if event is one.first[-1] else 0
+            self.add(one.rule.rule_id, 1, 1 + left_out)
 
 
 class HuntWorker:
@@ -314,6 +334,8 @@ class HuntWorker:
         # failure is not recorded over the completed fire.
         self._recorded: dict[str, int] = {}
         self._stored: dict[str, _Stored] = {}
+        # Hunts whose last failed try has an alert covering all it stored.
+        self._covered: set[str] = set()
         # None tries a Sigma rule that missed again on every fire.
         self._failures = failures
         self._memory = {"max_memory_usage": str(max_memory)} if max_memory else {}
@@ -618,6 +640,8 @@ class HuntWorker:
         began = time.monotonic()
         written = 0
         matched: dict[str, int] = {}
+        # The part's events already counted, since a write tried again sends them again.
+        counted: set[int] = set()
         for group in spec.batches:
             self._overlap_read(
                 spec, group.source, group.target, group.rules, start, read_start, end, limited
@@ -637,11 +661,14 @@ class HuntWorker:
             return part.found(rows)
 
         def insert(group: RuleGroup, listed: Sequence[tuple[Found, Event]]) -> None:
+            at = 0
             for count, chunk in detections(listed):
-                stored = 0
+                self._mark_untold(spec.hunt_id, stored)
+                stored.unsure = True
+                landed = 0
                 for _ in range(2):
                     self._coord.check_lease(spec.hunt_id)
-                    stored += written_rows(
+                    landed += written_rows(
                         self._ch.command(
                             group.insert_sql(columns),
                             parameters=window,
@@ -649,21 +676,26 @@ class HuntWorker:
                             external_data=chunk,
                         )
                     )
-                    if stored >= count:
+                    if landed >= count:
                         break
                 else:
                     # A write may land and still fail, so the table says what it has.
-                    [[stored]] = self._ch.query(
+                    [[landed]] = self._ch.query(
                         group.stored_sql,
                         parameters=window,
                         settings=limited,
                         external_data=chunk,
                     ).result_rows
-                    if stored < count:
+                    if landed < count:
                         raise HuntFaultError(
-                            f"{count - stored} of {count} matches weren't stored: "
+                            f"{count - landed} of {count} matches weren't stored: "
                             "the replica that wrote them may be behind"
                         )
+                stored.unsure = False
+                fresh = [pair for pair in listed[at : at + count] if id(pair[1]) not in counted]
+                counted.update(id(event) for _one, event in fresh)
+                stored.add_chunk(fresh)
+                at += count
 
         def store(part: Part, found: Sequence[Found]) -> dict[tuple[str, str], str]:
             """Store the matches, returning why those of a rule and org were refused."""
@@ -681,12 +713,14 @@ class HuntWorker:
                     return store(part, found[:middle]) | store(part, found[middle:])
                 if fault := tried_alone(write, exc, lambda: read(part)):
                     [one] = found
+                    stored.unsure = False
                     return {(one.rule.rule_id, one.org): fault_message(fault)}
             return {}
 
         def run(part: Part) -> dict[str, Miss]:
             nonlocal written
             found = read(part)
+            counted.clear()
             refused = store(part, found) if found else {}
             now_ms = began_ms + (time.monotonic() - began) * 1000
             for one in found:
@@ -695,7 +729,6 @@ class HuntWorker:
                 reason = refused.get((rule_id, one.org), "")
                 if not reason:
                     written += one.stored + len(one.first)
-                    stored.add(rule_id, len(one.first), one.matches)
                     self._metrics.detection_latency(
                         spec.hunt_id, ((now_ms - loaded) / 1000 for loaded, *_ in one.first)
                     )
@@ -704,7 +737,12 @@ class HuntWorker:
                         spec, part.group, one, fire, settings | self._memory, unwritten=reason
                     )
                     written += 1
-                    stored.add(rule_id, 1, one.matches if reason else 0)
+                    if reason:
+                        stored.refusals += 1
+                        landed = sum(id(event) in counted for event in one.first)
+                        stored.refused[rule_id] += one.matches - landed
+                    elif one.first:
+                        stored.add(rule_id, 1, 0)
             orgs: dict[str, set[str]] = {}
             for rule_id, org in refused:
                 orgs.setdefault(rule_id, set()).add(org)
@@ -844,6 +882,9 @@ class HuntWorker:
         partly: Collection[str] = ()
         matched: dict[str, int] = {}
         if spec.batches and began_ms is not None:
+            if self._alerts:
+                mark = self._coord.get_safe_horizon_mark(spec.hunt_id, UNTOLD)
+                stored.untold = stored.marked = mark is not None
             written, failed, partly, matched = self._run_batches(
                 spec,
                 scheduled_start,
@@ -926,6 +967,7 @@ class HuntWorker:
             found = rows
             if began_ms is not None and rows and self._metrics.enabled:
                 self._detection_latency(spec, statement, began_ms, read_start, end, settings)
+            inserted = rows
             if statement.cap and rows >= statement.cap:
                 # The count runs after the insert, so it leaves out only what earlier fires wrote.
                 earlier = self._unseen(spec, statement, read_start, end, before_ms=began_ms)
@@ -935,6 +977,7 @@ class HuntWorker:
                     spec, statement, scheduled_start, count_sql, settings, fence
                 )
                 written += rows
+                stored.add(statement.rule_id, rows, max(0, found - inserted))
                 if unknown:
                     missed[statement.rule_id] = unknown
                     partly.add(statement.rule_id)
@@ -963,12 +1006,12 @@ class HuntWorker:
         # Timed before the estimate, which is a preview read and not part of the fire.
         elapsed = time.monotonic() - began
         window_minutes, estimate = self._execution_cost(spec, batched_per_minute)
+        rows, tell = written, matched
+        if not stored.untold:
+            # Another try's alert covers what that try stored.
+            rows, tell = stored.rows + stored.refusals, stored.matched + stored.refused
         with self.alert_turn(spec.hunt_id, scheduled_start):
-            alert = (
-                self._alerts.start(spec, scheduled_start, written, matched)
-                if self._alerts
-                else None
-            )
+            alert = self._alerts.start(spec, scheduled_start, rows, tell) if self._alerts else None
             self._coord.check_lease(spec.hunt_id)
             # Past the watermark no fire would find these matches again, so their alert is stored first.
             self._coord.record_run(
@@ -982,6 +1025,8 @@ class HuntWorker:
                 alert=alert,
             )
             stored.on_row = True
+        if stored.marked:
+            self._clear_untold(spec.hunt_id)
         self._coord.check_lease(spec.hunt_id)
         self._coord.set_watermark(spec.hunt_id, end)
         del self._stored[spec.hunt_id]
@@ -1013,14 +1058,45 @@ class HuntWorker:
             stopped: Why the runner stops the hunt over it, or None.
 
         Returns:
-            The alert, or None when nothing is owed or the row holds it already.
+            The alert, or None when nothing is owed, it can't be written or the row holds
+            it already.
         """
+        self._covered.discard(spec.hunt_id)
         stored = self._stored.pop(spec.hunt_id, None) or _Stored()
         if self._alerts is None or (stored.on_row and stopped is None):
             return None
         # The matches on the row are joined from there.
         found = _Stored() if stored.on_row else stored
-        return self._alerts.failed(spec, found.rows, found.matched, stopped)
+        try:
+            alert = self._alerts.failed(spec, found.rows, found.matched, None)
+            covers = alert is not None or not found.rows
+            if stopped is not None:
+                alert = self._alerts.failed(spec, found.rows, found.matched, stopped)
+        except Exception as exc:  # the failure itself is still recorded
+            logger.error("failed fire's alert not written", hunt_id=spec.hunt_id, error=str(exc))
+            return None
+        if covers and found.marked and not (found.untold or found.unsure):
+            self._covered.add(spec.hunt_id)
+        return alert
+
+    def alert_kept(self, hunt_id: str) -> None:
+        """Note that the fire's row holds the last :meth:`failed_alert`."""
+        if hunt_id in self._covered:
+            self._covered.discard(hunt_id)
+            self._clear_untold(hunt_id)
+
+    def _mark_untold(self, hunt_id: str, stored: _Stored) -> None:
+        """Mark the hunt before a try first stores, so the next knows if this one stopped."""
+        if self._alerts and not stored.marked:
+            self._coord.set_safe_horizon_mark(hunt_id, UNTOLD, 1)
+            stored.marked = True
+
+    def _clear_untold(self, hunt_id: str) -> None:
+        """Clear the mark. One left set only has matches told again, so a failure is logged."""
+        try:
+            self._coord.set_safe_horizon_mark(hunt_id, UNTOLD, 0)
+        except Exception as exc:
+            logger.warning("hunt untold mark not cleared", hunt_id=hunt_id, error=str(exc))
 
     @contextmanager
     def alert_turn(self, hunt_id: str, fire: int) -> Generator[None]:

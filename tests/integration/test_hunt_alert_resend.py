@@ -41,6 +41,7 @@ from dfe_engine.hunts.spec_loader import hunt_alerts, load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import ALERT_RETRY_SECONDS, SecretsSettings
+from tests.support.lab_clock import LabClock
 from tests.support.webhook import Webhook
 
 HUNT = "logons"
@@ -82,26 +83,6 @@ class _FaultyClient:
 
     def query(self, sql: str, **kwargs: Any) -> Any:
         return self._send(self._ch.query, sql, sql, **kwargs)
-
-
-class _LabClock:
-    """The real client, with the lab's time wherever a statement asks ClickHouse for its own."""
-
-    def __init__(self, ch: Any, now: Callable[[], int]) -> None:
-        self._ch = ch
-        self._now = now
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._ch, name)
-
-    def command(self, sql: str, **kwargs: Any) -> Any:
-        return self._ch.command(self._timed(sql), **kwargs)
-
-    def query(self, sql: str, **kwargs: Any) -> Any:
-        return self._ch.query(self._timed(sql), **kwargs)
-
-    def _timed(self, sql: str) -> str:
-        return sql.replace("toInt64(now())", f"toInt64({self._now()})")
 
 
 class _Renewals:
@@ -188,8 +169,8 @@ class _Lab:
             f"WHERE {{window}} AND ev NOT IN (SELECT ev FROM `{self.db}`.tgt){tail}"
         )
 
-    def timed(self, ch: Any) -> _LabClock:
-        return _LabClock(ch, lambda: self.now)
+    def timed(self, ch: Any) -> LabClock:
+        return LabClock(ch, lambda: self.now)
 
     def coordinator(self, worker_id: str, ch: Any = None) -> ChCoordinator:
         return ChCoordinator(

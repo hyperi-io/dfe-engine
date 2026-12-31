@@ -10,6 +10,7 @@
 import itertools
 from collections.abc import Generator
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from clickhouse_connect.driver.exceptions import DatabaseError
@@ -20,6 +21,7 @@ from dfe_engine.hunts.rule_batches import HuntFaultError, HuntPausedError
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import next_due, phase_offset
+from dfe_engine.hunts.worker import HuntWorker
 from tests.support.recording_metrics import Observation
 from tests.unit.test_hunts.test_rule_batches import RULE, _groups
 
@@ -144,6 +146,9 @@ class _RecordingCoordinator:
     def check_lease(self, hunt_id: str) -> None:
         """The hunt is this runner's for as long as the test runs."""
 
+    def owed_alert(self, hunt_id: str, fire: int) -> None:
+        """No row waits on an alert."""
+
     def now(self) -> int:
         return 0
 
@@ -236,6 +241,9 @@ class _Worker:
     @contextmanager
     def alert_turn(self, hunt_id: str, fire: int) -> Generator[None]:
         yield
+
+    def alert_kept(self, hunt_id: str) -> None:
+        """Marks nothing."""
 
 
 class _CountingWorker(_Worker):
@@ -1200,3 +1208,26 @@ def test_a_failed_fire_is_recorded_before_its_hunt_is_released(renews):
     assert [(run["hunt_id"], run["status"]) for run in coord.runs] == [("bad", "failed")]
     ends = [call for call in coord.calls if call in ("record_run", "release")]
     assert ends == ["record_run", "release", "release"]
+
+
+def test_an_alert_that_cant_be_written_costs_neither_the_failure_nor_the_stop():
+    def over_memory(*_args, **_kwargs):
+        raise DatabaseError("Code: 241. DB::Exception: Query memory limit exceeded")
+
+    def unwritten(*_args, **_kwargs):
+        raise RuntimeError("no template")
+
+    coord = _StoppingCoordinator()
+    worker = HuntWorker(
+        SimpleNamespace(command=over_memory),
+        coord,  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+        notifier=SimpleNamespace(compose=unwritten, compose_auto_disabled=unwritten),  # ty: ignore[invalid-argument-type]
+        safe_horizon=False,
+    )
+    failures = HuntFailures(jitter=_exact, autodisable_failures=1)
+    runner, now = _due_runner(coord, worker, failures=failures)
+
+    assert runner.tick(now) == 0
+
+    assert [(run["status"], run["alert"]) for run in coord.runs] == [("failed", None)]
+    assert [reason for _hunt, reason, _now in coord.recorded] == ["resource_limit:241"]
