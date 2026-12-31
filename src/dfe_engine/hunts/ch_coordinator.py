@@ -176,10 +176,8 @@ _RUN_COLUMNS = [
 _ALERT_COLUMNS = ["alert_status", "alert_tries", "alert_error", "alert_owed"]
 _ERROR_LIMIT = 2000
 
-# The alert a fire's row still waits on, read out of the row a new one replaces.
-_KEPT_ALERT = ", ".join(
-    f"anyIf({column}, alert_status = {{waiting:String}})" for column in _ALERT_COLUMNS
-)
+# The alert a fire's row has, whatever became of it, read out of the row a new one replaces.
+_KEPT_ALERT = ", ".join(f"any({column})" for column in _ALERT_COLUMNS)
 
 # On ClickHouse's clock, as the KEDA query is, so no runner's clock disagrees with it.
 _DUE = "JSONExtractInt(alert_owed, 'next_try') <= toInt64(now())"
@@ -764,7 +762,7 @@ class ChCoordinator:
         ``completed`` is a fire whose statements committed, with *error* naming any rule
         the hunt ran without. ``failed`` is one that raised. A failed *run_now* fire keeps its ``requested`` status with the error
         beside it, so the request stays pending until a fire succeeds. An *alert* goes
-        on the row in the same write. Without one, an alert the row still waits on stays.
+        on the row in the same write. Without one, the row keeps the alert it has.
         """
         if status not in ("completed", "failed"):
             raise ValueError(f"a finished fire is completed or failed, not {status!r}")
@@ -778,7 +776,7 @@ class ChCoordinator:
             error = error or "failed"
         if alert is None:
             owed = _KEPT_ALERT
-            bound: dict[str, str | int] = {"waiting": AlertStatus.WAITING.value}
+            bound: dict[str, str | int] = {}
         else:
             owed = (
                 "{alert_status:String}, {alert_tries:UInt32}, "
@@ -942,7 +940,7 @@ class ChCoordinator:
 
         This is the whole of run-now: no push, no listener. The runner reads these
         with the same never-double-run machinery it uses for a scheduled fire. An alert
-        that an earlier fire of the same second still waits on stays on the row.
+        that an earlier fire of the same second left stays on the row.
         """
         self._with_quorum(
             lambda: self._ch.command(
@@ -952,11 +950,7 @@ class ChCoordinator:
                 "greatest(now64(3), max(updated) + toIntervalMillisecond(1)) "
                 f"FROM {self._qdb}.hunt_run FINAL "
                 "WHERE hunt_id = {hunt_id:String} AND fire = {fire:Int64}",
-                parameters={
-                    "hunt_id": hunt_id,
-                    "fire": fire,
-                    "waiting": AlertStatus.WAITING.value,
-                },
+                parameters={"hunt_id": hunt_id, "fire": fire},
                 settings={**self._lease_writes(), **READ_SETTINGS},
             )
         )

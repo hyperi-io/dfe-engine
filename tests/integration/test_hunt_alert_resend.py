@@ -505,15 +505,16 @@ def test_a_failed_fire_holds_its_window_and_alerts_what_it_stored(lab, marker, s
 
 
 @pytest.mark.parametrize("run_now", [False, True], ids=["a_peers_record", "a_run_now"])
-def test_another_write_of_the_same_fire_keeps_the_waiting_alert(lab, run_now):
+@pytest.mark.parametrize(("answers", "kept"), [(503, "waiting"), (200, "sent")])
+def test_another_write_of_the_same_fire_keeps_its_alert(lab, run_now, answers, kept):
     reason = "" if run_now else "it's a \\ fault\tof\ntwo lines"
     with Webhook() as hook:
-        hook.status = 503
+        hook.status = answers
         lab.hunt(hook.url)
         fire = lab.fire
         lab.run_fire(lab.runner(), rows=1)
         (before,) = lab.runs()
-        assert before.alert_status == "waiting"
+        assert before.alert_status == kept
         peer = lab.coordinator("peer")
         if run_now:
             peer.request_run(HUNT, fire)
