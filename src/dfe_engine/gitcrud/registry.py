@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping
 from functools import partial
 from typing import Any
 
-from .models import Layout, ResourceClass
+from .models import MAX_TUNING_BYTES, Layout, ResourceClass
 
 
 def _check_app_overlay(name: str, doc: dict) -> None:
@@ -78,7 +78,7 @@ def _check_feed_document(cls: str, name: str, doc: dict) -> None:
         RuleTuning,
     )
 
-    if name.rpartition("/")[2] == FETCH_RECORD:
+    if cls == "catalogue" and name.rpartition("/")[2] == FETCH_RECORD:
         return
     models = {
         "feeds": Feed,
@@ -267,6 +267,7 @@ def default_registry() -> ResourceClassRegistry:
                     f"config/{name}",
                     rbac_prefix="rule_groups",
                     nested=name in ("rule_choices", "catalogue"),
+                    max_bytes=MAX_TUNING_BYTES if name == "rule_tunings" else None,
                     check=partial(_check_feed_document, name),
                 )
                 for name in ("rule_groups", "rule_tunings", "rule_choices", "catalogue")

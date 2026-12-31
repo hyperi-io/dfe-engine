@@ -32,6 +32,7 @@ from dfe_engine.feeds.trial import TrialUnavailableError
 from dfe_engine.feeds.types import Binding, SourceView, Tuning
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.yaml_utils import yaml_dump_string
 from tests.support.deploy_remote import remote_files
 from tests.support.feed_pass_lab import Lab
 from tests.support.feed_types import NAME, TallyingType
@@ -783,7 +784,16 @@ def test_each_rule_is_named_from_its_own_text(lab):
     assert sorted(names) == ["First", "Second"]
 
 
-def test_a_tuning_is_worked_in_by_the_next_pass_and_a_broken_one_stops_it(lab):
+@pytest.mark.parametrize(
+    "text",
+    [
+        "title: cut short\n",
+        yaml_dump_string(tuning("a")) + "# " + "x" * 65_536,
+        yaml_dump_string(tuning("a")).replace("not selection", "not " * 9000 + "selection"),
+    ],
+    ids=["cut_short", "too_long", "too_deep"],
+)
+def test_a_tuning_is_worked_in_by_the_next_pass_and_a_broken_one_stops_it(lab, text: str):
     lab.seed()
     lab.pass_.run()
     lab.put("rule_tunings", "backup", tuning("backup"))
@@ -793,7 +803,7 @@ def test_a_tuning_is_worked_in_by_the_next_pass_and_a_broken_one_stops_it(lab):
     tuned = lab.crud.get("rules", name)
     assert tuned["bound_condition"]["wants"] == "x not backup"
 
-    lab.write_file("config/rule_tunings/broken.yaml", "title: cut short\n")
+    lab.write_file("config/rule_tunings/broken.yaml", text)
     stopped = lab.pass_.run()
 
     assert stopped.state is PassState.STOPPED

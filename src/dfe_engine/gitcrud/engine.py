@@ -70,6 +70,12 @@ class UnreadableResourceError(ValueError):
     """A resource's file is there, but it can't be read as a YAML mapping."""
 
 
+def _oversize(cls: ResourceClass, rel: str, size: int) -> str:
+    """Say so where a file of *size* bytes is over what its class allows."""
+    over = cls.max_bytes is not None and size > cls.max_bytes
+    return f"{rel} holds {size} bytes, and the most is {cls.max_bytes}" if over else ""
+
+
 def load_fault(exc: Exception) -> str:
     """Why a stored file doesn't load, from the fault's kind and line, with no value from it."""
     if isinstance(exc, UnreadableResourceError):
@@ -377,7 +383,13 @@ class GitCrud:
             resource_class.check(name, doc)
         if resource_class.repo_check is not None:
             resource_class.repo_check(self, name, doc)
-        return yaml_dump_string(doc, target=f"deploy-repo:{rel}")
+        text = yaml_dump_string(doc, target=f"deploy-repo:{rel}")
+        if fault := _oversize(resource_class, rel, len(text.encode())):
+            # At call time: the contract reads this package.
+            from dfe_engine.appmgmt.contract import RefusedConfigError
+
+            raise RefusedConfigError({name: fault})
+        return text
 
     def reading(self) -> AbstractContextManager[None]:
         """Take any write another replica pushed, and hold the tree for the read.
@@ -461,6 +473,8 @@ class GitCrud:
         if not self._readable(f):
             raise UnreadableResourceError(f"{rel} is a link out of the deploy repo")
         try:
+            if fault := _oversize(cls, rel, f.stat().st_size):
+                raise UnreadableResourceError(fault)
             doc = yaml_load_scoped(f) or {}
         except OSError as exc:
             raise UnreadableResourceError(f"{rel} can't be read") from exc
@@ -500,6 +514,8 @@ class GitCrud:
         def from_bytes(name: str, raw: bytes) -> T | Unreadable:
             rel = self._rel(cls, name)
             try:
+                if fault := _oversize(cls, rel, len(raw)):
+                    raise UnreadableResourceError(fault)
                 doc = yaml_load_stored(raw, str(self._repo.path / rel)) or {}
                 if not isinstance(doc, dict):
                     raise UnreadableResourceError(f"{rel} is not a YAML mapping")
