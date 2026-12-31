@@ -52152,7 +52152,7 @@
           "kind": {
             "type": "string",
             "title": "Kind",
-            "description": "Its content directory, such as feeds or console/dashboards"
+            "description": "Its content directory, such as feeds or console/dashboards, or helmvars for an app's settings that came with an installed pack"
           },
           "name": {
             "type": "string",
@@ -52165,7 +52165,7 @@
           "name"
         ],
         "title": "PackContent",
-        "description": "One content file of a shipped pack."
+        "description": "One object a pack installed, or would install."
       },
       "PackDetail": {
         "properties": {
@@ -52246,7 +52246,7 @@
                 "type": "null"
               }
             ],
-            "description": "The newest review not yet merged that changes the pack, null where there is none. One closed without merging counts until its branch is deleted"
+            "description": "The newest review opened for the pack and not yet merged, null where there is none. One closed without merging counts until its branch is deleted"
           },
           "contents": {
             "anyOf": [
@@ -52261,7 +52261,7 @@
               }
             ],
             "title": "Contents",
-            "description": "What the shipped version holds, installed or not. Null once the engine no longer ships it or its folder is broken, and for a caller who doesn't read every org"
+            "description": "What the pack installed, from its install record, whatever the engine ships now. For a pack not installed, the content its install would bring. Null where the record or the shipped folder can't be read, and for a caller who doesn't read every org"
           },
           "needs_dfe": {
             "anyOf": [
@@ -52688,7 +52688,7 @@
                 "type": "null"
               }
             ],
-            "description": "The newest review not yet merged that changes the pack, null where there is none. One closed without merging counts until its branch is deleted"
+            "description": "The newest review opened for the pack and not yet merged, null where there is none. One closed without merging counts until its branch is deleted"
           }
         },
         "type": "object",

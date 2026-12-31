@@ -28,7 +28,13 @@ from pydantic import (
     model_validator,
 )
 
-from dfe_engine.gitcrud.engine import GitCrud, ResourceNotFoundError, del_path, get_path
+from dfe_engine.gitcrud.engine import (
+    GitCrud,
+    ResourceNotFoundError,
+    del_path,
+    get_path,
+    printable_name,
+)
 from dfe_engine.packs.manifest import CONTENT_DIRECTORIES, AppNeed
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
@@ -147,7 +153,8 @@ class UnreadableRecordError(ValueError):
 
     def __init__(self, name: str) -> None:
         super().__init__(
-            f"packs/{name}.yaml in the deploy repo is not a valid install record: fix it there"
+            f"packs/{printable_name(name)}.yaml in the deploy repo is not a valid install record: "
+            "fix it there"
         )
 
 

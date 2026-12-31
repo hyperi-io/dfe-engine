@@ -50,7 +50,7 @@ from dfe_engine.api.feed_writes import (
     visible_groups,
     visible_orgs,
 )
-from dfe_engine.api.pack_owners import PACK_DESCRIPTION, take_pack_owners
+from dfe_engine.api.pack_owners import PACK_DESCRIPTION, orgs_told_of_packs, take_pack_owners
 from dfe_engine.api.review import ReviewFields, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
@@ -197,9 +197,10 @@ def list_groups(
     """List the rule groups. A caller bound to orgs sees those naming one of theirs."""
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _READ)
+    told = orgs_told_of_packs(request, user)
     with gc.reading():
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
-        pack_owners = take_pack_owners(request, user, gc)
+        pack_owners = take_pack_owners(gc, told)
     found, entries, owners = feed_files(), hunt_files(), pack_owners()
     decisions = _decisions_soon(request) if found.groups else None
     rows = [
@@ -228,11 +229,12 @@ def get_group(
     """
     gc = deploy_repo(request)
     orgs = visible_orgs(request, user, _READ)
+    told = orgs_told_of_packs(request, user)
     with gc.reading():
         group = _group(gc, name, orgs)
         etag = doc_etag(gc.get(GROUPS, name))
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
-        pack_owners = take_pack_owners(request, user, gc)
+        pack_owners = take_pack_owners(gc, told)
     files, entries = feed_files(), hunt_files()
     if orgs is not None and not orgs & set(group.orgs):
         raise ProblemError(404, f"There is no rule group {name!r}", code="not_found")
@@ -270,30 +272,37 @@ def apply_group(
     """Create a rule group, or replace it."""
     gc = deploy_repo(request)
     doc = body.to_doc()
+    told = orgs_told_of_packs(request, user)
 
-    def attempt() -> tuple[str, WriteOutcome | None]:
-        current, head = doc_at_head(gc, GROUPS, name)
+    def attempt() -> tuple[RuleGroupResponse, str, WriteOutcome | None]:
+        with gc.reading():
+            current, head = doc_at_head(gc, GROUPS, name)
+            pack_owners = take_pack_owners(gc, told)
+        pack = pack_owners().get((GROUPS, name))
+        result = RuleGroupResponse(name=name, group=body, pack=pack, dry_run=dry_run)
         preconditions.check(doc_etag(current))
         refuse_unknown_orgs(request, body.orgs)
         _require_feed(gc, body.feed)
         if current is None and name.casefold() in {held.casefold() for held in gc.list(GROUPS)}:
             raise ProblemError(409, f"A group already has the name {name!r}", code="name_taken")
         if dry_run or doc == current:
-            return "", None
-        return "updated" if current else "created", commit(
-            request,
-            user,
-            role=_WRITE,
-            scope=name,
-            summary="set the rule group" if current else "add the rule group",
-            writes=[(GROUPS, name, doc)],
-            head=head,
-            create_only=current is None,
+            return result, "", None
+        return (
+            result,
+            "updated" if current else "created",
+            commit(
+                request,
+                user,
+                role=_WRITE,
+                scope=name,
+                summary="set the rule group" if current else "add the rule group",
+                writes=[(GROUPS, name, doc)],
+                head=head,
+                create_only=current is None,
+            ),
         )
 
-    change, outcome = gc.retry_on_conflict(attempt)
-    pack = take_pack_owners(request, user, gc)().get((GROUPS, name))
-    result = RuleGroupResponse(name=name, group=body, pack=pack, dry_run=dry_run)
+    result, change, outcome = gc.retry_on_conflict(attempt)
     response.headers["ETag"] = f'"{doc_etag(doc)}"'
     if outcome is None:
         return result
@@ -324,15 +333,19 @@ def remove_group(
 ) -> RuleGroupResponse:
     """Remove a rule group. Rules nothing else asks for go on the engine's next pass."""
     gc = deploy_repo(request)
+    told = orgs_told_of_packs(request, user)
 
-    def attempt() -> tuple[RuleGroup, WriteOutcome | None]:
+    def attempt() -> tuple[RuleGroupResponse, WriteOutcome | None]:
         with gc.reading():
             current, head = doc_at_head(gc, GROUPS, name)
             group = _group(gc, name)
+            pack_owners = take_pack_owners(gc, told)
+        pack = pack_owners().get((GROUPS, name))
+        result = RuleGroupResponse(name=name, group=group, pack=pack, dry_run=dry_run)
         preconditions.check(doc_etag(current))
         if dry_run:
-            return group, None
-        return group, commit(
+            return result, None
+        return result, commit(
             request,
             user,
             role=_WRITE,
@@ -342,9 +355,7 @@ def remove_group(
             head=head,
         )
 
-    group, outcome = gc.retry_on_conflict(attempt)
-    pack = take_pack_owners(request, user, gc)().get((GROUPS, name))
-    result = RuleGroupResponse(name=name, group=group, pack=pack, dry_run=dry_run)
+    result, outcome = gc.retry_on_conflict(attempt)
     if outcome is None:
         return result
     audit_resource_change(user.user_id, "rule_group", name, "deleted", review_audit_detail(outcome))

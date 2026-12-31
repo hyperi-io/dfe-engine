@@ -347,6 +347,8 @@ def test_a_fault_names_the_key_or_line_and_no_value(content, fault):
         pytest.param("a: !SECRET x\n", "ConstructorError|line 1", id="unknown_tag"),
         pytest.param("a: !!int SECRET\n", "hunt.yaml: ValueError", id="not_a_number"),
         pytest.param("a: !!bool SECRET\n", "hunt.yaml: a value", id="not_a_bool"),
+        pytest.param("a: !!omap [{SECRET: 1}, {SECRET: 2}]\n", "hunt.yaml: a value", id="omap"),
+        pytest.param("a: 9999-12-31T23:59:59.9999999Z\n", "hunt.yaml: a value", id="past_9999"),
         pytest.param("a: SECRET\x07\n", "", id="control_character"),
     ],
 )

@@ -301,7 +301,16 @@ def _waiting_reviews(crud: GitCrud, name: str, heads: BranchHeads) -> list[list[
     if not changed:
         return []
     with crud.repo.history(heads) as history:
-        waiting = [files for files in changed.values() if not history.has_taken(directory, files)]
+
+        def taken(files: list[ReviewBranchFile]) -> bool:
+            branch, base = files[0].branch, files[0].base
+            return history.has_taken(
+                heads.refs[f"refs/heads/{branch}".encode()],
+                None if base is None else base.encode(),
+                [f"{directory}/{file.name}" for file in files],
+            )
+
+        waiting = [files for files in changed.values() if not taken(files)]
     return sorted(waiting, key=lambda files: (files[0].committed_at, files[0].branch), reverse=True)
 
 

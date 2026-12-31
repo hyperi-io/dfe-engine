@@ -5,11 +5,12 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""A pack change held for review is a branch that changes the pack's install record.
+"""A pack change held for review is on a branch named for the pack.
 
 Git records no close, so a review closed without merging counts until its branch is deleted.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Literal
 
@@ -29,34 +30,35 @@ class OpenReview:
     change: ChangeName
 
 
-def open_reviews(crud: GitCrud, heads: BranchHeads) -> dict[str, OpenReview]:
-    """Return the newest open review of each pack that has one, by pack name."""
+def open_reviews(
+    crud: GitCrud, heads: BranchHeads, packs: Collection[str]
+) -> dict[str, OpenReview]:
+    """Return the newest open review opened for each of *packs* that has one, by pack name."""
     rc = crud.resource_class(RECORD_CLASS)
     rbac_class = rc.rbac_prefix or rc.name
 
-    def of_a_pack(branch: str) -> bool:
-        # A name that isn't UTF-8 comes back altered, so its head can't be looked up.
+    def of_these(branch: str) -> bool:
+        # A name that isn't UTF-8 comes back altered, so nobody could find the branch by it.
         known = f"refs/heads/{branch}".encode() in heads.refs
-        return known and branch_resource(branch, rbac_class, RECORD_CLASS) is not None
+        return known and branch_resource(branch, rbac_class, RECORD_CLASS) in packs
 
-    files = crud.repo.review_branch_files(
-        rc.directory,
-        heads=heads,
-        only=of_a_pack,
-        # A callback here skips each merged branch before its merge base is looked for.
-        unmerged=lambda _branch: None,
-        deletions=True,
-    )
     found: dict[str, OpenReview] = {}
     with crud.repo.history(heads) as history:
-        for file in sorted(files, key=lambda f: (f.committed_at, f.branch), reverse=True):
-            name = file.name.removesuffix(rc.suffix)
-            if name == file.name or name in found or history.has_taken(rc.directory, [file]):
+        for review in crud.repo.unmerged_branches(heads, of_these):
+            pack = branch_resource(review.name, rbac_class, RECORD_CLASS)
+            if pack is None or pack in found:
+                continue
+            record = f"{rc.directory}/{pack}{rc.suffix}"
+            held = history.blob(review.head, record)
+            before = None if review.base is None else history.blob(review.base, record)
+            # An update can leave the record as it was, so its other files stand in for it.
+            paths = [record] if held != before else history.changed(review.base, review.head)
+            if not paths or history.has_taken(review.head, review.base, paths):
                 continue
             change: ChangeName = "update"
-            if file.removed:
-                change = "remove"
-            elif file.base_content is None:
+            if heads.tracked is None or history.blob(heads.tracked, record) is None:
                 change = "install"
-            found[name] = OpenReview(file.branch, change)
+            elif held is None:
+                change = "remove"
+            found[pack] = OpenReview(review.name, change)
     return found

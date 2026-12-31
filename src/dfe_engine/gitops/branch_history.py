@@ -12,10 +12,7 @@ import stat
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from dfe_engine.gitops.repo import ReviewBranchFile
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,16 +65,30 @@ class TrackedHistory:
             found.difference_update(self.behind(base))
         return found
 
-    def has_taken(self, directory: str, files: Sequence[ReviewBranchFile]) -> bool:
+    def changed(self, base: bytes | None, head: bytes) -> list[str]:
+        """The path of each file that differs between two commits, every file of *head* for no *base*."""
+        from dulwich.diff_tree import tree_changes
+        from dulwich.objects import ObjectID
+
+        before = None if base is None else ObjectID(self._commit(base)[0])
+        after = ObjectID(self._commit(head)[0])
+        sides = (
+            side
+            for change in tree_changes(self._repo.object_store, before, after)
+            for side in (change.old, change.new)
+        )
+        paths = {side.path for side in sides if side is not None and side.path}
+        return sorted(path.decode("utf-8", "surrogateescape") for path in paths)
+
+    def has_taken(self, head: bytes, base: bytes | None, paths: Sequence[str]) -> bool:
         """Whether main has held what one branch changes, as after a squash merge and a later edit.
 
         Args:
-            directory: The repo-relative directory the files are in.
-            files: What one review branch changes there.
+            head: The branch's head.
+            base: Its merge base with main, None when they share no history.
+            paths: The files it changes.
         """
-        head = self._heads.refs[f"refs/heads/{files[0].branch}".encode()]
-        held = {path: self.blob(head, path) for path in (f"{directory}/{f.name}" for f in files)}
-        base = None if files[0].base is None else files[0].base.encode()
+        held = {path: self.blob(head, path) for path in paths}
 
         def took(commit: bytes, path: str, blob: bytes | None) -> bool:
             if self.blob(commit, path) != blob:
@@ -95,7 +106,7 @@ class TrackedHistory:
     def blob(self, commit: bytes, path: str) -> bytes | None:
         """The object id of the regular file at *path* in *commit*, or None."""
         entry: tuple[int, bytes] | None = (stat.S_IFDIR, self._commit(commit)[0])
-        for name in path.encode().split(b"/"):
+        for name in path.encode("utf-8", "surrogateescape").split(b"/"):
             if entry is None or not stat.S_ISDIR(entry[0]):
                 return None
             entry = self._entry(entry[1], name)

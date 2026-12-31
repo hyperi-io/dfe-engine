@@ -149,7 +149,9 @@ def _safe_load(text: str, name: str) -> Any:
     except ValueError as exc:
         exc.args = (f"{name}: {type(exc).__name__}, a value in it can't be built",)
         raise exc from None
-    except LookupError:  # ruamel looks up a tagged bool's word and an int's first digit
+    except YAMLError, TypeError:
+        raise
+    except Exception:  # ruamel lets through whatever building a value raises
         raise ValueError(f"{name}: a value in it can't be built") from None
     # ruamel keeps a %YAML directive's version for every later load of the same loader.
     if "%YAML" not in text:

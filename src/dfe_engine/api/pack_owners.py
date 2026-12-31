@@ -23,25 +23,35 @@ PACK_DESCRIPTION = (
 )
 
 
-def take_pack_owners(
-    request: Request, user: AuthContext, gc: GitCrud
-) -> Callable[[], dict[Ref, str]]:
+def orgs_told_of_packs(request: Request, user: AuthContext) -> frozenset[str] | None:
+    """Return the orgs whose packs *user* is told of, None for every pack.
+
+    Call it outside :meth:`GitCrud.reading`, because it reads the org registry.
+    """
+    action = scopes_dict["packs_read"]
+    if reads_every_org(request, user, action):
+        return None
+    return frozenset(org.name for org in held_orgs(request, user, action))
+
+
+def take_pack_owners(gc: GitCrud, orgs: frozenset[str] | None) -> Callable[[], dict[Ref, str]]:
     """Copy the install records now, and return what gives each listed object's pack.
 
     Call what it returns outside :meth:`GitCrud.reading`. An object two records list is
     given the first by name.
+
+    Args:
+        gc: The deploy repo.
+        orgs: The orgs whose packs count, as :func:`orgs_told_of_packs` gives them.
     """
-    action = scopes_dict["packs_read"]
-    everything = reads_every_org(request, user, action)
-    held = set() if everything else {org.name for org in held_orgs(request, user, action)}
-    if not everything and not held:
+    if orgs is not None and not orgs:
         return dict
     records = take_records(gc)
 
     def owners() -> dict[Ref, str]:
         found: dict[Ref, str] = {}
         for name, record in sorted(records().items()):
-            if everything or held.intersection(record.orgs):
+            if orgs is None or orgs.intersection(record.orgs):
                 for ref in record.hashes:
                     found.setdefault(ref, name)
         return found

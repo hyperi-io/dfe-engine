@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Two packs with nothing in common go through every step: mobile networks and bakery ovens."""
 
+import os
 import re
 import shutil
 from collections.abc import Callable
@@ -667,6 +668,49 @@ def test_a_record_that_does_not_parse_stops_every_change(bench: Bench) -> None:
 
     assert (refused.status_code, refused.json()["code"]) == (409, "pack_record_unreadable")
     assert "packs/torn.yaml" in refused.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("file", "text", "shown"),
+    [
+        pytest.param("torn.yaml", "version: 9999-12-31T23:59:59.9999999Z\n", "torn", id="date"),
+        pytest.param("torn.yaml", "objects: !!omap [{a: 1}, {a: 2}]\n", "torn", id="omap"),
+        pytest.param(os.fsdecode(b"b\xffd.yaml"), "a: 1\n", "b\\xffd", id="name_not_utf_8"),
+    ],
+)
+def test_a_damaged_record_is_listed_with_its_problem_beside_the_others(
+    bench: Bench, file: str, text: str, shown: str
+) -> None:
+    bench.install(BAKERY)
+    (bench.crud.repo_path / "packs" / file).write_text(text, encoding="utf-8")
+
+    listed = bench.ok(bench.client.get("/api/v1/packs", headers=bench.headers))["items"]
+
+    packs = {pack["name"]: pack for pack in listed}
+    assert set(packs) == {BAKERY, TELCO, shown}
+    assert f"packs/{shown}.yaml" in packs[shown]["problem"]
+    assert packs[BAKERY]["installed_version"] == bench.get(BAKERY)["installed_version"]
+
+
+def test_contents_are_what_is_installed_and_else_what_an_install_brings(bench: Bench) -> None:
+    def contents(pack: str = BAKERY) -> set[tuple[str, str]] | None:
+        held = bench.get(pack)["contents"]
+        return held if held is None else {(item["kind"], item["name"]) for item in held}
+
+    offered = contents()
+    assert offered is not None
+    assert ("hunts", "cold-oven") in offered
+
+    bench.install(BAKERY)
+    assert contents() == offered
+    bench.ship(BAKERY, "9.0.0", lambda pack: (pack / "hunts" / "cold-oven.yaml").unlink())
+    assert contents() == offered
+    shutil.rmtree(bench.packs / BAKERY)
+    assert contents() == offered
+
+    bench.install(TELCO)
+    damage(bench, f"packs/{TELCO}.yaml")
+    assert contents(TELCO) is None
 
 
 def test_the_pages_example_installs(bench: Bench, console: FakeHyperDX) -> None:
