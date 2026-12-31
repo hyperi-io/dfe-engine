@@ -248,7 +248,7 @@ filter:
   rules:
     - 6f3e2987-db24-4c78-a860-b4f4095a7095
   selection:
-    User: svc_backup
+    User: 'CORP\svc_backup'
   condition: not selection
 ```
 
@@ -256,7 +256,7 @@ filter:
 - `rules` lists rule ids or names, or is `any` for every rule of the log source. The log source has to match in each case.
 - A new tuning takes effect on the next pass with no trial. A changed or removed one is tried first, as a new text of the rule is.
 - Where the source lacks a field the tuning tests, a new rule waits. A running one goes on without the tuning, and `/rule-decisions` says why.
-- Name an account without its domain. The default field names hold the two apart, so a rule can't take a tuning on `CORP\svc_backup`.
+- `User` takes an account as Windows writes it, in a rule too. `User|endswith: '\svc_backup'` is that name in any domain, and `User|startswith: 'CORP\'` is the whole domain. An event with no domain never matches a test that names one.
 - A tuning that can't be read stops the pass, which names it.
 
 `PUT /api/v1/rule-tunings/{name}` writes one, and `dfe rule-tunings apply` does the same. The answer names the rules it touches.

@@ -66815,7 +66815,7 @@
         "additionalProperties": false,
         "type": "object",
         "title": "Values",
-        "description": "Where the standard's events hold other values than a Sigma rule writes.\n\nA rule is rejected when it tests a field of ``values`` for a value not listed, or a\nfield of ``refused`` for a value holding one of its texts. Both ignore case, and\napply before any field is renamed."
+        "description": "Where the standard's events hold other values than a Sigma rule writes.\n\nA rule is rejected when it tests a field of ``values`` for a value not listed, or a\nfield of ``refused`` for a value holding one of its texts. Both ignore case, and\napply before any field is renamed. A backslash refused for ``User`` splits a\n``DOMAIN\\name`` value where the standard has an ``AccountDomain``."
       },
       "ValuesResponse": {
         "properties": {

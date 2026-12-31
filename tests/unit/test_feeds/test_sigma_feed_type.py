@@ -457,4 +457,5 @@ def test_the_example_in_the_docs_binds(sigma):
     bound = sigma.bind(rule, (Tuning("backup", tuning.text),), _view("windows"))
 
     assert isinstance(bound, Bound), bound
-    assert "svc_backup" in bound.where_clause
+    assert "= 'corp'" in bound.where_clause
+    assert "= 'svc_backup'" in bound.where_clause

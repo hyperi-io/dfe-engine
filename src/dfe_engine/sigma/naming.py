@@ -31,7 +31,8 @@ import dataclasses
 import functools
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 
-from sigma.conditions import ConditionAND
+from sigma.conditions import ConditionAND, ConditionOR
+from sigma.modifiers import SigmaContainsModifier
 from sigma.plugins import InstalledSigmaPlugins
 from sigma.processing.conditions import LogsourceCondition, RuleProcessingCondition
 from sigma.processing.pipeline import ProcessingItem, ProcessingPipeline
@@ -56,6 +57,7 @@ from sigma.types import (
     SigmaRegularExpression,
     SigmaString,
     SigmaType,
+    SpecialChars,
 )
 
 from dfe_engine.fieldmap.models import LogSources, Renames, Values
@@ -65,6 +67,10 @@ from dfe_engine.source.models import LogSource
 ANY_PRODUCT = "*"
 _OWN = "\x00"
 """Marks a field the source maps itself. No field name can hold it."""
+_DOMAINS: Mapping[str, str] = {"User": "AccountDomain"}
+"""Each Sigma field Windows writes as ``DOMAIN\\name``, and Sigma's field for a domain alone."""
+_BACKSLASH = "\\"
+_ANYTHING = [SpecialChars.WILDCARD_MULTI]
 
 
 class UnknownMappingError(ValueError):
@@ -123,19 +129,66 @@ class _StandardValues(DetectionItemTransformation):
     standard: str
     as_written: Container[str]
     holds: Container[str]
+    domains: Mapping[str, str]
 
-    def apply_detection_item(self, detection_item: SigmaDetectionItem) -> None:
+    def apply_detection_item(self, detection_item: SigmaDetectionItem) -> SigmaDetection | None:
         field = detection_item.field
         # A field the source holds in a place of its own keeps the values a rule writes.
         if field is None or field in self.holds:
-            return
+            return None
         if lost := self.refused.get(field):
+            if field in self.domains and _BACKSLASH in lost:
+                if any(map(_holds_backslash, detection_item.value)):
+                    return self._apart(detection_item, field)
             self._refuse(field, lost, detection_item.value)
         if field not in self.values or field in self.as_written:
-            return
+            return None
         held = {written.lower(): value for written, value in self.values[field].items()}
         detection_item.value = [self._said(field, held, value) for value in detection_item.value]
         detection_item.disable_conversion_to_plain()
+        return None
+
+    def _apart(self, item: SigmaDetectionItem, field: str) -> SigmaDetection:
+        r"""Test the domain and the name of each ``DOMAIN\name`` value under their own fields."""
+
+        def test(tested: str, values: list[SigmaType]) -> SigmaDetectionItem:
+            made = dataclasses.replace(item, field=tested, value=values, auto_modifiers=False)
+            self.apply_detection_item(made)
+            return made
+
+        # Each test carries the item's negation, so a negated item swaps AND and OR.
+        swapped = {ConditionAND: ConditionOR, ConditionOR: ConditionAND} if item.negated else {}
+        bare = [value for value in item.value if not _holds_backslash(value)]
+        tests: list[SigmaDetectionItem | SigmaDetection] = [test(field, bare)] if bare else []
+        for domain, name in [
+            self._halves(item, field, value) for value in item.value if _holds_backslash(value)
+        ]:
+            halves = [(self.domains[field], domain), (field, name)]
+            said = [half for half in halves if half[1].s != _ANYTHING] or halves[:1]
+            both = swapped.get(ConditionAND, ConditionAND)
+            tests.append(SigmaDetection([test(at, [half]) for at, half in said], item_linking=both))
+        linking = swapped.get(item.value_linking, item.value_linking)
+        return SigmaDetection(tests, item_linking=linking)
+
+    def _halves(
+        self, item: SigmaDetectionItem, field: str, value: SigmaType
+    ) -> tuple[SigmaString, SigmaString]:
+        """Return the domain and the name in a value, or refuse one that isn't one of each."""
+        if isinstance(value, SigmaString):
+            text = [
+                each for part in value.s for each in (part if isinstance(part, str) else [part])
+            ]
+            cut = text.index(_BACKSLASH)
+            halves = value[:cut], value[cut + 1 :]
+            # A contains with the backslash at its edge says nothing of one half.
+            empty = [[], _ANYTHING] if SigmaContainsModifier in item.modifiers else [[]]
+            if text.count(_BACKSLASH) == 1 and not any(half.s in empty for half in halves):
+                return halves
+        written = f" {str(value)!r}" if isinstance(value, SigmaString) else ""
+        raise UnknownValueError(
+            f"{self.standard}'s events hold the domain and the name of {field}{written} apart, "
+            f"so write them apart, as {self.domains[field]} and {field}"
+        )
 
     def _refuse(self, field: str, lost: Sequence[str], values: Iterable[SigmaType]) -> None:
         for value in values:
@@ -169,6 +222,17 @@ class _StandardValues(DetectionItemTransformation):
                 f"only for {', '.join(sorted(held))}"
             )
         return SigmaString.from_str(held[written.lower()])
+
+
+def _holds_backslash(value: SigmaType) -> bool:
+    match value:
+        case SigmaExpansion():
+            return any(map(_holds_backslash, value.values))
+        case SigmaRegularExpression():
+            return _BACKSLASH * 2 in str(value.regexp)
+        case SigmaString():
+            return _BACKSLASH in _literal(value)
+    return False
 
 
 def _literal(value: SigmaType) -> str:
@@ -317,6 +381,7 @@ def renaming_for(
     fields: Container[str] | None = None,
     as_written: Container[str] = (),
     holds: Container[str] = (),
+    domains: Mapping[str, str] | None = None,
 ) -> ProcessingPipeline:
     """Return the renaming of one product's rules to a standard.
 
@@ -331,6 +396,8 @@ def renaming_for(
             aren't rewritten.
         holds: The Sigma fields the source holds in a place of its own, whose values are
             neither refused nor rewritten.
+        domains: The Sigma fields whose domain the source's events hold apart, each with
+            the Sigma field for that domain.
 
     Returns:
         A new pipeline, because applying one leaves its state behind.
@@ -349,7 +416,9 @@ def renaming_for(
     first = len(whole.items)
     for step in steps:
         if isinstance(step, Values):
-            said = _StandardValues(step.values, step.refused, standard, as_written, holds)
+            said = _StandardValues(
+                step.values, step.refused, standard, as_written, holds, domains or {}
+            )
             whole += _scoped(step, listed, [said])
     for step in steps:
         if isinstance(step, Renames):
@@ -416,6 +485,17 @@ def values_fields(products: Mapping[str, Steps], product: str | None) -> set[str
     """Return the Sigma fields a standard writes other values for, for one product's rules."""
     steps = _steps_for(products, product)[1] or ()
     return {field for step in steps if isinstance(step, Values) for field in step.values}
+
+
+def domain_fields(products: Mapping[str, Steps], product: str | None) -> dict[str, str]:
+    """Return the Sigma fields a standard never holds a backslash in, each with its domain's."""
+    steps = _steps_for(products, product)[1] or ()
+    refused = [step.refused for step in steps if isinstance(step, Values)]
+    return {
+        field: domain
+        for field, domain in _DOMAINS.items()
+        if any(_BACKSLASH in lost.get(field, ()) for lost in refused)
+    }
 
 
 def _steps_for(

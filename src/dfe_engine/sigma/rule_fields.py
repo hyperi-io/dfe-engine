@@ -23,6 +23,7 @@ for one, unless its column is where the standard's field map puts the field.
 
 from collections.abc import Iterable, Mapping, Sequence
 
+from sigma.exceptions import SigmaError
 from sigma.processing.pipeline import ProcessingPipeline
 from sigma.rule import SigmaLogSource
 
@@ -31,6 +32,7 @@ from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_missing,
 from dfe_engine.sigma.log_source import log_source_test
 from dfe_engine.sigma.naming import (
     Steps,
+    domain_fields,
     log_sources_for,
     marked,
     renamed_to,
@@ -65,6 +67,10 @@ def text_column(name: str, ch_type: str) -> Column:
         return Column(printed.format(column))
     text = column if printed == "{0}" else f"arrayMap(v -> {printed.format('v')}, {column})"
     return Column(text, many=True)
+
+
+def _facets(logsource: SigmaLogSource) -> tuple[str | None, ...]:
+    return logsource.category, logsource.product, logsource.service
 
 
 def _item(column: Column, position: int) -> Column | None:
@@ -110,6 +116,7 @@ class RuleFields:
         self._log_sources = log_sources
         self._places = mapped if places is None else places
         self._names: dict[tuple[str | None, ...], dict[str, list[str]]] = {}
+        self._split: dict[tuple[str | None, ...], dict[str, str]] = {}
 
     def columns_behind(self, texts: Iterable[str]) -> frozenset[str]:
         """Return the table columns that the fields read as *texts* come from."""
@@ -137,6 +144,7 @@ class RuleFields:
             fields=self,
             as_written=as_written,
             holds=self._holds(logsource),
+            domains=self._domains(logsource),
         )
 
     def log_source(self, logsource: SigmaLogSource) -> tuple[Node, set[str]]:
@@ -163,7 +171,7 @@ class RuleFields:
 
     def _renamed(self, logsource: SigmaLogSource) -> dict[str, list[str]]:
         """Return the standard's names for the fields mapped here or given other values."""
-        key = (logsource.category, logsource.product, logsource.service)
+        key = _facets(logsource)
         if key not in self._names:
             fields = sorted({*self._own, *values_fields(self._steps, logsource.product)})
             self._names[key] = (
@@ -172,6 +180,28 @@ class RuleFields:
                 else {}
             )
         return self._names[key]
+
+    def _domains(self, logsource: SigmaLogSource) -> dict[str, str]:
+        """Return the fields split into a domain and a name, each with its domain's field."""
+        key = _facets(logsource)
+        if key not in self._split:
+            self._split[key] = {
+                field: domain
+                for field, domain in domain_fields(self._steps, logsource.product).items()
+                if self._has_place(domain, logsource)
+            }
+        return self._split[key]
+
+    def _has_place(self, field: str, logsource: SigmaLogSource) -> bool:
+        """Whether the standard renames a Sigma field or says where it is."""
+        if field in self._places and self._at(self._places[field]):
+            return True
+        try:
+            names = renamed_to(self._steps, logsource, [field], standard=self._standard)
+        except SigmaError:
+            # A package may fail a rule for a field its standard doesn't have.
+            return False
+        return names[field] != [field]
 
     def _moved(self, logsource: SigmaLogSource) -> list[str]:
         """Return the fields the source keeps where the standard doesn't put them."""

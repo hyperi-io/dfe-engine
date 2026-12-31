@@ -48,20 +48,15 @@ level: high
 """
 
 
-def _land(client, db: str, kind: str, *, org: str, at: float, **data: str) -> UUID:
+def _land(
+    client, db: str, kind: str, *, org: str, at: float, user: dict | None = None, **data: str
+) -> UUID:
     when = datetime.fromtimestamp(at, UTC)
     event = uuid4()
+    stored = {"winlog": {"event_data": {"EventKind": kind, **data}}, "user": user or {}}
     client.insert(
         f"{db}.main",
-        [
-            [
-                when,
-                when,
-                org,
-                event,
-                json.dumps({"winlog": {"event_data": {"EventKind": kind, **data}}}),
-            ]
-        ],
+        [[when, when, org, event, json.dumps(stored)]],
         column_names=["_timestamp", "_timestamp_load", "_org_id", "_uuid", "_json"],
     )
     return event
@@ -206,41 +201,55 @@ def test_an_org_over_the_limit_is_held_and_gets_no_detection(
     assert [tuple(row) for row in rows] == [("feeds_main", "acme", landed[0])]
 
 
-@pytest.mark.parametrize("tuned", [False, True], ids=["untuned", "tuned"])
+@pytest.mark.parametrize(
+    ("selection", "left_out"),
+    [
+        (None, set()),
+        ({"TargetUserName": "svc_backup"}, {"corp_svc", "other_svc"}),
+        ({"User": "CORP\\svc_backup"}, {"corp_svc"}),
+        ({"User|endswith": "\\svc_backup"}, {"corp_svc", "other_svc"}),
+        ({"User|startswith": "corp\\"}, {"corp_svc", "corp_alice"}),
+    ],
+    ids=["untuned", "a_name", "an_account", "a_name_in_any_domain", "a_domain"],
+)
 def test_an_event_a_tuning_names_is_not_matched_and_the_next_one_is(
-    ch_client, hunt_client, dfe_db, tuned: bool
+    ch_client, hunt_client, dfe_db, selection: dict[str, str] | None, left_out: set[str]
 ):
     yesterday = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
     yesterday -= timedelta(days=1)
-    for account in ("svc_backup", "alice"):
-        _land(
-            ch_client, dfe_db, "hit", org="acme", at=yesterday.timestamp(), TargetUserName=account
-        )
-    _land(ch_client, dfe_db, "hit", org="acme", at=yesterday.timestamp())
+    at = yesterday.timestamp()
+    accounts = {
+        "corp_svc": ("CORP", "svc_backup"),
+        "corp_alice": ("CORP", "alice"),
+        "other_svc": ("OTHER", "svc_backup"),
+    }
+    for org, (domain, name) in accounts.items():
+        user = {"domain": domain, "name": name}
+        _land(ch_client, dfe_db, "hit", org=org, at=at, user=user, TargetUserName=name)
+    # The event with no account at all is one no tuning here names.
+    _land(ch_client, dfe_db, "hit", org="nobody", at=at)
+    orgs = {*accounts, "nobody"}
     maps = FieldMapRegistry(field_maps_directory="")
     sigma = SigmaFeedType(field_maps=lambda: maps, default_standard=lambda: "ecs")
     view = _view(ch_client, dfe_db)
-    doc = {
-        "title": "Backup account",
-        "logsource": {"product": "windows"},
-        "filter": {
-            "rules": "any",
-            "selection": {"TargetUserName": "svc_backup"},
-            "condition": "not selection",
-        },
-    }
-    held = Tuning("backup", RuleTuning.model_validate(doc).text)
-    bound = sigma.bind(_RULE, (held,) if tuned else (), view)
+    tunings = []
+    if selection:
+        doc = {
+            "title": "Backup account",
+            "logsource": {"product": "windows"},
+            "filter": {"rules": "any", "selection": selection, "condition": "not selection"},
+        }
+        tunings.append(Tuning("backup", RuleTuning.model_validate(doc).text))
+    bound = sigma.bind(_RULE, tunings, view)
     assert isinstance(bound, Bound), bound
 
     counted = RunnerTrials(lambda: hunt_client, FeedsSettings).count(
         {"rule": Condition(bound.block, bound.where_clause)},
         view,
-        ["acme"],
+        sorted(orgs),
         yesterday.date(),
         check=lambda: None,
     )
 
     assert not counted.failed
-    # The event with no account at all is one the tuning doesn't name.
-    assert counted.matches["rule"] == {"acme": 2 if tuned else 3}
+    assert counted.matches["rule"] == dict.fromkeys(orgs - left_out, 1)
