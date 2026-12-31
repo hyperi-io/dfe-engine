@@ -27,6 +27,7 @@ from scalo.resilience import ServiceUnavailable
 from dfe_engine.api.deps import get_clickhouse_client
 from dfe_engine.api.errors import (
     GITOPS_UNAVAILABLE_MESSAGE,
+    GITOPS_UNRECOVERED_MESSAGE,
     SERVICE_UNAVAILABLE_MESSAGE,
     engine_message,
     install_exception_handlers,
@@ -111,6 +112,13 @@ class TestCentralHandlers:
         def _gitops():
             raise GitopsUnavailableError(f"deploy repo unreachable after 30s: {SENTINEL}")
 
+        @app.get("/held")
+        def _held():
+            held = GitopsUnavailableError(f"clone not put right: {SENTINEL}")
+            held.unrecovered = True
+            held.retry_after_seconds = 7
+            raise held
+
         return TestClient(app, raise_server_exceptions=False)
 
     def test_an_exhausted_backend_answers_503_without_its_text(self, audit_events):
@@ -121,12 +129,21 @@ class TestCentralHandlers:
         assert_hidden(resp.text)
         assert_logged(audit_events)
 
-    def test_an_unreachable_deploy_repo_answers_503_without_its_text(self, audit_events):
-        resp = self._client().get("/gitops")
+    @pytest.mark.parametrize(
+        ("route", "message", "wait"),
+        [
+            ("/gitops", GITOPS_UNAVAILABLE_MESSAGE, "1"),
+            ("/held", GITOPS_UNRECOVERED_MESSAGE, "7"),
+        ],
+    )
+    def test_an_unusable_deploy_repo_answers_503_without_its_text(
+        self, audit_events, route, message, wait
+    ):
+        resp = self._client().get(route)
 
         assert resp.status_code == 503
-        wait = resp.headers["Retry-After"]
-        assert resp.json()["detail"] == GITOPS_UNAVAILABLE_MESSAGE.format(seconds=wait)
+        assert resp.headers["Retry-After"] == wait
+        assert resp.json()["detail"] == message.format(seconds=wait)
         assert_hidden(resp.text)
         assert_logged(audit_events)
 

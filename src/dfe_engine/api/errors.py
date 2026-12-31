@@ -102,6 +102,13 @@ GITOPS_HELD_MESSAGE = (
     "The deploy repo is cloned and the engine hasn't started from it yet, retry in {seconds}s. "
     "If this lasts, the engine log gives the reason"
 )
+GITOPS_UNRECOVERED_MESSAGE = (
+    "The engine hasn't finished undoing an earlier change to the deploy repo that failed, retry "
+    "in {seconds}s. If this lasts, the engine log gives the reason"
+)
+DEPLOY_REPO_CHANGED_MESSAGE = (
+    "The deploy repo changed while this was being saved, so it wasn't saved. Send the request again"
+)
 LISTENERS_NOT_STORED_MESSAGE = (
     "Nothing was changed, and any token this request would revoke stays live."
 )
@@ -129,7 +136,11 @@ def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
         The sentence to tell them, and the ``Retry-After`` seconds where trying again helps.
     """
     from dfe_engine.gitcrud.engine import ConcurrencyConflictError
-    from dfe_engine.gitops.repo import GitopsRefusedError, GitopsRemoteError
+    from dfe_engine.gitops.repo import (
+        GitopsRefusedError,
+        GitopsRemoteError,
+        GitopsUnavailableError,
+    )
     from dfe_engine.orgs.token_listeners import (
         ListNotReadError,
         ListWriteRefusedError,
@@ -147,6 +158,9 @@ def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
     if isinstance(exc, GitopsRemoteError):
         if not exc.transient:
             return DEPLOY_REPO_FAILED_MESSAGE, None
+        if isinstance(exc, GitopsUnavailableError) and exc.unrecovered:
+            seconds = exc.retry_after_seconds
+            return GITOPS_UNRECOVERED_MESSAGE.format(seconds=seconds), seconds
         return (
             "The deploy repo is unreachable, so send the request again once it is back",
             getattr(exc, "retry_after_seconds", 1),
@@ -381,7 +395,11 @@ def install_exception_handlers(app: FastAPI) -> None:
     from dfe_engine.auth.protected_accounts import ProtectedAccountError
     from dfe_engine.delete_marks import SavedObjectsLeftError
     from dfe_engine.fieldmap.registry import FieldMapFileError
-    from dfe_engine.gitcrud.engine import DeployRepoBusyError, ResourceNotFoundError
+    from dfe_engine.gitcrud.engine import (
+        ConcurrencyConflictError,
+        DeployRepoBusyError,
+        ResourceNotFoundError,
+    )
     from dfe_engine.gitops.repo import (
         GitopsRefusedError,
         GitopsRemoteError,
@@ -439,6 +457,12 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def deploy_repo_busy(_request: Request, exc: DeployRepoBusyError):
         return _answer(503, ErrorCode.DEPLOY_REPO_BUSY, str(exc), {"Retry-After": "1"})
 
+    @app.exception_handler(ConcurrencyConflictError)
+    async def deploy_repo_changed(request: Request, _exc: ConcurrencyConflictError):
+        if is_scim(request):
+            return scim_error(409, DEPLOY_REPO_CHANGED_MESSAGE)
+        return _answer(409, ErrorCode.CONFLICT, DEPLOY_REPO_CHANGED_MESSAGE)
+
     @app.exception_handler(FieldMapFileError)
     async def field_map_file(request: Request, exc: FieldMapFileError):
         return _answer(422, ErrorCode.VALIDATION_ERROR, str(exc))
@@ -494,6 +518,8 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(GitopsUnavailableError)
     async def gitops_unavailable(request: Request, exc: GitopsUnavailableError):
         told = GITOPS_HELD_MESSAGE if exc.cloned else GITOPS_UNAVAILABLE_MESSAGE
+        if exc.unrecovered:
+            told = GITOPS_UNRECOVERED_MESSAGE
         message = hide_backend_text(
             told.format(seconds=exc.retry_after_seconds),
             exc,

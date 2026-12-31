@@ -10,8 +10,8 @@
 The process takes SIGKILL at POINT, so nothing of it runs after: ``staged`` before the
 commit, ``locked`` while it holds the index lock, ``committed`` before the push, ``again``
 before the second push of a write another replica beat, whose file is ``peer``,
-``batched`` before a batch's push and ``review`` before a review's commit is off the
-tracked branch. No REMOTE is ``-``.
+``landed`` once the remote has taken the push, ``batched`` before a batch's push and
+``review`` before a review's commit is off the tracked branch. No REMOTE is ``-``.
 """
 
 import contextlib
@@ -84,6 +84,14 @@ def main(remote: str, clone: str, branch: str, point: str) -> None:
                 push(refspec)
 
             repo._push_refspec = beaten
+        case "landed":
+            push_it = repo._push_refspec
+
+            def taken(refspec: bytes) -> None:
+                push_it(refspec)
+                _die()
+
+            repo._push_refspec = taken
         case "review":
             repo._open_review = _die
     crud = GitCrud(repo, default_registry())

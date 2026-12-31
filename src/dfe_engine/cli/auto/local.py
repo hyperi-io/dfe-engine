@@ -66,7 +66,12 @@ from dfe_engine.gitcrud.commit_policy import (
 )
 from dfe_engine.gitcrud.engine import del_path
 from dfe_engine.gitcrud.log import read_log
-from dfe_engine.gitops.repo import GitopsDivergedError, GitopsRemoteError, GitopsRepo
+from dfe_engine.gitops.repo import (
+    GitopsDivergedError,
+    GitopsHandEditsError,
+    GitopsRemoteError,
+    GitopsRepo,
+)
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.tenancy import logged_path
 from dfe_engine.settings import get_settings
@@ -138,12 +143,19 @@ def _build_writer(repo: str | None) -> GitCrud:
 def _recover(repo: GitopsRepo) -> None:
     """Undo the write a killed daemon left part done, and say what was put back."""
     try:
-        put_back = repo.recover_unfinished()
+        recovered = repo.recover_unfinished(ask_remote=True)
     except Exception as exc:  # dulwich raises its own types for a clone it can't use
         fail(f"this clone holds an unfinished write that can't be undone: {exc}")
-    if put_back:
-        more = f" and {len(put_back) - 5} more" if len(put_back) > 5 else ""
-        typer.echo(f"put back what a killed daemon left: {', '.join(put_back[:5])}{more}", err=True)
+    if recovered.taken_off:
+        unasked = recovered.unasked
+        why = (
+            f", and the remote couldn't be asked whether it holds it: {unasked}" if unasked else ""
+        )
+        typer.echo(f"took commit {recovered.taken_off} off {repo.branch}{why}", err=True)
+    if recovered.paths:
+        typer.echo("put back what a killed daemon left:", err=True)
+        for path in recovered.paths:
+            typer.echo(f"  {path}", err=True)
 
 
 def _read_orgs(crud: GitCrud) -> None:
@@ -340,6 +352,12 @@ def _do_push(repo_path: str) -> None:
         fail(
             f"{exc}. Nothing was pushed and the local commits are kept: bring {gs.branch} "
             "from the remote into this clone with git, then run `dfe local push` again."
+        )
+    except GitopsHandEditsError as exc:
+        fail(
+            f"nothing was pushed. This clone is behind {gs.branch} on the remote, and moving it on "
+            "would write over files changed here and not committed. Commit them or put them back, "
+            "then run `dfe local push` again:\n" + "\n".join(f"  {path}" for path in exc.paths)
         )
     except GitopsRemoteError as exc:
         fail(f"push to {gs.repo_url} failed: {exc}")

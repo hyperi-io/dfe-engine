@@ -224,6 +224,7 @@ class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
     Attributes:
         remote: The deploy repo URL, credentials stripped.
         cloned: The repo is cloned, and the engine hasn't been able to start from it.
+        unrecovered: The clone holds what a failed rollback left.
         retry_after_seconds: How long a caller should wait before trying again.
     """
 
@@ -232,6 +233,7 @@ class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
         self.waking = waking
         self.remote = ""
         self.cloned = False
+        self.unrecovered = False
         self.retry_after_seconds = 1
 
 
@@ -254,6 +256,18 @@ class GitopsDivergedError(GitopsRemoteError):
         )
         self.local = local
         self.remote = remote
+
+
+class GitopsHandEditsError(Exception):
+    """A fast-forward would write over files changed by hand and not committed.
+
+    Attributes:
+        paths: The files, repo-relative.
+    """
+
+    def __init__(self, paths: list[str]) -> None:
+        super().__init__("the gitops clone holds files changed and not committed")
+        self.paths = paths
 
 
 class GitopsPathEscapeError(ValueError):
@@ -282,6 +296,18 @@ class GitopsHeadMovedError(Exception):
         self.head = head
 
 
+class GitopsPutBackError(Exception):
+    """A write found the clone held and put it right, and staged nothing of its own.
+
+    Attributes:
+        head: The head this clone holds now.
+    """
+
+    def __init__(self, head: str | None) -> None:
+        super().__init__("the gitops clone held an undone write, so read again before writing")
+        self.head = head
+
+
 class GitopsFileExistsError(Exception):
     """A create-only write found its file on main, or on a review branch not yet merged.
 
@@ -307,6 +333,21 @@ class PublishResult:
     # Set to the short-lived branch name when the commit was routed to a review
     # branch (PR mode) instead of the tracked branch. None => committed to main.
     branch: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Recovered:
+    """What :meth:`GitopsRepo.recover_unfinished` put right. False where that was nothing."""
+
+    paths: tuple[str, ...] = ()
+    """The paths of the write undone, then the lock files removed, repo-relative."""
+    taken_off: str | None = None
+    """The commit taken off the tracked branch."""
+    unasked: str = ""
+    """Why the remote couldn't say whether it holds that commit."""
+
+    def __bool__(self) -> bool:
+        return bool(self.paths or self.taken_off)
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,7 +773,7 @@ class GitopsRepo:
         exc.retry_after_seconds = math.ceil(self.next_attach_seconds)
         return exc
 
-    def _require_recovered(self) -> None:
+    def _require_recovered(self) -> Recovered:
         """Put right what a failed rollback left, before another write goes in.
 
         Caller holds the writer lock.
@@ -741,16 +782,32 @@ class GitopsRepo:
             GitopsUnavailableError: It can't be put right yet.
         """
         if not self._unrecovered:
-            return
+            return Recovered()
         try:
-            self.recover_unfinished()
+            return self.recover_unfinished()
         except Exception as exc:
             logger.error(
                 "Deploy repo clone not recovered: every write to it answers 503 until it is",
                 path=str(self._path),
                 error=str(exc),
             )
-            raise self._not_serving("the gitops clone holds a write not yet undone") from exc
+            held = GitopsUnavailableError("the gitops clone holds a write not yet undone")
+            held.remote = redact_credentials(self._repo_url)
+            held.unrecovered = True
+            held.retry_after_seconds = math.ceil(self.attach_retry_seconds)
+            raise held from exc
+
+    def _require_unheld(self) -> None:
+        """Stop a write whose caller may have read what a failed rollback left.
+
+        Caller holds the writer lock.
+
+        Raises:
+            GitopsPutBackError: Something was put back, so the caller reads again.
+            GitopsUnavailableError: It can't be put right yet.
+        """
+        if self._require_recovered():
+            raise GitopsPutBackError(self.head_revision())
 
     @property
     def branch(self) -> str:
@@ -1696,12 +1753,17 @@ class GitopsRepo:
         needs a commit to cut the branch from, so it lands what the block holds first
         and the rest of the block goes into a second commit. A nested block joins the
         one already open.
+
+        Raises:
+            GitopsPutBackError: The clone was held and is put right, and the block didn't run.
+            GitopsUnavailableError: The clone is held, or the forge stayed unreachable.
         """
         self.require_attached()
         with self._write_outcome():
             if self._batch is not None:
                 yield
                 return
+            self._require_unheld()
             # Taken once here, because no read or write inside the block refreshes.
             remote_head = self._fetch_head(write=True) if self.pushes() else None
             with self._lock:
@@ -1862,8 +1924,18 @@ class GitopsRepo:
             data = content if isinstance(content, bytes) else content.encode("utf-8")
             if not target.is_file() or target.read_bytes() != data:
                 return True
-        gone = [self._path / rel for rel in deletions or []]
-        return any(path.exists(follow_symlinks=False) for path in gone)
+        return bool(self._still_held(deletions))
+
+    def _still_held(self, deletions: list[str] | None) -> list[str]:
+        """Those of *deletions* that are in the index or on disk, sorted."""
+        if not deletions:
+            return []
+        indexed = set(porcelain.ls_files(str(self._path)))
+        return [
+            rel
+            for rel in sorted(deletions)
+            if rel.encode() in indexed or (self._path / rel).exists(follow_symlinks=False)
+        ]
 
     def publish(
         self,
@@ -1910,6 +1982,8 @@ class GitopsRepo:
         Raises:
             GitopsHeadMovedError: The head moved off ``expected_head``.
             GitopsFileExistsError: ``create_only``, and the file is there.
+            GitopsPutBackError: The clone was held and is put right.
+            GitopsUnavailableError: The clone is held, or the forge stayed unreachable.
         """
         from ..gitcrud.commit_policy import review_message
 
@@ -1920,7 +1994,7 @@ class GitopsRepo:
         # The tree lock is taken inside for the local work only, so a read waits for
         # the commit and never for the fetch or the push.
         with self._write_outcome():
-            self._require_recovered()
+            self._require_unheld()
             try:
                 result = self._publish_locked(
                     artifacts,
@@ -1942,7 +2016,7 @@ class GitopsRepo:
                 if scope is not None:
                     scope.discard(self)
 
-    def recover_unfinished(self) -> list[str]:
+    def recover_unfinished(self, *, ask_remote: bool = False) -> Recovered:
         """Put right what a killed process, or a rollback that failed, left behind.
 
         Its lock files would refuse every later write, and what it staged would be read
@@ -1954,8 +2028,8 @@ class GitopsRepo:
         Call as the server starts, with no write of this clone running. :meth:`ensure`
         and the next write call it again where it failed.
 
-        Returns:
-            The lock files removed and the paths of the write undone, repo-relative.
+        Args:
+            ask_remote: Fetch the remote's head first, and keep a commit its history holds.
 
         Raises:
             OSError: A lock file or the tree can't be put back.
@@ -1964,22 +2038,40 @@ class GitopsRepo:
         # A repo held because this failed is still this method's to mend.
         with self.taking_up(), self._write_lock, self._lock:
             self._unrecovered = True
-            put_back: list[str] = []
+            locks: list[str] = []
+            undone: list[str] = []
+            taken_off, unasked = None, ""
             fixed = ("index.lock", "HEAD.lock", "config.lock", "packed-refs.lock")
             for lock in [*(git_dir / name for name in fixed), *git_dir.glob("refs/**/*.lock")]:
                 if lock.is_file():
                     lock.unlink()
-                    put_back.append(lock.relative_to(self._path).as_posix())
+                    locks.append(lock.relative_to(self._path).as_posix())
                     logger.warning("Removed a git lock a killed process left", lock=str(lock))
             if (left := self._unfinished()) is not None:
                 commit, paths = left
-                logger.warning("Undoing a write left part done", paths=len(paths))
+                landed = False
                 if commit and commit == self.head_revision():
-                    self._take_back(commit, None)
+                    if ask_remote and self._repo_url:
+                        landed, unasked = self._remote_holds(commit)
+                    if not landed:
+                        self._take_back(commit, None)
+                        taken_off = commit
+                if not landed:
+                    logger.warning(
+                        "Undoing a write left part done", paths=len(paths), commit=taken_off
+                    )
+                    undone = paths
                 self._discard_staged(paths)
-                put_back += paths
             self._unrecovered = False
-        return put_back
+        return Recovered((*undone, *locks), taken_off, unasked)
+
+    def _remote_holds(self, commit: str) -> tuple[bool, str]:
+        """Whether the remote's history holds *commit*, and why it couldn't be asked."""
+        try:
+            remote_head = self._fetch_head(write=False)
+        except GitopsRemoteError as exc:
+            return False, str(exc)
+        return remote_head is not None and self._descends(remote_head, commit.encode()), ""
 
     def _unfinished(self) -> tuple[str, list[str]] | None:
         """The commit to take off main, else empty, and the paths the write touches."""
@@ -2018,11 +2110,14 @@ class GitopsRepo:
         path that is a push which lost its race and whose caller re-applies it. A
         commit made here on purpose, such as a break-glass edit, has no one to
         re-apply it, so this pushes it instead, and refuses rather than drop it when
-        the remote has moved on.
+        the remote has moved on. A clone that is only behind moves onto the remote's
+        head, with nothing to push, unless that would write over an uncommitted change.
 
         Raises:
             GitopsDivergedError: the remote holds commits this clone does not. Nothing
                 was pushed and the local commits are kept.
+            GitopsHandEditsError: the clone is behind and holds uncommitted changes,
+                which are kept.
             GitopsUnavailableError: the forge stayed unreachable for the write budget.
             GitopsRemoteError: the fetch or the push failed.
         """
@@ -2036,7 +2131,11 @@ class GitopsRepo:
                 if local is None or (remote_head is not None and remote_head.decode() == local):
                     return PublishResult(changed=False)
                 if remote_head is not None and not self._descends(local.encode(), remote_head):
-                    raise GitopsDivergedError(self._branch, local, remote_head.decode())
+                    behind = self._descends(remote_head, local.encode())
+                    if behind and (edited := self._hand_edits(remote_head)):
+                        raise GitopsHandEditsError(edited)
+                    self._move_onto(remote_head, discard_local=False)
+                    return PublishResult(changed=False)
                 self._pushing = True
             try:
                 self._push_refspec(f"refs/heads/{self._branch}".encode())
@@ -2044,6 +2143,24 @@ class GitopsRepo:
                 self._pushing = False
         logger.info("Pushed local gitops commits", commit=local, branch=self._branch)
         return PublishResult(changed=True, commit_sha=local, pushed=True)
+
+    def _hand_edits(self, remote_head: bytes) -> list[str]:
+        """The uncommitted files a move onto *remote_head* would write over, sorted."""
+        from dulwich.objectspec import parse_tree
+        from dulwich.repo import Repo
+
+        status = porcelain.status(str(self._path), untracked_files="no")
+        edited = {*status.unstaged, *(path for kind in status.staged.values() for path in kind)}
+        with Repo(str(self._path)) as repo:
+            incoming = repo.object_store.iter_tree_contents(parse_tree(repo, remote_head).id)
+            tracked = set(repo.open_index())
+            edited |= {
+                entry.path
+                for entry in incoming
+                if entry.path not in tracked
+                and (self._path / os.fsdecode(entry.path)).exists(follow_symlinks=False)
+            }
+        return sorted(os.fsdecode(path) for path in edited)
 
     def _publish_locked(
         self,
@@ -2408,12 +2525,7 @@ class GitopsRepo:
             if ignored:
                 raise GitopsIgnoredPathError(sorted(ignored))
 
-        held = set(porcelain.ls_files(str(self._path))) if deletions else set()
-        removed = [
-            rel
-            for rel in sorted(deletions or [])
-            if rel.encode() in held or (self._path / rel).exists(follow_symlinks=False)
-        ]
+        removed = self._still_held(deletions)
         if removed:
             # Unstaged by hand: porcelain.remove refuses a file whose staged content
             # differs from HEAD, which is what an earlier write in a batch leaves.

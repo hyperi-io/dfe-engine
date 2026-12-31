@@ -27,8 +27,14 @@ from dulwich.objects import Blob, Commit
 from dulwich.refs import Ref
 from dulwich.repo import Repo
 
-from dfe_engine.gitops.repo import GitopsRefusedError, GitopsRepo, GitopsUnavailableError
+from dfe_engine.gitops.repo import (
+    GitopsPutBackError,
+    GitopsRefusedError,
+    GitopsRepo,
+    GitopsUnavailableError,
+)
 from tests.support.deploy_remote import seeded_remote
+from tests.support.held_clone import no_reset
 
 
 def _refuse_commits(repo: GitopsRepo) -> Path:
@@ -197,6 +203,7 @@ def test_a_batch_write_that_fails_part_way_leaves_nothing_in_the_tree(tmp_path: 
     _assert_next_write_lands_alone(repo)
 
 
+@pytest.mark.parametrize("batched", [False, True], ids=["a publish", "a batch"])
 @pytest.mark.parametrize(
     ("rollback_of", "stops_at"),
     [
@@ -207,13 +214,25 @@ def test_a_batch_write_that_fails_part_way_leaves_nothing_in_the_tree(tmp_path: 
     ],
 )
 def test_a_failed_rollback_holds_the_clone_until_it_is_put_right(
-    tmp_path: Path, monkeypatch, rollback_of: str, stops_at: str
+    tmp_path: Path, monkeypatch, rollback_of: str, stops_at: str, batched: bool
 ) -> None:
+    """The next write answers that it's held, then that it's put right, and then lands."""
     remote, main = seeded_remote(tmp_path)
     repo = GitopsRepo(
-        local_path=str(tmp_path / "work"), repo_url=remote.as_uri(), branch=main, push=True
+        local_path=str(tmp_path / "work"),
+        repo_url=remote.as_uri(),
+        branch=main,
+        push=True,
+        attach_retry_seconds=7.0,
     )
     repo.ensure()
+    seed = repo.head_revision()
+    ran: list[bool] = []
+
+    def write_b() -> None:
+        with repo.batch("write B") if batched else nullcontext():
+            ran.append(True)
+            repo.publish({"b.yaml": "b: 1\n"}, message="write B")
 
     with monkeypatch.context() as broken:
         broken.setattr(porcelain, stops_at, _refused)
@@ -225,15 +244,19 @@ def test_a_failed_rollback_holds_the_clone_until_it_is_put_right(
         with pytest.raises(PermissionError):
             repo.publish({"a.yaml": "a: 1\n"}, message="write A", branch=branch)
 
-    with monkeypatch.context() as broken:
-        broken.setattr(porcelain, "reset", _refused)
-        with pytest.raises(GitopsUnavailableError) as held:
-            repo.publish({"b.yaml": "b: 1\n"}, message="write B")
-    assert held.value.cloned
-    assert repo.publish({"b.yaml": "b: 1\n"}, message="write B").pushed
+    repo.next_attach_seconds = 90.0
+    with no_reset(), pytest.raises(GitopsUnavailableError) as held:
+        write_b()
+    assert held.value.unrecovered
+    assert held.value.retry_after_seconds == 7
+    with pytest.raises(GitopsPutBackError) as put_back:
+        write_b()
+    assert put_back.value.head == repo.head_revision() == seed
+    assert ran == ([] if batched else [True, True])
+    write_b()
 
     message, files = _head_commit(remote, f"refs/heads/{main}".encode())
-    assert message == b"write B"
+    assert message.startswith(b"write B")
     assert files == {"README": b"seed\n", "b.yaml": b"b: 1\n"}
     _assert_tree_is_head(repo)
 
@@ -251,5 +274,8 @@ def test_a_batch_lands_nothing_of_a_write_whose_rollback_failed(
         broken.setattr(porcelain, stops_at, _refused)
         repo.publish({"a.yaml": "a: 1\n"}, message="write A", branch="review/a")
 
+    if not caught:
+        with pytest.raises(GitopsPutBackError):
+            repo.publish({"next.yaml": "next: 1\n"}, message="write B")
     _assert_next_write_lands_alone(repo)
     _assert_tree_is_head(repo)

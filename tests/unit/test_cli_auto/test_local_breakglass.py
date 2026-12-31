@@ -41,6 +41,7 @@ from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.settings import get_settings, reset_settings
 from dfe_engine.source.registry import SourceRegistry, read_tenancy_from
+from tests.support.deploy_remote import edit_branch
 from tests.support.killed_write import kill_a_write
 
 _HELM = "keda:\n  minReplicas: 1\n  maxReplicas: 5\nother: keep\n"
@@ -628,6 +629,9 @@ def test_a_write_puts_back_what_a_killed_daemon_left(repo: Path, point: str):
         seed = r.head()
     kill_a_write(repo, porcelain.active_branch(str(repo)).decode(), point)
     left = {path.name for path in repo.glob("governance/policies/*")}
+    more = [f"values/more-{n}.yaml" for n in range(6)]
+    with (repo / ".git" / "dfe-unfinished-write").open("a", encoding="utf-8") as marker:
+        marker.writelines(f"\n{path}" for path in more)
 
     result = _run(
         repo,
@@ -637,10 +641,11 @@ def test_a_write_puts_back_what_a_killed_daemon_left(repo: Path, point: str):
 
     assert result.exit_code == 0, result.output
     assert left == {"killed.yaml"}
-    put_back = [line for line in result.stderr.splitlines() if line.startswith("put back ")]
-    assert len(put_back) == 1
-    assert "governance/policies/killed.yaml" in put_back[0]
-    assert (".git/index.lock" in put_back[0]) == (point == "locked")
+    told = result.stderr.splitlines()
+    heading = told.index("put back what a killed daemon left:")
+    listed = [line for line in told[heading + 1 :] if line.startswith("  ")]
+    locks = ["  .git/index.lock"] if point == "locked" else []
+    assert listed == ["  governance/policies/killed.yaml", *(f"  {path}" for path in more), *locks]
     with Repo(str(repo)) as r:
         head = r[r.head()]
         assert isinstance(head, Commit)
@@ -663,6 +668,101 @@ def test_push_leaves_out_what_a_killed_daemon_left(repo: Path, remote: tuple[Pat
     assert result.exit_code == 0, result.output
     assert "governance/policies/killed.yaml" in result.stderr
     assert _remote_head(bare, branch) == break_glass
+
+
+def test_a_write_keeps_a_commit_the_remote_holds(repo: Path, remote: tuple[Path, str]):
+    bare, branch = remote
+    kill_a_write(repo, branch, "landed", str(bare))
+    landed = _remote_head(bare, branch)
+
+    _break_glass_set(repo, "0")
+    result = _run(repo, ["push"])
+
+    assert result.exit_code == 0, result.output
+    assert "pushed to" in result.output
+    with Repo(str(bare)) as r:
+        head = r[_remote_head(bare, branch)]
+        assert isinstance(head, Commit)
+        assert head.parents == [landed]
+
+
+def test_push_after_a_kill_the_remote_took_has_nothing_to_push(
+    repo: Path, remote: tuple[Path, str]
+):
+    bare, branch = remote
+    kill_a_write(repo, branch, "landed", str(bare))
+    landed = _remote_head(bare, branch)
+
+    result = _run(repo, ["push"])
+
+    assert result.exit_code == 0, result.output
+    assert "nothing to push" in result.output
+    assert "took commit" not in result.stderr
+    assert _remote_head(bare, branch) == landed
+    with Repo(str(repo)) as r:
+        assert r.head() == landed
+
+
+def test_a_write_names_the_commit_it_takes_off_when_the_remote_cannot_be_asked(
+    repo: Path, remote: tuple[Path, str]
+):
+    bare, branch = remote
+    kill_a_write(repo, branch, "landed", str(bare))
+    landed = _remote_head(bare, branch).decode()
+    bare.rename(bare.with_name("away.git"))
+
+    result = _run(
+        repo,
+        ["set", "helmvars", "receiver-default", "keda.maxReplicas", "0"]
+        + ["--reason", "rogue pod", "--yes", "--no-push"],
+    )
+
+    assert result.exit_code == 0, result.output
+    told = f"took commit {landed} off {branch}, and the remote couldn't be asked"
+    assert told in result.stderr
+
+
+_VALUES = "values/receiver-default.yaml"
+
+
+@pytest.mark.parametrize(
+    ("edited", "staged"),
+    [(_VALUES, False), (_VALUES, True), ("theirs.yaml", False)],
+    ids=["edited", "staged", "untracked"],
+)
+def test_push_on_a_clone_behind_the_remote_keeps_hand_edits(
+    repo: Path, remote: tuple[Path, str], edited: str, staged: bool
+):
+    bare, branch = remote
+    with Repo(str(repo)) as r:
+        seed = r.head()
+    edit_branch(bare, branch, "theirs.yaml", "x: 1\n")
+    by_hand = "by: hand\n"
+    (repo / edited).write_text(by_hand, encoding="utf-8")
+    if staged:
+        porcelain.add(str(repo), paths=[str(repo / edited)])
+
+    result = _run(repo, ["push"])
+
+    assert result.exit_code == 1, result.output
+    assert f"  {edited}" in result.stderr.splitlines()
+    assert "Commit them or put them back" in result.stderr
+    assert (repo / edited).read_text(encoding="utf-8") == by_hand
+    with Repo(str(repo)) as r:
+        assert r.head() == seed
+
+
+def test_push_on_a_clone_only_behind_moves_it_on(repo: Path, remote: tuple[Path, str]):
+    bare, branch = remote
+    edit_branch(bare, branch, "theirs.yaml", "x: 1\n")
+    (repo / "notes.txt").write_text("mine\n", encoding="utf-8")
+
+    result = _run(repo, ["push"])
+
+    assert result.exit_code == 0, result.output
+    assert "nothing to push" in result.output
+    assert (repo / "theirs.yaml").exists()
+    assert (repo / "notes.txt").exists()
 
 
 def test_a_read_leaves_what_a_write_in_progress_staged(repo: Path):

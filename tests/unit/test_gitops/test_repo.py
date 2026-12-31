@@ -677,6 +677,18 @@ def test_local_commits_are_pushed_onto_a_head_another_clock_stamped(
     assert (theirs._path / "mine.yaml").exists()
 
 
+def test_a_clone_only_behind_moves_to_the_remote_head_with_nothing_to_push(
+    two_clones: tuple[GitopsRepo, GitopsRepo],
+) -> None:
+    mine, theirs = two_clones
+    theirs.publish({"theirs.yaml": "x: 1\n"}, message="theirs")
+
+    assert not mine.push_local_commits().changed
+
+    assert mine.head_revision() == theirs.head_revision()
+    assert (mine._path / "theirs.yaml").exists()
+
+
 @pytest.mark.parametrize("ahead", [-90, 0, 90])
 def test_a_push_that_landed_is_not_applied_over_the_writes_that_followed(
     two_clones: tuple[GitopsRepo, GitopsRepo], monkeypatch: pytest.MonkeyPatch, ahead: int
