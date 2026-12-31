@@ -114,7 +114,7 @@ flowchart LR
 2. Every poll (15 seconds, `huntRunner.poll`) the scheduler finds the fires that are due. A hunt fires once per interval at a stable offset inside the first 80% of it (`hunts.phase_spread_fraction`), so hunts do not all start at once.
 3. A due fire waits until every ClickHouse replica holds its window, then the scheduler claims a lease on it in ClickHouse. At most 8 fires run at once across all runner pods (`huntRunner.cap`), so ClickHouse is never flooded.
 4. The worker runs the fire's statements over its window, writing matches to the hunt's target table, `detection` by default. It advances the watermark only after they commit.
-5. The notifier sends one message per fire whose `alerts` trigger holds. A failed send is logged and the fire stands, because its rows are already written.
+5. The notifier sends one message per fire whose `alerts` trigger holds. A failed send is tried again for a day by default (`hunts.alert_retry_seconds`), and the fire stands because its rows are already written.
 
 ## Interfaces
 

@@ -7,6 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """What a finished fire writes to hunt_run 1.1.0, and that a failed run-now stays queued."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
@@ -24,13 +26,16 @@ _COLUMNS = [
 
 
 class _ClickHouse:
-    """Records inserts. A finished fire issues no DDL and no read."""
+    """Records what each statement binds. A finished fire is stored by one of them."""
 
     def __init__(self) -> None:
-        self.inserts: list[tuple[list, list[str]]] = []
+        self.stored: list[dict] = []
 
-    def insert(self, table: str, data: list, column_names: list[str], database: str) -> None:
-        self.inserts.append((data, column_names))
+    def query(self, sql: str, **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(result_rows=[])
+
+    def command(self, sql: str, parameters: dict, settings: dict) -> None:
+        self.stored.append(parameters)
 
 
 @pytest.mark.parametrize(
@@ -60,9 +65,8 @@ def test_a_finished_fire_stores_its_status_error_duration_and_cost(
         run_now=run_now,
     )
 
-    assert client.inserts == [
-        ([["h", 42, stored, 3, stored_error, 1500.0, 60, '{"window_minutes": 60}']], _COLUMNS)
-    ]
+    want = ["h", 42, stored, 3, stored_error, 1500.0, 60, '{"window_minutes": 60}']
+    assert [[row[column] for column in _COLUMNS] for row in client.stored] == [want]
 
 
 def test_a_long_error_is_cut_to_the_limit():
@@ -70,7 +74,7 @@ def test_a_long_error_is_cut_to_the_limit():
 
     ChCoordinator(client, database="dfe").record_run("h", 42, 0, status="failed", error="x" * 5000)
 
-    assert len(client.inserts[0][0][0][4]) == 2000
+    assert len(client.stored[0]["error"]) == 2000
 
 
 @pytest.mark.parametrize("status", ["requested", "", "running"])

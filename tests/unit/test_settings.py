@@ -894,6 +894,15 @@ class TestEnvOverrides:
                 60.0,
             ),
             (
+                "hunts.alert_retry_seconds",
+                "HUNTS_ALERT_RETRY_SECONDS",
+                86400,
+                "3600",
+                3600,
+            ),
+            ("hunts.alert_retry_seconds", "HUNTS_ALERT_RETRY_SECONDS", 86400, "0", 0),
+            ("hunts.measure_fire_cost", "HUNTS_MEASURE_FIRE_COST", False, "true", True),
+            (
                 "transform_validation.dry_run_max_events",
                 "TRANSFORM_DRY_RUN_MAX_EVENTS",
                 100,
@@ -958,9 +967,15 @@ class TestEnvOverrides:
         monkeypatch.setenv(f"DFE_ENGINE_{env}", raw)
         assert read() == expected
 
+    def test_the_alert_retry_limit_refuses_what_is_not_a_whole_number(self, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_HUNTS_ALERT_RETRY_SECONDS", "1e3")
+        with pytest.raises(ValueError, match="1e3"):
+            load_settings()
+
     @pytest.mark.parametrize(
         "given",
         [
+            {"alert_retry_seconds": -1},
             {"phase_spread_fraction": 0},
             {"phase_spread_fraction": 1.5},
             {"autodisable": {"failures": 0}},

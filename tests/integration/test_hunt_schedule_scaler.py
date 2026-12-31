@@ -22,6 +22,7 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 
 import clickhouse_connect
@@ -32,6 +33,7 @@ from dfe_engine.hunts import runner_cli
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.run_alert import AlertStatus, RunAlert
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import (
     due_count,
@@ -113,6 +115,49 @@ def test_a_hunt_removed_then_added_back_is_scheduled_again(ch_client, dfe_db):
     ).result_rows[0][0]
     assert enabled == 1, "the re-added hunt stayed tombstoned"
     assert due_count(ch_client, dfe_db) == 2
+
+
+@pytest.mark.parametrize("skew", [0, 7200, -7200], ids=["in_step", "fast", "slow"])
+def test_due_count_counts_an_owed_alert_only_once_it_is_due(ch_client, dfe_db, skew):
+    """A runner scaled to zero sends nothing, so a due alert alone has to wake one.
+
+    A runner whose clock is wrong finds the same alerts due as KEDA's query counts.
+    """
+    coord = ChCoordinator(
+        ch_client,
+        database=dfe_db,
+        clock=lambda: time.time() + skew,
+        sleep=lambda _s: None,
+        monotonic=lambda: 0.0,
+    )
+    coord.ensure_schema()
+    server_now = int(ch_client.query("SELECT toInt64(now())").result_rows[0][0])
+    later = RunAlert("t", "b", ("ops",), since=server_now, next_try=server_now + 3600)
+    # Unmerged, the rows that still say waiting stay beside the one that says sent.
+    ch_client.command(f"SYSTEM STOP MERGES `{dfe_db}`.hunt_run")
+    coord.record_run("h", server_now, 1, alert=later)
+    assert due_count(ch_client, dfe_db) == 0
+    assert (coord.owed_alerts(), coord.due_alert("h", server_now)) == ([], None)
+
+    assert coord.record_alert("h", server_now, replace(later, next_try=server_now - 1))
+    assert due_count(ch_client, dfe_db) == 1
+    assert [(a.hunt_id, a.fire) for a in coord.owed_alerts()] == [("h", server_now)]
+    due = coord.due_alert("h", server_now)
+    assert due is not None
+    assert abs(due[1] - server_now) < 600
+
+    assert coord.record_alert("h", server_now, replace(later, status=AlertStatus.SENT, owed=()))
+    older = f"SELECT count() FROM `{dfe_db}`.hunt_run WHERE alert_status = 'waiting'"
+    assert ch_client.query(older).result_rows[0][0] == 2
+    assert due_count(ch_client, dfe_db) == 0
+    assert coord.owed_alerts() == []
+    assert coord.waiting_alert("h", server_now)[0] is None
+
+
+def test_an_alert_for_a_fire_with_no_run_row_is_not_recorded(ch_client, dfe_db):
+    coord = ChCoordinator(ch_client, database=dfe_db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+
+    assert coord.record_alert("h", 1, RunAlert("t", "b", ("ops",), since=1, next_try=1)) is False
 
 
 def _hunt(hunt_dir: Path, name: str, *, interval: str = "2s", enabled: bool = True) -> None:

@@ -19,7 +19,7 @@ re-sends a row it sent before, and needs the new copy to win, loses it.
 
 from typing import Any
 
-__all__ = ["keep_identical_rows"]
+__all__ = ["keep_identical_rows", "written_rows"]
 
 
 def keep_identical_rows(client: Any) -> dict[str, Any]:
@@ -40,3 +40,15 @@ def keep_identical_rows(client: Any) -> dict[str, Any]:
     if known and int(known[0][0]):
         settings["deduplicate_insert"] = "disable"
     return settings
+
+
+def written_rows(result: Any) -> int:
+    """Rows an INSERT wrote, from the driver's summary. 0 when it reports none.
+
+    clickhouse-connect hands ``command`` a QuerySummary carrying ClickHouse's own
+    written_rows, the only place that count exists.
+    """
+    try:
+        return int(getattr(result, "written_rows", 0) or 0)
+    except TypeError, ValueError:
+        return 0

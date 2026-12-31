@@ -9,7 +9,7 @@ A fire that fails holds its watermark, so the same fire stays due. The runner re
 
 The `reason` on the failure's log line and on `dfe_hunt_fire_failures_total` is the ClickHouse error category (`not_found` for a missing table) or the hunt's refusal (`empty_query`, which one refused rule gives as well, `no_customers`, `unknown_customers`). A rule refused for naming `_org_id` is skipped and the rest run: the fire completes, and its execution's `error` names the rule and why. Its windows are gone by the time it is edited, since the hunt's watermark moved on. The failure logs one line when it starts and again when its cause changes. It logs again every `hunts.failure_reminder_seconds` (default 3600, env `DFE_ENGINE_HUNTS_FAILURE_REMINDER_SECONDS`) for as long as it lasts. One INFO line follows when the hunt runs again. A missing table logs at WARN, since the hunt runs once the table exists, and any other cause at ERROR.
 
-`hunts.measure_fire_cost` (default off, env `DFE_ENGINE_HUNTS_MEASURE_FIRE_COST`) runs the detection guard's alert-volume preview after every fire that completes and stores it on the fire's execution row. A preview that fails leaves the estimate empty. It costs one count for each rule that runs by itself, each group of Sigma rules and each table read for different orgs, inside the fire's lease, which is why it is off by default. What the fire found stands for the Sigma rules, and an org a rule is held for isn't counted. Off, a fire records no estimate.
+`hunts.measure_fire_cost` (default off, env `DFE_ENGINE_HUNTS_MEASURE_FIRE_COST`) runs the detection guard's alert-volume preview after every fire that completes and stores it on the fire's execution row. A preview that fails leaves the estimate empty, and the counts stop once together they pass the preview's timeout. It costs one count for each rule that runs by itself, each group of Sigma rules and each table read for different orgs, inside the fire's lease, which is why it is off by default. What the fire found stands for the Sigma rules, and an org a rule is held for isn't counted. Off, a fire records no estimate.
 
 A rule compiled into a hunt writes at most `hunts.max_detections_per_run` detection rows per run (default 1000, env `DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN`), cut to `hunts.max_detections_per_run_ceiling` (default 10000, env `DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN_CEILING`). A rule that matches more writes the cap plus one summary row: nil `matched_uuid`, `_json` of `{"dfe_capped": true, "matched": N, "written": cap, "rule_id": ...}`, and an `_org_id` when every match shares one, else none. The run logs one WARN line with the counts. A Sigma rule in a batch has the cap for each tenant id, and a summary row for each it passes it for.
 
@@ -23,6 +23,7 @@ The table lists the failed-fire and cap metrics.
 | `dfe_hunt_fires_held_total` | `hunt_id` | fires held after a failure |
 | `dfe_hunt_detections_capped_total` | `hunt_id`, `rule_id` | runs that hit the detection cap |
 | `dfe_hunt_detections_dropped_total` | `hunt_id`, `rule_id` | matches the cap left unwritten |
+| `dfe_hunt_alerts_total` | `hunt_id`, `outcome` | tries at an alert, by what the run then shows: `waiting`, `sent` or `failed` |
 
 ## Sigma rules run in batches
 
@@ -66,7 +67,12 @@ A hunt that is behind, as after an outage, reads one interval a fire and fires a
 - Two events of one org with the same `_uuid` are one to a rule that matches both.
 - An event that leaves the source between the read and the write, as a TTL takes it, fails that try. The next doesn't find it, and nothing but the first try's log line says so.
 - A rule that is the only one of its hunt and passes a statement's limit holds the hunt, because no other read shows that the server was well.
-- An alert that fails to send isn't sent again, and a runner that stops between moving the watermark and sending the alert sends none. For a rule that runs by itself, stopping any time after its detections are stored does the same ([#1506](https://github.com/hyperi-io/dfe-engine/issues/1506)). The detections are there.
+- An alert that fails to send is tried again for `hunts.alert_retry_seconds` (a day by default), and a destination can get it twice. Where one doesn't answer, or answers 429 or a 5xx, its other waiting alerts are put off. A hunt's run list shows each alert as `waiting`, `sent` or `failed`, with why and when it is next tried.
+- An alert ends unsent when its hunt is deleted, and for a destination that is disabled or taken off the hunt.
+- A fire that runs again adds its new matches to the message still waiting. That message holds the first ten and counts the rest, and always says when the runner stopped the hunt. The day counts from the first message.
+- A fire that runs again waits at most one lease (300 seconds) for a resend of its alert, then writes its row, so a destination can get that message twice.
+- After a runner is killed, or a write of rules that share a read isn't confirmed, the next try's alert counts every match in the window again.
+- For a rule that runs by itself, a runner killed after its detections are stored and before the run is recorded sends no alert ([#1506](https://github.com/hyperi-io/dfe-engine/issues/1506)). The detections are there.
 - An org added to a hunt is read from the hunt's watermark on, so its earlier events aren't.
 
 ## Late rows: the safe horizon and the overlap

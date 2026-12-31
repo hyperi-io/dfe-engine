@@ -60,6 +60,7 @@ def test_the_whole_instrument_set_is_registered_up_front(manager):
         ("gauge", "hunt_observed_cpu_wait_seconds"),
         ("counter", "hunt_autodisabled_total"),
         ("gauge", "hunt_rules_missed"),
+        ("counter", "hunt_alerts_total"),
     ]
 
 
@@ -243,8 +244,12 @@ def test_a_capped_rule_counts_once_and_adds_what_it_dropped(manager):
                 )
             ],
         ),
+        (
+            lambda m: m.alert_tried("h", outcome="sent"),
+            [Observation("hunt_alerts_total", {"hunt_id": "h", "outcome": "sent"}, "inc", 1)],
+        ),
     ],
-    ids=["enabled-on", "enabled-off", "cycle", "cost", "offset", "shift", "auto-disabled"],
+    ids=["enabled-on", "enabled-off", "cycle", "cost", "offset", "shift", "auto-disabled", "alert"],
 )
 def test_the_smoothing_record_calls_produce_their_observations(manager, call, expected):
     call(HuntRunnerMetrics(manager))

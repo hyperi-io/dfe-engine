@@ -19,8 +19,9 @@ import pytest
 from common.hunt_files import resolved_customers, write_hunt, write_rule
 from scalo.logger import logger
 
+from dfe_engine.hunts import spec_loader
 from dfe_engine.hunts.hunt_spec import HuntStatement
-from dfe_engine.hunts.spec_loader import load_specs
+from dfe_engine.hunts.spec_loader import CheckoutMovingError, hunt_alerts, load_specs
 
 
 def _write(hunt_dir: Path, name: str, body: str) -> None:
@@ -312,3 +313,92 @@ def test_a_hunt_whose_enabled_is_not_a_bool_is_skipped_not_fired(tmp_path: Path)
     _write(tmp_path, "quoted", 'schedule:\n  mode: rate\n  interval: "5m"\nenabled: "false"\n')
     _write(tmp_path, "on", 'schedule:\n  mode: rate\n  interval: "5m"\n')
     assert set(load_specs(tmp_path)) == {"on"}
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        pytest.param(
+            "alerts: {channels: [a]}\nenabled: false\n",
+            {"channels": ["a"]},
+            id="a_disabled_hunt_keeps_its_block",
+        ),
+        pytest.param("cron: x\n", {}, id="no_block"),
+        pytest.param(None, None, id="a_deleted_hunt"),
+    ],
+)
+def test_the_alerts_block_is_read_from_the_hunt_file(tmp_path: Path, body, want):
+    if body is not None:
+        _write(tmp_path, "h", body)
+
+    assert hunt_alerts(tmp_path, "h") == want
+
+
+@pytest.mark.parametrize("body", ["- a\n", "text\n", ""], ids=["a_list", "text", "empty"])
+def test_a_hunt_file_that_is_no_mapping_is_unread_not_a_hunt_with_no_alerts(tmp_path: Path, body):
+    _write(tmp_path, "h", body)
+
+    with pytest.raises(ValueError, match=r"^the file of hunt h is not a mapping$"):
+        hunt_alerts(tmp_path, "h")
+
+
+@pytest.mark.parametrize(
+    ("moves", "last", "want"),
+    [
+        pytest.param(1, "alerts: {channels: [b]}\n", {"channels": ["b"]}, id="it_moved_once"),
+        pytest.param(1, None, None, id="the_hunt_went_with_the_move"),
+        pytest.param(2, "alerts: {channels: [b]}\n", CheckoutMovingError, id="it_keeps_moving"),
+    ],
+)
+def test_the_alerts_block_is_the_checkouts_the_link_ends_on(
+    tmp_path: Path, monkeypatch, moves, last, want
+):
+    checkouts = [tmp_path / f"rev{n}" for n in range(3)]
+    for checkout in checkouts:
+        checkout.mkdir()
+    _write(checkouts[0], "h", "alerts: {channels: [a]}\n")
+    if last is not None:
+        _write(checkouts[1], "h", last)
+    link = tmp_path / "current"
+    link.symlink_to(checkouts[0])
+    read = spec_loader.yaml_load
+    left = checkouts[1 : moves + 1]
+
+    def moving(path: Path):
+        if left:
+            link.unlink()
+            link.symlink_to(left.pop(0))
+        return read(path)
+
+    monkeypatch.setattr(spec_loader, "yaml_load", moving)
+
+    if want is CheckoutMovingError:
+        with pytest.raises(CheckoutMovingError):
+            hunt_alerts(link, "h")
+    else:
+        assert hunt_alerts(link, "h") == want
+
+
+@pytest.mark.parametrize(
+    ("held", "hunts", "deleted"),
+    [
+        pytest.param("README.md", "config/hunts", True, id="git_dropped_the_last_hunts_directory"),
+        pytest.param("", "config/hunts", False, id="an_emptied_checkout"),
+        pytest.param(None, "config/hunts", False, id="no_checkout"),
+        pytest.param("README.md", "moved", False, id="a_directory_outside_the_repo_layout"),
+    ],
+)
+def test_a_missing_hunts_directory_is_a_deleted_hunt_only_in_a_whole_checkout(
+    tmp_path: Path, held, hunts, deleted
+):
+    root = tmp_path / "rev"
+    if held is not None:
+        root.mkdir()
+    if held:
+        (root / held).write_text("held")
+
+    if deleted:
+        assert hunt_alerts(root / hunts, "h") is None
+    else:
+        with pytest.raises(CheckoutMovingError):
+            hunt_alerts(root / hunts, "h")

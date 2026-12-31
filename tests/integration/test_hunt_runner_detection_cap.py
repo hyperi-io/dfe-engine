@@ -142,6 +142,7 @@ def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(
 
     captured: list = []
     notifier = Mock()
+    notifier.compose.return_value = None
     handler_id = logger.add(captured.append, level="WARNING")
     try:
         manager, metrics = _metrics()
@@ -159,7 +160,7 @@ def test_a_rule_over_the_cap_writes_the_cap_and_one_summary_row(
         org,
         {"dfe_capped": True, "matched": matched, "written": _SHIPPED_CAP, "rule_id": rule_id},
     )
-    assert notifier.notify.call_args.args[1:] == (_SHIPPED_CAP + 1, {rule_id: matched})
+    assert notifier.compose.call_args.args[1:3] == (_SHIPPED_CAP + 1, {rule_id: matched})
     # The window is consumed: holding it would re-run the same flood every fire.
     assert coord.get_watermark(hunt) == fire
     assert _run_status(ch_client, dfe_db, hunt, fire) == "completed"

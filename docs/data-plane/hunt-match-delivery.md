@@ -43,14 +43,14 @@ With no trigger the default is `result_count > 0`. Creating a destination with a
 
 ## What the runner sends
 
-After a fire commits its rows and its watermark, the runner checks the hunt's `alerts` block and sends one message through Apprise if a trigger holds. The message has the hunt, the customers and `result_count`, the rows the fire wrote. Under them each rule that matched has a line with its severity, its name and how many records it matched, the most severe first. After 10 rules the rest are counted.
+After a fire commits its rows, the runner checks the hunt's `alerts` block. If a trigger holds, it writes the alert on the fire's run row, moves the watermark and sends one message through Apprise. The message has the hunt, the customers and `result_count`, the rows the fire wrote. Under them each rule that matched has a line with its severity, its name and how many records it matched, the most severe first. After 10 rules the rest are counted.
 
 A hunt can set its own `alerts.title_template` and `alerts.body_template`. They take `{hunt_name}`, `{customer}`, `{result_count}`, `{rule_name}`, `{severity}` (the highest that matched) and `{matches}` (the lines above).
 
 - One message per fire, however many rows it wrote. 10,000 matches in a window is one message.
 - Triggers see `result_count` and nothing else. The runner does not read the matched rows back, so a trigger over a row field such as `severity` never fires.
 - Destinations are read from the secrets backend on every fire, so a change through the API reaches the next fire with no restart.
-- A destination that is down, or a secrets backend that cannot be read, is logged and the fire stands. The rows are already written, and re-running the window would write them twice.
+- A destination that is down, or a secrets backend that cannot be read, is tried again for `hunts.alert_retry_seconds` (a day by default) and the fire stands. [Known limits](../deployment/hunt-runner-reliability.md#known-limits) says when an alert ends unsent.
 - The runner reads each destination by name from the secrets backend its `settings.secrets` names, which has to be the engine's. On `openbao` and `aws` it needs read access to `alert-destinations/*` and nothing of the engine's volume.
 - The `file` directory sits on the engine's volume. On docker the runner mounts `<secrets.path>/alert-destinations` read-only at the same path, and the engine creates that directory at startup so the mount finds it. On Kubernetes no runner pod can mount the engine's volume, so `hunts.alert_destinations_secret` (`DFE_ENGINE_HUNTS_ALERT_DESTINATIONS_SECRET`) names a Secret the engine writes each destination into as well, one key per name. The engine needs `get` and `update` on that one Secret, and the runner mounts it read-only at `<secrets.path>/alert-destinations` with the `file` provider. Every engine startup brings the Secret back into step, so one recreated empty is refilled.
 

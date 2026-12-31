@@ -64,6 +64,7 @@ OBSERVED_MEM_PEAK = "hunt_observed_mem_peak_bytes"
 OBSERVED_CPU_WAIT = "hunt_observed_cpu_wait_seconds"
 AUTODISABLED = "hunt_autodisabled_total"
 RULES_MISSED = "hunt_rules_missed"
+ALERTS = "hunt_alerts_total"
 
 
 class HuntRunnerMetrics:
@@ -218,6 +219,12 @@ class HuntRunnerMetrics:
             RULES_MISSED, "Rules that missed the hunt's last completed fire", ["hunt_id"]
         )
 
+        self._alerts = manager.counter(
+            ALERTS,
+            "Tries at a fire's alert, by what the run then shows (sent, waiting, failed)",
+            ["hunt_id", "outcome"],
+        )
+
     @property
     def enabled(self) -> bool:
         """Whether a backend is wired, so a caller can skip work nothing reads."""
@@ -248,6 +255,12 @@ class HuntRunnerMetrics:
         if self._manager is None:
             return
         self._rules_missed.labels(hunt_id=hunt_id).set(count)
+
+    def alert_tried(self, hunt_id: str, *, outcome: str) -> None:
+        """Record a try at a fire's alert, by what the run then shows."""
+        if self._manager is None:
+            return
+        self._alerts.labels(hunt_id=hunt_id, outcome=outcome).inc()
 
     def overrun(self, hunt_id: str) -> None:
         """Record a fire deferred because the hunt was still running."""
@@ -458,6 +471,7 @@ def _register_unprefixed_groups(manager: Any) -> None:
 
 
 __all__ = [
+    "ALERTS",
     "AUTODISABLED",
     "BACKLOG",
     "CLAIMS",

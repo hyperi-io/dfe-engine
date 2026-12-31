@@ -42,6 +42,7 @@ import signal
 import socket
 import time
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 import clickhouse_connect
@@ -65,7 +66,7 @@ from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.schedule_mode import ScheduleMode, checkout_mode
 from dfe_engine.hunts.schedule_publish import publish_hunt_schedule, spec_sources
 from dfe_engine.hunts.smoothing import PhaseSmoother
-from dfe_engine.hunts.spec_loader import CheckoutMovingError, load_specs
+from dfe_engine.hunts.spec_loader import CheckoutMovingError, hunt_alerts, load_specs
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.schema.plan import LOCK_ID, object_names
 from dfe_engine.secrets import build_secrets
@@ -368,6 +369,8 @@ def run(
         guard=settings.hunts.detection_guard if settings.hunts.measure_fire_cost else None,
         failures=failures,
         max_memory=settings.hunts.max_memory_usage,
+        alert_retry_seconds=settings.hunts.alert_retry_seconds,
+        alerts_of=partial(hunt_alerts, settings.hunts.hunt_dir),
     )
     hunt_dir = settings.hunts.hunt_dir
     sources = spec_sources(settings, db, client=ch)

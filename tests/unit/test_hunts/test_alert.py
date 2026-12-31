@@ -279,60 +279,47 @@ class TestShouldFire:
         assert d._should_fire(1, results) is True
 
 
-# -- AlertDispatcher.evaluate_and_send -----------------------------
+# -- AlertDispatcher.message ----------------------------------------
 
 
-class TestEvaluateAndSend:
-    def test_disabled_config_returns_false(self):
+class TestMessage:
+    @pytest.mark.parametrize(
+        ("channels", "triggers", "enabled"),
+        [
+            pytest.param(["slack://t"], ["result_count > 0"], False, id="disabled"),
+            pytest.param([], ["result_count > 0"], True, id="no_channels"),
+            pytest.param(["slack://t"], [], True, id="no_triggers"),
+        ],
+    )
+    def test_nothing_to_send_writes_no_message(self, channels, triggers, enabled):
         config = AlertConfig(
-            channels=["slack://t"],
-            triggers=[AlertTrigger(when="result_count > 0")],
-            enabled=False,
+            channels=channels,
+            triggers=[AlertTrigger(when=when) for when in triggers],
+            enabled=enabled,
         )
-        d = AlertDispatcher(config)
-        assert d.evaluate_and_send("hunt1", "org_a", "rule1", 5) is False
+        assert AlertDispatcher(config).message("hunt1", "org_a", "rule1", 5) is None
 
-    def test_no_channels_returns_false(self):
-        config = AlertConfig(
-            channels=[],
-            triggers=[AlertTrigger(when="result_count > 0")],
-        )
-        d = AlertDispatcher(config)
-        assert d.evaluate_and_send("hunt1", "org_a", "rule1", 5) is False
-
-    def test_no_triggers_returns_false(self):
-        config = AlertConfig(channels=["slack://t"], triggers=[])
-        d = AlertDispatcher(config)
-        assert d.evaluate_and_send("hunt1", "org_a", "rule1", 5) is False
-
-    @patch.object(AlertDispatcher, "_send", return_value=True)
-    def test_sends_when_trigger_fires(self, mock_send):
+    def test_a_fired_trigger_writes_the_title_and_body(self):
         config = AlertConfig(
             channels=["slack://t"],
             triggers=[AlertTrigger(when="result_count > 0")],
         )
-        d = AlertDispatcher(config)
-        result = d.evaluate_and_send("hunt1", "org_a", "rule1", 5)
-        assert result is True
-        mock_send.assert_called_once()
-        title, body = mock_send.call_args[0]
+        message = AlertDispatcher(config).message("hunt1", "org_a", "rule1", 5)
+        assert message
+        title, body = message
         assert "hunt1" in title
         assert "5" in body
         assert "org_a" in body
 
-    @patch.object(AlertDispatcher, "_send", return_value=True)
-    def test_custom_templates(self, mock_send):
+    def test_custom_templates(self):
         config = AlertConfig(
             channels=["slack://t"],
             triggers=[AlertTrigger(when="result_count > 0")],
             title_template="ALERT: {hunt_name}",
             body_template="{result_count} hits for {customer}",
         )
-        d = AlertDispatcher(config)
-        d.evaluate_and_send("my_hunt", "acme", "r1", 42)
-        title, body = mock_send.call_args[0]
-        assert title == "ALERT: my_hunt"
-        assert body == "42 hits for acme"
+        message = AlertDispatcher(config).message("my_hunt", "acme", "r1", 42)
+        assert message == ("ALERT: my_hunt", "42 hits for acme")
 
 
 # -- AlertDispatcher._send -----------------------------------------

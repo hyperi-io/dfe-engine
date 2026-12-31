@@ -10,6 +10,7 @@ coordinator built over it must be able to insert rows, not only query them.
 """
 
 import json
+from types import SimpleNamespace
 from typing import Any, ClassVar, cast
 
 import pytest
@@ -33,9 +34,17 @@ class _RecordingConnectClient:
 
     def __init__(self) -> None:
         self.inserts: list[tuple[str, list, dict]] = []
+        self.commands: list[tuple[str, Any]] = []
 
     def insert(self, table, data, **kwargs):
         self.inserts.append((table, data, kwargs))
+        return None
+
+    def query(self, _query, *_args, **_kwargs):
+        return SimpleNamespace(result_rows=[])
+
+    def command(self, sql, parameters=None, **_kwargs):
+        self.commands.append((sql, parameters))
         return None
 
 
@@ -78,19 +87,19 @@ def test_the_api_client_can_insert_rows(wrapper_over_recorder):
 def test_a_coordinator_over_the_api_client_queues_a_run(wrapper_over_recorder):
     client, recorder = wrapper_over_recorder
     ChCoordinator(client, database="dfe").request_run("visible_hunt", 1_700_000_000)
-    table, data, kwargs = recorder.inserts[0]
-    assert table == "hunt_run"
-    assert data == [["visible_hunt", 1_700_000_000, "requested", 0]]
-    assert kwargs["column_names"] == ["hunt_id", "fire", "status", "rows_written"]
-    assert kwargs["database"] == "dfe"
+    [(sql, bound)] = recorder.commands
+    assert sql.startswith("INSERT INTO `dfe`.hunt_run ")
+    assert "'requested'" in sql
+    assert (bound["hunt_id"], bound["fire"]) == ("visible_hunt", 1_700_000_000)
 
 
 def test_a_coordinator_over_the_api_client_records_a_completed_run(wrapper_over_recorder):
     client, recorder = wrapper_over_recorder
     ChCoordinator(client, database="dfe").record_run("visible_hunt", 42, 7)
-    table, data, _kwargs = recorder.inserts[0]
-    assert table == "hunt_run"
-    assert data == [["visible_hunt", 42, "completed", 7, "", 0.0, 0, ""]]
+    [(sql, bound)] = recorder.commands
+    assert sql.startswith("INSERT INTO `dfe`.hunt_run ")
+    assert (bound["hunt_id"], bound["fire"]) == ("visible_hunt", 42)
+    assert (bound["status"], bound["rows_written"]) == ("completed", 7)
 
 
 def test_an_insert_carries_the_attribution_tag(wrapper_over_recorder):
