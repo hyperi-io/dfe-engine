@@ -1469,7 +1469,7 @@ def _two_addresses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator
 
     monkeypatch.setattr(socket, "getaddrinfo", both)
     with socket.socket() as taken:
-        taken.bind(("0.0.0.0", 0))  # noqa: S104 - bound so nothing else listens there
+        taken.bind(("", 0))  # every address, so nothing else listens there
         yield f"http://two.invalid:{taken.getsockname()[1]}"
 
 
