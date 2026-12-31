@@ -1698,3 +1698,147 @@ def test_a_feed_the_size_of_sigmahq_is_read_again_without_parsing_it(api, app, p
     assert answers["group"].json()["counts"]["running"] == _SIGMAHQ
     assert len(stopped_by_a_fetch) == _SIGMAHQ
     assert len(take_hunt_entries(gc)()["wef"]) == _SIGMAHQ
+
+
+def _pack_record(app, name: str, *refs: str, orgs: tuple[str, ...] = ("org_a",)) -> None:
+    """Store the install record of a pack that lists *refs*, each a ``kind/name``."""
+    listed = (ref.split("/") for ref in refs)
+    objects = [{"kind": kind, "id": held, "hash": "0" * 64} for kind, held in listed]
+    doc = {"name": name, "version": "1.0.0", "orgs": list(orgs), "objects": objects}
+    app.state.gitcrud.put("packs", name, doc, "test")
+
+
+def _packs_named(api: TestClient, *urls: str) -> dict[str, str | None]:
+    """The pack each row of *urls* names, which its single read gives too."""
+    found: dict[str, str | None] = {}
+    for url in urls:
+        listed = api.get(url)
+        assert listed.status_code == 200, listed.text
+        for row in listed.json()["items"]:
+            single = api.get(f"{url}/{row['name']}")
+            assert single.status_code == 200, single.text
+            assert single.json()["pack"] == row["pack"]
+            found[row["name"]] = row["pack"]
+    return found
+
+
+def _rewrite(api: TestClient, path: str, body: dict) -> str | None:
+    """Replace what is at *path*, and return the pack the answer names."""
+    response = put(api, path, body, etag=api.get(path).headers["ETag"])
+    assert response.status_code == 200, response.text
+    return response.json()["pack"]
+
+
+def _remove(api: TestClient, path: str) -> str | None:
+    """Remove what is at *path*, and return the pack the answer names."""
+    response = api.delete(path, headers={"If-Match": api.get(path).headers["ETag"]})
+    assert response.status_code == 200, response.text
+    return response.json()["pack"]
+
+
+def test_a_feed_and_group_name_the_pack_whose_record_lists_them(api, app):
+    add_feed(api)
+    add_feed(api, "mine")
+    add_group(api)
+    add_group(api, "own", feed="mine")
+    _pack_record(app, "bakery", "feeds/core", "rule_groups/windows")
+
+    named = _packs_named(api, FEEDS, GROUPS)
+
+    assert named == {"core": "bakery", "mine": None, "windows": "bakery", "own": None}
+    group = {"feed": "core", "match": {}, "orgs": ["org_a"]}
+    assert _rewrite(api, f"{FEEDS}/core", feed_body(every="1h")) == "bakery"
+    assert _rewrite(api, f"{GROUPS}/windows", group) == "bakery"
+    assert _rewrite(api, f"{FEEDS}/mine", feed_body(every="1h")) is None
+    assert _rewrite(api, f"{GROUPS}/own", {**group, "feed": "mine"}) is None
+    assert _remove(api, f"{GROUPS}/windows") == "bakery"
+    assert _remove(api, f"{FEEDS}/core") == "bakery"
+    assert _remove(api, f"{GROUPS}/own") is None
+    assert _remove(api, f"{FEEDS}/mine") is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("a: [", id="not_yaml"),
+        pytest.param("name: bakery\n", id="cut_short"),
+    ],
+)
+def test_a_damaged_pack_record_fails_no_feed_or_group_read(api, app, text):
+    add_feed(api)
+    add_feed(api, "mine")
+    add_group(api)
+    _pack_record(app, "bakery", "feeds/core", "rule_groups/windows")
+    _pack_record(app, "dairy", "feeds/mine")
+    app.state.gitcrud.repo.publish({"packs/bakery.yaml": text}, "hand edit")
+
+    named = _packs_named(api, FEEDS, GROUPS)
+
+    assert named == {"core": None, "mine": "dairy", "windows": None}
+
+
+@pytest.mark.parametrize(
+    ("also", "named"),
+    [
+        pytest.param([], None, id="no_packs_read"),
+        pytest.param(["packs:read"], "bakery", id="packs_read"),
+    ],
+)
+def test_a_pack_is_named_only_to_a_caller_who_may_read_packs(api, app, also, named):
+    add_feed(api)
+    add_group(api)
+    _pack_record(app, "bakery", "feeds/core", "rule_groups/windows")
+    may = ["feeds:read", "feeds:write", "rule_groups:read", "rule_groups:write", *also]
+    role = {"name": "curator", "permissions": may, "scoped": False}
+    created = api.post("/api/v1/auth/roles", json=role)
+    assert created.status_code == 201, created.text
+    app.state.group_store.create("curators", roles=["curator"])
+    _, key = app.state.api_key_store.create("curator", groups=["curators"])
+    del api.headers["Authorization"]
+    api.headers["X-API-Key"] = key
+
+    assert _packs_named(api, FEEDS, GROUPS) == {"core": named, "windows": named}
+    group = {"feed": "core", "match": {}, "orgs": ["org_a"]}
+    assert _rewrite(api, f"{FEEDS}/core", feed_body(every="1h")) == named
+    assert _rewrite(api, f"{GROUPS}/windows", group) == named
+    assert _remove(api, f"{GROUPS}/windows") == named
+    assert _remove(api, f"{FEEDS}/core") == named
+
+
+@pytest.mark.parametrize(
+    ("installed_for", "named"),
+    [
+        pytest.param(("org_a",), "bakery", id="their_org"),
+        pytest.param(("org_b",), None, id="another_org"),
+    ],
+)
+def test_an_org_is_told_of_the_packs_installed_for_it(api, app, installed_for, named):
+    add_feed(api)
+    add_group(api, orgs=["org_a", "org_b"])
+    _pack_record(app, "bakery", "rule_groups/windows", orgs=installed_for)
+    _org_admin(api, app, "org_a")
+
+    listed = [pack["name"] for pack in api.get("/api/v1/packs").json()["items"]]
+
+    assert _packs_named(api, GROUPS) == {"windows": named}
+    assert listed == ([named] if named else [])
+
+
+def test_the_pack_records_are_parsed_once_and_not_again_while_unchanged(api, app, parsed):
+    # The engine's own pass reads the records too, on a thread of its own.
+    assert app.state.merged_deploy_converge.close(30)
+    for name in ("core", "mine", "other"):
+        add_feed(api, name)
+        add_group(api, name, feed=name)
+    _pack_record(app, "bakery", "feeds/core", "rule_groups/core")
+    _pack_record(app, "dairy", "feeds/mine", "rule_groups/mine")
+    app.state.gitcrud._derived = DerivedFiles()
+
+    def records_parsed(url: str) -> list[str]:
+        parsed.clear()
+        assert api.get(url).status_code == 200
+        return sorted(Path(name).stem for name in parsed if Path(name).parent.name == "packs")
+
+    assert records_parsed(FEEDS) == ["bakery", "dairy"]
+    for url in (FEEDS, GROUPS, f"{FEEDS}/core", f"{GROUPS}/mine"):
+        assert records_parsed(url) == []

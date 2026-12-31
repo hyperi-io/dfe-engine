@@ -14,7 +14,7 @@ the pack wrote, so an object that no longer matches it was edited by an operator
 import copy
 import hashlib
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Self
@@ -127,7 +127,16 @@ class InstallRecord(BaseModel):
             ResourceNotFoundError: There is none.
             ValueError: Or another of ``STORED_YAML_ERRORS``: it isn't a record of that pack.
         """
-        record = cls.model_validate(crud.get(RECORD_CLASS, name))
+        return cls.parse(name, crud.get(RECORD_CLASS, name))
+
+    @classmethod
+    def parse(cls, name: str, doc: Mapping[str, Any]) -> Self:
+        """Return *doc* as the record of the pack *name*.
+
+        Raises:
+            ValueError: It isn't a record of that pack.
+        """
+        record = cls.model_validate(doc)
         if record.name != name:
             raise ValueError(f"it is the record of {record.name!r}")
         return record
@@ -166,6 +175,26 @@ def scan_records(crud: GitCrud) -> StoredRecords:
             except STORED_YAML_ERRORS:
                 broken[name] = UnreadableRecordError(name)
     return StoredRecords(good, broken)
+
+
+def _record_file(name: str, doc: dict) -> InstallRecord:
+    return InstallRecord.parse(name, doc)
+
+
+def take_records(crud: GitCrud) -> Callable[[], dict[str, InstallRecord]]:
+    """Copy every install record now, and return what gives those that parse, by pack name.
+
+    A parse is kept until the record's bytes change. Call what it returns outside
+    :meth:`GitCrud.reading`, and change none of the records, which every reader shares.
+    """
+    with crud.reading():
+        names = [name for name in crud.list(RECORD_CLASS) if crud.can_name(RECORD_CLASS, name)]
+        held = crud.taken(RECORD_CLASS, names, _record_file)
+
+    def parse() -> dict[str, InstallRecord]:
+        return {name: found for name, found in held().items() if isinstance(found, InstallRecord)}
+
+    return parse
 
 
 def damaged_records(crud: GitCrud) -> list[Path]:

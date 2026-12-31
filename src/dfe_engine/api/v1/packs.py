@@ -268,6 +268,13 @@ class PackObject(BaseModel):
 _PLATFORM = "Null for a caller who doesn't read every org"
 
 
+class PackContent(BaseModel):
+    """One content file of a shipped pack."""
+
+    kind: str = Field(description="Its content directory, such as feeds or console/dashboards")
+    name: str
+
+
 class PackApp(BaseModel):
     """An app a pack needs."""
 
@@ -280,6 +287,13 @@ class PackApp(BaseModel):
 class PackDetail(PackSummary):
     """One pack in full."""
 
+    contents: list[PackContent] | None = Field(
+        default=None,
+        description=(
+            "What the shipped version holds, installed or not. Null once the engine no longer "
+            "ships it or its folder is broken, and for a caller who doesn't read every org"
+        ),
+    )
     needs_dfe: str | None = Field(default=None, description=f"The DFE versions. {_PLATFORM}")
     needs_packs: list[str] | None = Field(default=None, description=_PLATFORM)
     needs_apps: list[PackApp] | None = Field(default=None, description=_PLATFORM)
@@ -426,7 +440,9 @@ def get_pack(
             return detail
         record = stored.good.get(name)
         if detail.version is not None:
-            manifest = load_pack(directory / name).manifest
+            pack = load_pack(directory / name)
+            manifest = pack.manifest
+            detail.contents = [PackContent(kind=i.kind, name=i.name) for i in pack.items]
             values = record.parameters if record is not None else {}
             detail.needs_dfe = manifest.needs.dfe
             detail.needs_packs = list(manifest.needs.packs)

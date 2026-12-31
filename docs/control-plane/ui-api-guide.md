@@ -224,6 +224,8 @@ A raw query needs `raw_query:execute`, which only `admin` holds.
 | `/rule-groups/preview` | POST | The items a group would ask for, writing nothing |
 | `/rule-decisions` | GET | What isn't running as asked, and why |
 
+A feed or group answer's `pack` names the installed pack it came with. It is null for one no pack installed, where the pack's install record can't be read, and where `GET /packs` wouldn't show the caller that pack.
+
 [Rule feeds and rule groups](../data-plane/sigma.md) says how they work.
 
 ### Schemas (`/api/v1/schemas`)

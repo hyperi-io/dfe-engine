@@ -46003,6 +46003,18 @@
           "feed": {
             "$ref": "#/components/schemas/Feed"
           },
+          "pack": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pack",
+            "description": "The installed pack it came with. Null where no record that can be read lists it, and where GET /packs wouldn't show the caller that pack"
+          },
           "dry_run": {
             "type": "boolean",
             "title": "Dry Run",
@@ -52135,6 +52147,26 @@
         "title": "PackChangeResponse",
         "description": "What a change did, or would do."
       },
+      "PackContent": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "Its content directory, such as feeds or console/dashboards"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "title": "PackContent",
+        "description": "One content file of a shipped pack."
+      },
       "PackDetail": {
         "properties": {
           "name": {
@@ -52204,6 +52236,21 @@
             ],
             "title": "Problem",
             "description": "Why the shipped folder or the install record can't be used"
+          },
+          "contents": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PackContent"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contents",
+            "description": "What the shipped version holds, installed or not. Null once the engine no longer ships it or its folder is broken, and for a caller who doesn't read every org"
           },
           "needs_dfe": {
             "anyOf": [
@@ -57473,6 +57520,18 @@
           },
           "group": {
             "$ref": "#/components/schemas/RuleGroup"
+          },
+          "pack": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pack",
+            "description": "The installed pack it came with. Null where no record that can be read lists it, and where GET /packs wouldn't show the caller that pack"
           },
           "counts": {
             "anyOf": [

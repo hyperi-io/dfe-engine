@@ -50,6 +50,7 @@ from dfe_engine.api.feed_writes import (
     visible_groups,
     visible_orgs,
 )
+from dfe_engine.api.pack_owners import PACK_DESCRIPTION, take_pack_owners
 from dfe_engine.api.review import ReviewFields, review_audit_detail
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
@@ -115,6 +116,7 @@ class RuleGroupResponse(ReviewFields):
 
     name: str
     group: RuleGroup
+    pack: str | None = Field(default=None, description=PACK_DESCRIPTION)
     counts: RuleGroupCounts | None = Field(default=None, description="Given on a read alone")
     dry_run: bool = False
 
@@ -175,11 +177,12 @@ def _counted(
     files: FeedFiles,
     entries: HuntEntries,
     decisions: tuple[Decision, ...] | None,
+    pack: str | None,
 ) -> RuleGroupResponse:
     """The group as a read gives it, counted for the orgs it still names."""
     counted = group_counts(files, entries, decisions, group, group.orgs)
     counts = RuleGroupCounts.model_validate(counted)
-    return RuleGroupResponse(name=name, group=group, counts=counts)
+    return RuleGroupResponse(name=name, group=group, pack=pack, counts=counts)
 
 
 @router.get(
@@ -196,10 +199,11 @@ def list_groups(
     orgs = visible_orgs(request, user, _READ)
     with gc.reading():
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
-    found, entries = feed_files(), hunt_files()
+        pack_owners = take_pack_owners(request, user, gc)
+    found, entries, owners = feed_files(), hunt_files(), pack_owners()
     decisions = _decisions_soon(request) if found.groups else None
     rows = [
-        _counted(name, _shown(group, orgs), found, entries, decisions)
+        _counted(name, _shown(group, orgs), found, entries, decisions, owners.get((GROUPS, name)))
         for name, group in sorted(visible_groups(found.groups, orgs).items())
     ]
     return listed_page(rows, query, found, f"{GROUPS}/", orgs=orgs)
@@ -228,12 +232,14 @@ def get_group(
         group = _group(gc, name, orgs)
         etag = doc_etag(gc.get(GROUPS, name))
         feed_files, hunt_files = take_feed_files(gc), take_hunt_entries(gc)
+        pack_owners = take_pack_owners(request, user, gc)
     files, entries = feed_files(), hunt_files()
     if orgs is not None and not orgs & set(group.orgs):
         raise ProblemError(404, f"There is no rule group {name!r}", code="not_found")
     if orgs is None:
         response.headers["ETag"] = f'"{etag}"'
-    return _counted(name, _shown(group, orgs), files, entries, _decisions_soon(request))
+    pack = pack_owners().get((GROUPS, name))
+    return _counted(name, _shown(group, orgs), files, entries, _decisions_soon(request), pack)
 
 
 @router.put(
@@ -286,7 +292,8 @@ def apply_group(
         )
 
     change, outcome = gc.retry_on_conflict(attempt)
-    result = RuleGroupResponse(name=name, group=body, dry_run=dry_run)
+    pack = take_pack_owners(request, user, gc)().get((GROUPS, name))
+    result = RuleGroupResponse(name=name, group=body, pack=pack, dry_run=dry_run)
     response.headers["ETag"] = f'"{doc_etag(doc)}"'
     if outcome is None:
         return result
@@ -336,7 +343,8 @@ def remove_group(
         )
 
     group, outcome = gc.retry_on_conflict(attempt)
-    result = RuleGroupResponse(name=name, group=group, dry_run=dry_run)
+    pack = take_pack_owners(request, user, gc)().get((GROUPS, name))
+    result = RuleGroupResponse(name=name, group=group, pack=pack, dry_run=dry_run)
     if outcome is None:
         return result
     audit_resource_change(user.user_id, "rule_group", name, "deleted", review_audit_detail(outcome))

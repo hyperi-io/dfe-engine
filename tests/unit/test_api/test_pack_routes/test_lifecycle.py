@@ -604,6 +604,7 @@ def test_an_org_admin_sees_its_own_packs_and_changes_none(bench: Bench, app, api
     detail = bench.client.get(f"/api/v1/packs/{TELCO}", headers=held)
     assert detail.status_code == 200, detail.text
     withheld = ("needs_dfe", "needs_packs", "needs_apps", "parameters", "objects", "unfinished")
+    withheld += ("contents",)
     assert [detail.json()[name] for name in withheld] == [None] * len(withheld)
     assert "org_b" not in detail.text
     assert bench.client.get(f"/api/v1/packs/{BAKERY}", headers=held).status_code == 404
@@ -697,6 +698,36 @@ def _catalogue(*names: str) -> list[tuple[str, str, dict[str, Any]]]:
     """Catalogue items as a fetch stores them."""
     said = {"title": "", "body": "wants: x", "path": "a.yaml", "labels": {"level": "high"}}
     return [("catalogue", name, {"id": name.partition("/")[2], **said}) for name in names]
+
+
+def test_an_installed_pack_is_named_on_its_feed_and_group_until_removed(bench: Bench) -> None:
+    bench.app.state.feed_types = {NAME: MadeUpType()}
+    _shipped("feeds/recipes.yaml", **_FEED)(bench)
+    _shipped("rule_groups/ovens.yaml", feed="recipes", match={"level": ["high"]})(bench)
+    offered = bench.get(BAKERY)
+    held = {(item["kind"], item["name"]) for item in offered["contents"]}
+    assert {("feeds", "recipes"), ("rule_groups", "ovens")} <= held
+    assert offered["objects"] == []
+
+    bench.install(BAKERY)
+    own = [
+        ("feeds", "mine", _FEED),
+        ("rule_groups", "mine", {"feed": "mine", "match": {}, "orgs": ["org_a"]}),
+    ]
+    bench.crud.put_many(own, "admin", "cfg: a person's own")
+
+    def named(kind: str) -> dict[str, str | None]:
+        url = f"/api/v1/{kind}"
+        rows = bench.ok(bench.client.get(url, headers=bench.headers))["items"]
+        for row in rows:
+            single = bench.ok(bench.client.get(f"{url}/{row['name']}", headers=bench.headers))
+            assert single["pack"] == row["pack"]
+        return {row["name"]: row["pack"] for row in rows}
+
+    assert named("feeds") == {"recipes": BAKERY, "mine": None}
+    assert named("rule-groups") == {"ovens": BAKERY, "mine": None}
+    bench.ok(bench.act(BAKERY, "remove"))
+    assert (named("feeds"), named("rule-groups")) == ({"mine": None}, {"mine": None})
 
 
 @pytest.mark.parametrize("change", ["update", "remove"])
