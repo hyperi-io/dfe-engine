@@ -84,6 +84,11 @@ def load_fault(exc: Exception) -> str:
     return "its content is not valid"
 
 
+def printable_name(name: str) -> str:
+    """*name* as an answer can send it, with each byte that isn't UTF-8 as an escape."""
+    return name.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+
+
 class UnsafePathError(ValueError):
     """Raised when a bundle payload path would escape the resource's directory."""
 

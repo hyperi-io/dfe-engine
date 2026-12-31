@@ -46003,6 +46003,18 @@
           "feed": {
             "$ref": "#/components/schemas/Feed"
           },
+          "pack": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pack",
+            "description": "The installed pack it came with. Null where no record that can be read lists it, and where GET /packs wouldn't show the caller that pack"
+          },
           "dry_run": {
             "type": "boolean",
             "title": "Dry Run",
@@ -52135,6 +52147,26 @@
         "title": "PackChangeResponse",
         "description": "What a change did, or would do."
       },
+      "PackContent": {
+        "properties": {
+          "kind": {
+            "type": "string",
+            "title": "Kind",
+            "description": "Its content directory, such as feeds or console/dashboards, or helmvars for an app's settings that came with an installed pack"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "title": "PackContent",
+        "description": "One object a pack installed, or would install."
+      },
       "PackDetail": {
         "properties": {
           "name": {
@@ -52204,6 +52236,32 @@
             ],
             "title": "Problem",
             "description": "Why the shipped folder or the install record can't be used"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PackReview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest review opened for the pack and not yet merged, null where there is none. One closed without merging counts until its branch is deleted"
+          },
+          "contents": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PackContent"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contents",
+            "description": "What the pack installed, from its install record, whatever the engine ships now. For a pack not installed, the content its install would bring. Null where the record or the shipped folder can't be read, and for a caller who doesn't read every org"
           },
           "needs_dfe": {
             "anyOf": [
@@ -52519,6 +52577,38 @@
         "title": "PackPlanRequest",
         "description": "The change to plan."
       },
+      "PackReview": {
+        "properties": {
+          "branch": {
+            "type": "string",
+            "title": "Branch",
+            "description": "The review branch"
+          },
+          "change": {
+            "$ref": "#/components/schemas/ChangeName",
+            "description": "What merging it does to the pack"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url",
+            "description": "The review PR. Null in the list, and where the forge gives no open one"
+          }
+        },
+        "type": "object",
+        "required": [
+          "branch",
+          "change"
+        ],
+        "title": "PackReview",
+        "description": "The open review that holds a change of a pack."
+      },
       "PackSummary": {
         "properties": {
           "name": {
@@ -52588,6 +52678,17 @@
             ],
             "title": "Problem",
             "description": "Why the shipped folder or the install record can't be used"
+          },
+          "review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PackReview"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The newest review opened for the pack and not yet merged, null where there is none. One closed without merging counts until its branch is deleted"
           }
         },
         "type": "object",
@@ -57473,6 +57574,18 @@
           },
           "group": {
             "$ref": "#/components/schemas/RuleGroup"
+          },
+          "pack": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pack",
+            "description": "The installed pack it came with. Null where no record that can be read lists it, and where GET /packs wouldn't show the caller that pack"
           },
           "counts": {
             "anyOf": [

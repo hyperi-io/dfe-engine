@@ -55,6 +55,7 @@ from dfe_engine.api.feed_writes import (
     visible_groups,
     visible_orgs,
 )
+from dfe_engine.api.pack_owners import PACK_DESCRIPTION, orgs_told_of_packs, take_pack_owners
 from dfe_engine.api.review import ReviewFields, review_audit_detail
 from dfe_engine.api.task_manager import TaskOperation, accept_task
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -155,6 +156,7 @@ class FeedResponse(ReviewFields):
 
     name: str
     feed: Feed
+    pack: str | None = Field(default=None, description=PACK_DESCRIPTION)
     dry_run: bool = False
     revision: str | None = Field(default=None, description="The upstream revision last fetched")
     problems: list[str] = Field(
@@ -271,11 +273,17 @@ def _feed_response(gc: GitCrud, name: str, feed: Feed, *, dry_run: bool = False)
 
 
 def _response(
-    name: str, feed: Feed, record: FetchRecord | None, *, dry_run: bool = False
+    name: str,
+    feed: Feed,
+    record: FetchRecord | None,
+    *,
+    pack: str | None = None,
+    dry_run: bool = False,
 ) -> FeedResponse:
     return FeedResponse(
         name=name,
         feed=feed,
+        pack=pack,
         dry_run=dry_run,
         revision=record.revision if record is not None else None,
         problems=record.problems if record is not None else [],
@@ -325,12 +333,16 @@ def _with_fetches(request: Request, gc: GitCrud, rows: list[FeedResponse]) -> Br
     responses=NOT_CONFIGURED,
     dependencies=[Depends(require_platform_action(_FEEDS_READ))],
 )
-def list_feeds(request: Request, query: ListParams) -> Listed[FeedResponse]:
+def list_feeds(user: CurrentUser, request: Request, query: ListParams) -> Listed[FeedResponse]:
     """List every feed."""
     gc = deploy_repo(request)
-    found = read_feed_files(gc)
+    told = orgs_told_of_packs(request, user)
+    with gc.reading():
+        feed_files, pack_owners = take_feed_files(gc), take_pack_owners(gc, told)
+    found, owners = feed_files(), pack_owners()
     rows = [
-        _response(name, feed, found.fetched.get(name)) for name, feed in sorted(found.feeds.items())
+        _response(name, feed, found.fetched.get(name), pack=owners.get((FEEDS, name)))
+        for name, feed in sorted(found.feeds.items())
     ]
     page = listed_page(rows, query, found, f"{FEEDS}/")
     heads = _with_fetches(request, gc, page.items)
@@ -351,13 +363,18 @@ def list_feeds(request: Request, query: ListParams) -> Listed[FeedResponse]:
     },
     dependencies=[Depends(require_platform_action(_FEEDS_READ))],
 )
-def get_feed(name: FeedName, request: Request, response: Response) -> FeedResponse:
+def get_feed(
+    name: FeedName, user: CurrentUser, request: Request, response: Response
+) -> FeedResponse:
     """Read one feed. Its ``ETag`` is the ``If-Match`` a change takes."""
     gc = deploy_repo(request)
+    told = orgs_told_of_packs(request, user)
     with gc.reading():
         feed = _feed(gc, name)
         response.headers["ETag"] = f'"{doc_etag(gc.get(FEEDS, name))}"'
         found = _feed_response(gc, name, feed)
+        pack_owners = take_pack_owners(gc, told)
+    found.pack = pack_owners().get((FEEDS, name))
     _with_fetches(request, gc, [found])
     return found
 
@@ -390,29 +407,37 @@ def apply_feed(
     """Create a feed, or replace it."""
     gc = deploy_repo(request)
     doc = body.to_doc()
+    told = orgs_told_of_packs(request, user)
 
-    def attempt() -> tuple[str, WriteOutcome | None]:
-        current, head = doc_at_head(gc, FEEDS, name)
+    def attempt() -> tuple[FeedResponse, str, WriteOutcome | None]:
+        with gc.reading():
+            current, head = doc_at_head(gc, FEEDS, name)
+            result = _feed_response(gc, name, body, dry_run=dry_run)
+            pack_owners = take_pack_owners(gc, told)
+        result.pack = pack_owners().get((FEEDS, name))
         preconditions.check(doc_etag(current))
         refuse_unknown_type(request, body.type)
         if current is None and name.casefold() in {held.casefold() for held in gc.list(FEEDS)}:
             raise ProblemError(409, f"A feed already has the name {name!r}", code="name_taken")
         check_reach(body, request.app.state.settings)
         if dry_run or doc == current:
-            return "", None
-        return "updated" if current else "created", commit(
-            request,
-            user,
-            role=_FEEDS_WRITE,
-            scope=name,
-            summary="set the feed" if current else "add the feed",
-            writes=[(FEEDS, name, doc)],
-            head=head,
-            create_only=current is None,
+            return result, "", None
+        return (
+            result,
+            "updated" if current else "created",
+            commit(
+                request,
+                user,
+                role=_FEEDS_WRITE,
+                scope=name,
+                summary="set the feed" if current else "add the feed",
+                writes=[(FEEDS, name, doc)],
+                head=head,
+                create_only=current is None,
+            ),
         )
 
-    change, outcome = gc.retry_on_conflict(attempt)
-    result = _feed_response(gc, name, body, dry_run=dry_run)
+    result, change, outcome = gc.retry_on_conflict(attempt)
     response.headers["ETag"] = f'"{doc_etag(doc)}"'
     if outcome is None:
         return result
@@ -443,6 +468,7 @@ def remove_feed(
 ) -> FeedResponse:
     """Remove a feed with its items and choices. Its rules go on the engine's next pass."""
     gc = deploy_repo(request)
+    told = orgs_told_of_packs(request, user)
 
     def attempt() -> tuple[FeedResponse, WriteOutcome | None]:
         with gc.reading():
@@ -451,6 +477,8 @@ def remove_feed(
             files = read_feed_files(gc)
             going = feed_files(gc, name)
             result = _feed_response(gc, name, feed, dry_run=dry_run)
+            pack_owners = take_pack_owners(gc, told)
+        result.pack = pack_owners().get((FEEDS, name))
         preconditions.check(doc_etag(current))
         broken = [error.path for error in files.broken if error.path.startswith(f"{GROUPS}/")]
         if broken:

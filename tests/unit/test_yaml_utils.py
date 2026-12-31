@@ -347,6 +347,8 @@ def test_a_fault_names_the_key_or_line_and_no_value(content, fault):
         pytest.param("a: !SECRET x\n", "ConstructorError|line 1", id="unknown_tag"),
         pytest.param("a: !!int SECRET\n", "hunt.yaml: ValueError", id="not_a_number"),
         pytest.param("a: !!bool SECRET\n", "hunt.yaml: a value", id="not_a_bool"),
+        pytest.param("a: !!omap [{SECRET: 1}, {SECRET: 2}]\n", "hunt.yaml: a value", id="omap"),
+        pytest.param("a: 9999-12-31T23:59:59.9999999Z\n", "hunt.yaml: a value", id="past_9999"),
         pytest.param("a: SECRET\x07\n", "", id="control_character"),
     ],
 )
@@ -813,16 +815,26 @@ class TestYamlLoadScoped:
 
     def test_a_file_is_parsed_once_a_scope_and_again_after_it(self, tmp_path, monkeypatch):
         path = tmp_path / "a.yaml"
-        path.write_text("k: v\n", encoding="utf-8")
+        path.write_text("k: [v]\n", encoding="utf-8")
         parsed = _count_parses(monkeypatch)
 
         with yaml_parse_scope():
             with yaml_parse_scope():
-                assert yaml_load_scoped(path) == {"k": "v"}
-            assert yaml_load_scoped(path) == {"k": "v"}
-        assert yaml_load_scoped(path) == {"k": "v"}
+                assert yaml_load_scoped(path) == {"k": ["v"]}
+            assert yaml_load_scoped(path) == {"k": ["v"]}
+        assert yaml_load_scoped(path) == {"k": ["v"]}
 
         assert parsed == [str(path)] * 2
+
+    def test_plain_yaml_is_left_to_the_fast_parser(self, tmp_path, monkeypatch):
+        path = tmp_path / "a.yaml"
+        path.write_text("k: v\n", encoding="utf-8")
+        parsed = _count_parses(monkeypatch)
+
+        with yaml_parse_scope():
+            assert yaml_load_scoped(path) == {"k": "v"}
+
+        assert parsed == []
 
     def test_a_file_rewritten_inside_a_scope_is_read_again(self, tmp_path):
         path = tmp_path / "a.yaml"
@@ -854,8 +866,8 @@ class TestYamlLoadScoped:
             assert yaml_load_scoped(path) == {"k": "one"}
             assert parsed == ["<string>"], "the read-back that guards the write, and no other"
 
-            path.write_text("k: two\n", encoding="utf-8")
-            assert yaml_load_scoped(path) == {"k": "two"}
+            path.write_text("k: [two]\n", encoding="utf-8")
+            assert yaml_load_scoped(path) == {"k": ["two"]}
 
         assert parsed == ["<string>", str(path)]
 

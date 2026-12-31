@@ -432,7 +432,7 @@ class Planner:
         overlays = self._apps.overlays(needed)
         if needed and not self._apps.pins_known:
             draft.warnings.append(
-                "this DFE doesn't say which charts it pins, so whether it can deploy the apps "
+                "This DFE doesn't say which charts it pins, so whether it can deploy the apps "
                 "the pack needs wasn't checked"
             )
         items = pack.filled(given, orgs=orgs, database=self._database)
@@ -704,7 +704,7 @@ class Planner:
         try:
             order = RuleOrder.model_validate(self._view.find(SETTINGS_CLASS, ORDER_SETTING) or {})
         except STORED_YAML_ERRORS:
-            draft.warnings.append("the receiver's rule order can't be read, so it stays as it is")
+            draft.warnings.append("The receiver's rule order can't be read, so it stays as it is")
             return
         after = reordered(order, made, deleted)
         if after == order:
@@ -721,7 +721,9 @@ class Planner:
         """Plan the dashboards and saved searches, which go to the console after the commit."""
         shown = [item for item in items if item.kind in CONSOLE_KINDS]
         if shown and not self._has_console:
-            draft.warnings.append("this DFE has no console, so nothing shows the dashboards")
+            draft.warnings.append(
+                "Nothing shows the pack's dashboards: the dashboard service isn't deployed"
+            )
         there = {_key((_SOURCES, name)) for name in self._console_sources()} if shown else set()
         mine = installed.hashes if installed is not None else {}
         deleted = self._deleted_sources(installed) - {_key(ref) for ref in draft.deletions}
@@ -861,7 +863,7 @@ class Planner:
             running = Version(Version(self._stack or "").base_version)
         except InvalidVersion:
             draft.warnings.append(
-                f"the pack needs DFE {needs.dfe}, and the running version isn't known, "
+                f"The pack needs DFE {needs.dfe}, and the running version isn't known, "
                 "so that wasn't checked"
             )
             return

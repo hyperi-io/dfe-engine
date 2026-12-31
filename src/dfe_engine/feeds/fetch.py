@@ -74,7 +74,7 @@ from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud
 from dfe_engine.gitcrud.forge import ForgeError, ForgeProvider, PullRequest, ReviewRecords
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_slug
-from dfe_engine.gitops.branch_history import BranchHeads, TrackedHistory
+from dfe_engine.gitops.branch_history import BranchHeads
 from dfe_engine.gitops.repo import ReviewBranchFile
 from dfe_engine.outbound_tls import OutboundTls
 from dfe_engine.settings import DFESettings
@@ -301,34 +301,17 @@ def _waiting_reviews(crud: GitCrud, name: str, heads: BranchHeads) -> list[list[
     if not changed:
         return []
     with crud.repo.history(heads) as history:
-        waiting = [
-            files
-            for files in changed.values()
-            if not _taken_before(history, heads, directory, files)
-        ]
+
+        def taken(files: list[ReviewBranchFile]) -> bool:
+            branch, base = files[0].branch, files[0].base
+            return history.has_taken(
+                heads.refs[f"refs/heads/{branch}".encode()],
+                None if base is None else base.encode(),
+                [f"{directory}/{file.name}" for file in files],
+            )
+
+        waiting = [files for files in changed.values() if not taken(files)]
     return sorted(waiting, key=lambda files: (files[0].committed_at, files[0].branch), reverse=True)
-
-
-def _taken_before(
-    history: TrackedHistory, heads: BranchHeads, directory: str, files: list[ReviewBranchFile]
-) -> bool:
-    """Whether main has held what a branch changes, as after a squash merge and a later edit."""
-    head = heads.refs[f"refs/heads/{files[0].branch}".encode()]
-    held = {path: history.blob(head, path) for path in (f"{directory}/{f.name}" for f in files)}
-    base = None if files[0].base is None else files[0].base.encode()
-
-    def took(commit: bytes, path: str, blob: bytes | None) -> bool:
-        if history.blob(commit, path) != blob:
-            return False
-        # A line cut before the file was added lacks it too, having removed nothing.
-        return blob is not None or any(
-            history.blob(parent, path) is not None for parent in history.parents(commit)
-        )
-
-    return any(
-        all(took(commit, path, blob) for path, blob in held.items())
-        for commit in history.since(base)
-    )
 
 
 def _holds(

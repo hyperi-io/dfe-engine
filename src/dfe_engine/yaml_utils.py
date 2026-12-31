@@ -149,7 +149,9 @@ def _safe_load(text: str, name: str) -> Any:
     except ValueError as exc:
         exc.args = (f"{name}: {type(exc).__name__}, a value in it can't be built",)
         raise exc from None
-    except LookupError:  # ruamel looks up a tagged bool's word and an int's first digit
+    except YAMLError, TypeError:
+        raise
+    except Exception:  # ruamel lets through whatever building a value raises
         raise ValueError(f"{name}: a value in it can't be built") from None
     # ruamel keeps a %YAML directive's version for every later load of the same loader.
     if "%YAML" not in text:
@@ -412,7 +414,7 @@ def yaml_load_scoped(source: str | Path) -> Any:
     raw = path.read_bytes()
     if raw in parses:
         return copy.deepcopy(parses[raw])
-    data = yaml_load_bytes(raw, str(path))
+    data = yaml_load_stored(raw, str(path))
     parses[raw] = copy.deepcopy(data)
     return data
 
