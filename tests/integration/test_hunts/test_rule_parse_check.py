@@ -24,6 +24,7 @@ from dfe_engine.hunts import rule_creation_service
 from dfe_engine.hunts.hunt_output import matching_rows
 from dfe_engine.hunts.rule_creation_service import RuleCreationService, unknown_field_error
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
+from dfe_engine.hunts.where_text import WhereText
 from dfe_engine.sampling.clickhouse_reader import filter_predicate
 from tests.support.caller_conditions import ACCEPTED, STATEMENT_WORDS
 
@@ -248,7 +249,7 @@ def test_no_mistake_a_full_plan_sees_gets_past_the_rule_check(ch_client, indexed
     missed = {
         condition: pair
         for condition, pair in codes.items()
-        if pair[0] != pair[1] and service._pattern_error(condition) is None
+        if pair[0] != pair[1] and service._pattern_error(WhereText(condition)) is None
     }
 
     assert missed == {}

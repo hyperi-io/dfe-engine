@@ -434,9 +434,9 @@ _OPENING = frozenset({TokenType.L_PAREN, TokenType.L_BRACKET, TokenType.L_BRACE}
 _CLOSING = frozenset({TokenType.R_PAREN, TokenType.R_BRACKET, TokenType.R_BRACE})
 
 
-def _match_patterns(where_clause: str) -> list[str]:
-    """The string literals *where_clause* gives ``match()`` and ``REGEXP``, as written."""
-    tokens = WhereText(where_clause).tokens("A rule's condition")
+def _match_patterns(where: WhereText) -> list[str]:
+    """The string literals *where* gives ``match()`` and ``REGEXP``, as written."""
+    tokens = where.tokens("A rule's condition")
     patterns = []
     for index, token in enumerate(tokens):
         at = None
@@ -460,7 +460,7 @@ def _match_patterns(where_clause: str) -> list[str]:
         # A concatenated pattern is only part of what ClickHouse compiles.
         if at + 1 < len(tokens) and tokens[at + 1].token_type is TokenType.DPIPE:
             continue
-        literal = where_clause[tokens[at].start : tokens[at].end + 1]
+        literal = where.text[tokens[at].start : tokens[at].end + 1]
         if _ONE_STRING.fullmatch(literal):
             patterns.append(literal)
     return patterns
@@ -875,10 +875,11 @@ class RuleCreationService:
         """
         if not where_clause.strip():
             return [SqlValidationError(message="Rule has empty detection logic (WHERE clause).")]
-        errors = self.condition_errors(where_clause)
+        where = WhereText(where_clause)
+        errors = self.condition_errors(where)
         if errors:
             return errors
-        pattern_error = self._pattern_error(where_clause)
+        pattern_error = self._pattern_error(where)
         if pattern_error is not None:
             return [pattern_error]
         if not source_db or not source_table:
@@ -1304,7 +1305,7 @@ class RuleCreationService:
             if escape is not None:
                 errors.append(SqlValidationError(message=escape, suggestion=_ESCAPE_FIX))
             if not errors and ask_clickhouse:
-                pattern_error = self._pattern_error(parsed.where_clause)
+                pattern_error = self._pattern_error(where)
                 if pattern_error is not None:
                     errors.append(pattern_error)
             if not errors and plan and ask_clickhouse:
@@ -1319,7 +1320,7 @@ class RuleCreationService:
 
         return errors
 
-    def _pattern_error(self, where_clause: str) -> SqlValidationError | None:
+    def _pattern_error(self, where: WhereText) -> SqlValidationError | None:
         """ClickHouse's refusal of a ``match()`` pattern in the condition, or None.
 
         The plan ``_plan_error`` asks for compiles no such pattern, so each is compiled
@@ -1329,7 +1330,7 @@ class RuleCreationService:
         client = self._query_client()
         if client is None:
             return None
-        for pattern in _match_patterns(where_clause):
+        for pattern in _match_patterns(where):
             try:
                 client.command(f"SELECT match('', {pattern})")
             except Exception as exc:
