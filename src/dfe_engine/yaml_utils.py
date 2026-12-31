@@ -285,19 +285,21 @@ def _libyaml_load(text: str) -> Any:
     documents: list[Any] = []
     # Each open collection's items, a mapping's as key, value, key, value.
     nested: list[list[Any]] = [documents]
+    flow_depth = 0
     for event in yaml.parse(text, Loader=yaml.CSafeLoader):
         if isinstance(event, yaml.ScalarEvent):
             nested[-1].append(_scalar(event))
         elif isinstance(event, yaml.CollectionStartEvent):
             if event.anchor or event.tag or len(nested) > _MOST_NESTED:
                 raise _NeedsRuamelError
-            flow = event.flow_style
+            flow_depth += event.flow_style  # what a flow collection holds is flow too
             nested.append([])
         elif isinstance(event, yaml.CollectionEndEvent):
             items = nested.pop()
-            if flow and items:  # flow context is where the two scanners part
-                raise _NeedsRuamelError
-            flow = False
+            if flow_depth:
+                if items:  # flow context is where the two scanners part
+                    raise _NeedsRuamelError
+                flow_depth -= 1
             if isinstance(event, yaml.SequenceEndEvent):
                 nested[-1].append(items)
                 continue
