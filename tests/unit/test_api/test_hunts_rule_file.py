@@ -24,6 +24,7 @@ from dfe_engine.api.v1 import hunts
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.hunts.hunt_config_registry import UNREAD_HUNT, HuntConfigRegistry
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.hunts.run_status import RunStatus
@@ -255,3 +256,29 @@ def test_under_gitops_the_hunt_checks_the_deploy_repos_rules(
 
     assert resp.status_code == 201, resp.text
     assert _missing_warnings(audit_events) == []
+
+
+@pytest.mark.parametrize(
+    "stored", ["rules: [", "- certutil", "a: &a [*a]"], ids=["not yaml", "a list", "a loop"]
+)
+def test_one_hunt_that_does_not_read_leaves_the_rest_listed(
+    client, admin_headers, tmp_path, stored
+):
+    crud = GitCrud(GitopsRepo(local_path=str(tmp_path / "deploy"), push=False))
+    registry = HuntConfigRegistry(
+        deploy_repo=DeployRepoStore(crud, "hunts", environment="dev", mode="team")
+    )
+    _registries.pop("hunt_configs").close()
+    _registries["hunt_configs"] = registry
+    registry.save("windows_hunt", {**_HUNT, "rules": []})
+    broken_file = crud.repo_path / "config" / "hunts" / "broken.yaml"
+    broken_file.write_text(stored, encoding="utf-8")
+
+    resp = client.get("/api/v1/hunts", headers=admin_headers)
+    status = client.get("/api/v1/hunts/status", headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    broken, read = resp.json()["items"]
+    assert (broken["name"], broken["error"]) == ("broken", UNREAD_HUNT)
+    assert (read["name"], read["error"]) == ("windows_hunt", "")
+    assert status.json()["hunt_count"] == 2

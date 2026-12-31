@@ -34,4 +34,4 @@ The catalogue routes are listed in [source-registry.md](source-registry.md). `ta
 
 With the `edge_integration_linux` intake, `linux-endpoint` matches on what an audit or Sysmon record holds. It then takes them from hyperi-agent, rsyslog, Filebeat, Auditbeat, Elastic Agent, Fluent Bit and an OpenTelemetry `filelog` receiver too. A create that names no intake includes it. Point the shipper at auditd's or Sysmon's own file, because a line of `/var/log/syslog` or `/var/log/messages` isn't matched. A line of Sysmon's own file starts with a syslog header, so have Fluent Bit or the `filelog` receiver parse it and send the event from `<Event` on. Filebeat, Elastic Agent and hyperi-agent name the file, so they need nothing.
 
-For Windows and macOS, no entry reads the OpenTelemetry `windowseventlog` receiver, Fluent Bit's `winevtlog`, NXLog, or raw `log stream` and `eslogger` output.
+On Windows, an entry that lists the `windows_event` intake reads Fluent Bit's `winevtlog`, the OpenTelemetry `windowseventlog` receiver and NXLog. No entry reads raw `log stream` or `eslogger` output from macOS.

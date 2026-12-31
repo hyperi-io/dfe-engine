@@ -996,7 +996,8 @@ def _hunt_row_to_summary(
         auto_disabled_at=run.auto_disabled_at,
         auto_disabled_reason=run.auto_disabled_reason,
         missing_rules=missing,
-        error=_unreadable_rule_error(
+        error=row.get("error")
+        or _unreadable_rule_error(
             missing, names, rules, has_org_lists=bool(row.get("has_org_lists"))
         )
         or run.error,
@@ -1090,6 +1091,7 @@ def list_hunts(
     (rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is
     derived, not stored. A hunt naming a rule with no stored rule file carries
     ``missing_rules``, and an ``error`` where the runner can't fire it without the rule.
+    One whose file doesn't read is listed by its name, with an ``error``.
     """
     raw = registry.list_hunts()
     if rule is not None:
