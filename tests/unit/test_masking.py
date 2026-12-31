@@ -211,6 +211,10 @@ class TestCredentialName:
             ("api_token", ""),
             ("client_secret", ""),
             ("session_token", ""),
+            ("channels", "alerts"),
+            ("channels[0]", "alerts"),
+            ("alerts.channels[0][1]", ""),
+            ("DFE_ENGINE_HUNTS_ALERT_CHANNELS", ""),
         ],
     )
     def test_a_credential_in_any_spelling_is_one(self, name, parent):
@@ -248,6 +252,10 @@ class TestCredentialName:
             ("password_env", "connections"),
             ("api_token_env", "groups"),
             ("ch_password_env", ""),
+            ("destinations", "alerts"),
+            ("enabled", "alerts"),
+            ("channels", ""),
+            ("channels", "kafka"),
         ],
     )
     def test_a_setting_that_holds_a_credential_word_is_not(self, name, parent):

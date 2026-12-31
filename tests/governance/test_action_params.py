@@ -208,6 +208,11 @@ class TestInvokeWithParams:
         with pytest.raises(InvalidParamsError):
             store.invoke("receiver-surge", "op", params={"level": "11x"})
 
+    def test_a_refused_value_of_a_plain_param_names_what_is_allowed(self, store):
+        store.save(_surge_action(), actor="admin")
+        with pytest.raises(InvalidParamsError, match=r"2x.*max"):
+            store.invoke("receiver-surge", "op", params={"level": "11x"})
+
     def test_out_of_bounds_rejected(self, store):
         action = _surge_action(
             params={"ceiling": {"type": "int", "min": 1, "max": 50}},
