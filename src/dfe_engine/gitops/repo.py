@@ -1792,8 +1792,8 @@ class GitopsRepo:
 
     def _has_staged(self) -> bool:
         """Whether the index differs from HEAD."""
-        staged = porcelain.status(str(self._path)).staged
-        return bool(staged["add"] or staged["modify"] or staged["delete"])
+        # porcelain.status would also stat every file in the tree, under both locks.
+        return any(porcelain.get_tree_changes(str(self._path)).values())
 
     def _discard_staged(self, written: Iterable[str]) -> None:
         """Put the tree and index back on HEAD, dropping what a write or a batch wrote.
