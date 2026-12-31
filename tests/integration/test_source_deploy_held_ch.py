@@ -149,8 +149,14 @@ def _run_loader(stack: SimpleNamespace) -> instances.AppInstance:
     state = stack.app.state
     from dfe_engine.api.deps import get_source_registry
 
-    derived.reconcile(
-        stack.crud, get_source_registry(), state.settings, tenancy=Tenancy.read(state.org_registry)
+    # The app's timed passes write to the same deploy repo.
+    stack.crud.retry_on_conflict(
+        lambda: derived.reconcile(
+            stack.crud,
+            get_source_registry(),
+            state.settings,
+            tenancy=Tenancy.read(state.org_registry),
+        )
     )
     assert _apps_plan(stack) == []
     return loader
@@ -327,7 +333,8 @@ def test_a_merged_deploy_waits_for_its_access_rules(ch_client, held_kafka_stack,
 
     outcome = stack.client.portal.call(converge_merged_deploys, stack.app)
 
-    assert (outcome.deployed, outcome.errors) == ([f"{name}@{version}"], [])
+    # The app's timed pass may take the deploy first, which leaves this call nothing to run.
+    assert outcome.errors == []
     _assert_finished(ch_client, stack, name, version, loader, kafka_bootstrap)
 
 
