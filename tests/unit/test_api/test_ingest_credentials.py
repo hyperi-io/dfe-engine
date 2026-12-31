@@ -4101,8 +4101,8 @@ class TestARelayCredential:
         reads = {
             "/api/v1/gitops/log": False,
             "/api/v1/apps/dfe-fetcher/main/history": False,
-            f"{classes}/actions/resources/broken/vars": True,
         }
+        unloadable = f"{classes}/actions/resources/broken/vars"
         for name in changes:
             reads[f"/api/v1/governance/actions/{name}"] = True
             reads[f"{classes}/actions/resources/{name}/vars"] = True
@@ -4113,6 +4113,12 @@ class TestARelayCredential:
             assert ("north" in shown.text) is operator_sees, (url, shown.text)
             assert "north" not in resp.text, (url, resp.text)
             assert "signed_files" not in resp.text, (url, resp.text)
+        for caller in (client, engineer):
+            headers = admin_headers if caller is client else None
+            resp = caller.get(unloadable, headers=headers)
+            assert resp.status_code == 409, resp.text
+            assert "north" not in resp.text, resp.text
+            assert "signed_files" not in resp.text, resp.text
 
     @pytest.mark.parametrize(
         ("overlay", "path", "value", "removable"),
