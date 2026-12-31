@@ -17,7 +17,7 @@ POST /api/v1/packs/{name}/remove   -> Remove it, leaving its tables
 
 import contextlib
 import functools
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -47,6 +47,7 @@ from dfe_engine.api.middleware.console_reads import (
 from dfe_engine.api.pack_content import HUNTS, SOURCES, pack_content, results_tables
 from dfe_engine.api.review import (
     ReviewFields,
+    open_review_url,
     review_audit_detail,
     set_review_headers,
 )
@@ -66,8 +67,14 @@ from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.clickhouse.clickhouse_manager import console_read
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import ConcurrencyConflictError, GitCrud, ResourceExistsError
+from dfe_engine.gitcrud.engine import (
+    ConcurrencyConflictError,
+    GitCrud,
+    ResourceExistsError,
+    printable_name,
+)
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
+from dfe_engine.gitops.branch_history import BranchHeads
 from dfe_engine.governance.ch.models import org_user_name
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.ingest.store import ORDER_SETTING, SETTINGS_CLASS
@@ -97,6 +104,7 @@ from dfe_engine.packs.record import (
     scan_records,
     shared_objects,
 )
+from dfe_engine.packs.reviews import ChangeName, open_reviews
 from dfe_engine.source.deployment import SourceDeploymentStore
 from dfe_engine.source.models import Source
 from dfe_engine.source.registry import SourceNotFoundError, SourceUnreadableError
@@ -106,8 +114,6 @@ router = APIRouter(prefix="/packs", tags=["Packs"], dependencies=[WRITE_TURN])
 
 _READ = scopes_dict["packs_read"]
 _WRITE = scopes_dict["packs_write"]
-
-type ChangeName = Literal["install", "update", "remove"]
 
 
 def shipped_packs_directory() -> Path:
@@ -216,6 +222,17 @@ class PackChangeResponse(ReviewFields):
     )
 
 
+class PackReview(BaseModel):
+    """The open review that holds a change of a pack."""
+
+    branch: str = Field(description="The review branch")
+    change: ChangeName = Field(description="What merging it does to the pack")
+    url: str | None = Field(
+        default=None,
+        description="The review PR. Null in the list, and where the forge gives no open one",
+    )
+
+
 class PackSummary(BaseModel):
     """One pack, shipped or installed."""
 
@@ -232,6 +249,13 @@ class PackSummary(BaseModel):
     problem: str | None = Field(
         default=None,
         description="Why the shipped folder or the install record can't be used",
+    )
+    review: PackReview | None = Field(
+        default=None,
+        description=(
+            "The newest review opened for the pack and not yet merged, null where there is none. "
+            "One closed without merging counts until its branch is deleted"
+        ),
     )
 
 
@@ -268,6 +292,18 @@ class PackObject(BaseModel):
 _PLATFORM = "Null for a caller who doesn't read every org"
 
 
+class PackContent(BaseModel):
+    """One object a pack installed, or would install."""
+
+    kind: str = Field(
+        description=(
+            "Its content directory, such as feeds or console/dashboards, or helmvars for an "
+            "app's settings that came with an installed pack"
+        )
+    )
+    name: str
+
+
 class PackApp(BaseModel):
     """An app a pack needs."""
 
@@ -280,6 +316,15 @@ class PackApp(BaseModel):
 class PackDetail(PackSummary):
     """One pack in full."""
 
+    contents: list[PackContent] | None = Field(
+        default=None,
+        description=(
+            "What the pack installed, from its install record, whatever the engine ships now. "
+            "For a pack not installed, the content its install would bring. Null where the "
+            "record or the shipped folder can't be read, and for a caller who doesn't read "
+            "every org"
+        ),
+    )
     needs_dfe: str | None = Field(default=None, description=f"The DFE versions. {_PLATFORM}")
     needs_packs: list[str] | None = Field(default=None, description=_PLATFORM)
     needs_apps: list[PackApp] | None = Field(default=None, description=_PLATFORM)
@@ -378,7 +423,8 @@ def _visible(
         mine = [org for org in record.orgs if everything or org in held] if record else []
         if not everything and not mine:
             continue
-        summary = _summary(directory, name, record).model_copy(update={"orgs": mine})
+        shown_as = {"name": printable_name(name), "orgs": mine}
+        summary = _summary(directory, name, record).model_copy(update=shown_as)
         if name in stored.broken:
             summary.problem = str(stored.broken[name])
         shown.append(summary)
@@ -387,6 +433,32 @@ def _visible(
         for problem in stored.broken.values():
             logger.warning("install record left out of a listing", error=str(problem))
     return shown
+
+
+def _listed_refs(request: Request) -> dict[bytes, bytes] | None:
+    """Return what the deploy repo's remote lists. Call it before entering ``_repo_read``."""
+    gc = getattr(request.app.state, "gitcrud", None)
+    return gc.repo.listed_refs() if gc is not None else None
+
+
+def _branch_heads(request: Request, listed: Mapping[bytes, bytes] | None) -> BranchHeads | None:
+    """Return the *listed* branches beside main as held now, None where there is no deploy repo."""
+    gc = getattr(request.app.state, "gitcrud", None)
+    return gc.repo.heads_among(listed) if gc is not None else None
+
+
+def _add_reviews(request: Request, packs: Sequence[PackSummary], heads: BranchHeads | None) -> None:
+    """Give each pack its open review among *heads*."""
+    if heads is None or not packs:
+        return
+    try:
+        waiting = open_reviews(_gitcrud(request), heads, {pack.name for pack in packs})
+    except Exception as exc:  # whatever a missing or damaged Git object raises, the packs are read
+        logger.warning("pack reviews unreadable", error=type(exc).__name__, reason=str(exc))
+        return
+    for pack in packs:
+        if (found := waiting.get(pack.name)) is not None:
+            pack.review = PackReview(branch=found.branch, change=found.change)
 
 
 @router.get(
@@ -399,7 +471,12 @@ def list_packs(
 
     A caller held to its orgs sees the packs installed for them, and nothing else.
     """
-    return paginate(_visible(request, user, directory, _stored(request)), query)
+    listed = _listed_refs(request)
+    with _repo_read(request):
+        stored, heads = _stored(request), _branch_heads(request, listed)
+    shown = _visible(request, user, directory, stored)
+    _add_reviews(request, shown, heads)
+    return paginate(shown, query)
 
 
 @router.get(
@@ -416,17 +493,20 @@ def get_pack(
 
     A pack not installed for any org the caller holds answers 404, as one that isn't there.
     """
+    listed = _listed_refs(request)
     with _repo_read(request):
-        stored = _stored(request)
+        stored, heads = _stored(request), _branch_heads(request, listed)
         found = _visible(request, user, directory, stored, only=name)
         if not found:
             raise ProblemError(404, f"Pack {name!r} not found", code="not_found")
         detail = PackDetail(**found[0].model_dump())
-        if not reads_every_org(request, user, _READ):
-            return detail
+        everything = reads_every_org(request, user, _READ)
         record = stored.good.get(name)
-        if detail.version is not None:
-            manifest = load_pack(directory / name).manifest
+        if everything and detail.version is not None:
+            pack = load_pack(directory / name)
+            manifest = pack.manifest
+            if name not in stored.broken:
+                detail.contents = [PackContent(kind=i.kind, name=i.name) for i in pack.items]
             values = record.parameters if record is not None else {}
             detail.needs_dfe = manifest.needs.dfe
             detail.needs_packs = list(manifest.needs.packs)
@@ -435,8 +515,15 @@ def get_pack(
                 PackParameter(name=key, value=values.get(key), **parameter.model_dump())
                 for key, parameter in manifest.parameters.items()
             ]
-        detail.objects = _object_states(request, record) if record is not None else []
-    detail.unfinished = getattr(request.app.state, "packs_unfinished", None)
+        if everything:
+            detail.objects = _object_states(request, record) if record is not None else []
+        if everything and record is not None:
+            detail.contents = [PackContent(kind=kind, name=held) for kind, held in record.hashes]
+    if everything:
+        detail.unfinished = getattr(request.app.state, "packs_unfinished", None)
+    _add_reviews(request, [detail], heads)
+    if detail.review is not None:
+        detail.review.url = open_review_url(request, detail.review.branch)
     return detail
 
 

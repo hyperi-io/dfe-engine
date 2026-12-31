@@ -10,7 +10,7 @@
 
 import stat
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,10 +65,48 @@ class TrackedHistory:
             found.difference_update(self.behind(base))
         return found
 
+    def changed(self, base: bytes | None, head: bytes) -> list[str]:
+        """The path of each file that differs between two commits, every file of *head* for no *base*."""
+        from dulwich.diff_tree import tree_changes
+        from dulwich.objects import ObjectID
+
+        before = None if base is None else ObjectID(self._commit(base)[0])
+        after = ObjectID(self._commit(head)[0])
+        sides = (
+            side
+            for change in tree_changes(self._repo.object_store, before, after)
+            for side in (change.old, change.new)
+        )
+        paths = {side.path for side in sides if side is not None and side.path}
+        return sorted(path.decode("utf-8", "surrogateescape") for path in paths)
+
+    def has_taken(self, head: bytes, base: bytes | None, paths: Sequence[str]) -> bool:
+        """Whether main has held what one branch changes, as after a squash merge and a later edit.
+
+        Args:
+            head: The branch's head.
+            base: Its merge base with main, None when they share no history.
+            paths: The files it changes.
+        """
+        held = {path: self.blob(head, path) for path in paths}
+
+        def took(commit: bytes, path: str, blob: bytes | None) -> bool:
+            if self.blob(commit, path) != blob:
+                return False
+            # A line cut before the file was added lacks it too, having removed nothing.
+            return blob is not None or any(
+                self.blob(parent, path) is not None for parent in self.parents(commit)
+            )
+
+        return any(
+            all(took(commit, path, blob) for path, blob in held.items())
+            for commit in self.since(base)
+        )
+
     def blob(self, commit: bytes, path: str) -> bytes | None:
         """The object id of the regular file at *path* in *commit*, or None."""
         entry: tuple[int, bytes] | None = (stat.S_IFDIR, self._commit(commit)[0])
-        for name in path.encode().split(b"/"):
+        for name in path.encode("utf-8", "surrogateescape").split(b"/"):
             if entry is None or not stat.S_ISDIR(entry[0]):
                 return None
             entry = self._entry(entry[1], name)

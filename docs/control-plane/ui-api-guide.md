@@ -226,7 +226,20 @@ A raw query needs `raw_query:execute`, which only `admin` holds.
 | `/rule-tunings/{name}` | GET, PUT, DELETE | One tuning, a Sigma Filter |
 | `/rule-decisions` | GET | What isn't running as asked, and why |
 
+A feed or group answer's `pack` names the installed pack it came with. It is null for one no pack installed, where the pack's install record can't be read, and where `GET /packs` wouldn't show the caller that pack.
+
 [Rule feeds and rule groups](../data-plane/sigma.md) says how they work.
+
+### Packs (`/api/v1/packs`)
+
+`GET /packs` and `GET /packs/{name}` give each pack a `review`: `{branch, change, url}` for a change waiting for review, where `change` is `install`, `update` or `remove`. It is the newest review opened for that pack, and null where none waits or the engine can't read the review branches.
+
+`url` is null in the list. The single read gives the open PR, or null where the forge has none.
+
+- A review this engine replica holds is on the next read. One another replica holds shows once this one next fetches the deploy repo, which it does on a write, when main moves and, where writes are reviewed and there is a rule feed, on each rule pass.
+- A review closed without merging shows until its branch is deleted. So does one squash-merged after the pack's install record changed on main.
+
+The single read's `contents` lists what the pack installed, from its install record, whatever version the engine ships now. For a pack not installed, it is the content an install would bring. It is null where the record or the shipped folder can't be read, and for a caller who doesn't read every org.
 
 ### Schemas (`/api/v1/schemas`)
 

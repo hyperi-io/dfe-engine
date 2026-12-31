@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Two packs with nothing in common go through every step: mobile networks and bakery ovens."""
 
+import os
 import re
 import shutil
 from collections.abc import Callable
@@ -604,6 +605,7 @@ def test_an_org_admin_sees_its_own_packs_and_changes_none(bench: Bench, app, api
     detail = bench.client.get(f"/api/v1/packs/{TELCO}", headers=held)
     assert detail.status_code == 200, detail.text
     withheld = ("needs_dfe", "needs_packs", "needs_apps", "parameters", "objects", "unfinished")
+    withheld += ("contents",)
     assert [detail.json()[name] for name in withheld] == [None] * len(withheld)
     assert "org_b" not in detail.text
     assert bench.client.get(f"/api/v1/packs/{BAKERY}", headers=held).status_code == 404
@@ -668,6 +670,49 @@ def test_a_record_that_does_not_parse_stops_every_change(bench: Bench) -> None:
     assert "packs/torn.yaml" in refused.json()["detail"]
 
 
+@pytest.mark.parametrize(
+    ("file", "text", "shown"),
+    [
+        pytest.param("torn.yaml", "version: 9999-12-31T23:59:59.9999999Z\n", "torn", id="date"),
+        pytest.param("torn.yaml", "objects: !!omap [{a: 1}, {a: 2}]\n", "torn", id="omap"),
+        pytest.param(os.fsdecode(b"b\xffd.yaml"), "a: 1\n", "b\\xffd", id="name_not_utf_8"),
+    ],
+)
+def test_a_damaged_record_is_listed_with_its_problem_beside_the_others(
+    bench: Bench, file: str, text: str, shown: str
+) -> None:
+    bench.install(BAKERY)
+    (bench.crud.repo_path / "packs" / file).write_text(text, encoding="utf-8")
+
+    listed = bench.ok(bench.client.get("/api/v1/packs", headers=bench.headers))["items"]
+
+    packs = {pack["name"]: pack for pack in listed}
+    assert set(packs) == {BAKERY, TELCO, shown}
+    assert f"packs/{shown}.yaml" in packs[shown]["problem"]
+    assert packs[BAKERY]["installed_version"] == bench.get(BAKERY)["installed_version"]
+
+
+def test_contents_are_what_is_installed_and_else_what_an_install_brings(bench: Bench) -> None:
+    def contents(pack: str = BAKERY) -> set[tuple[str, str]] | None:
+        held = bench.get(pack)["contents"]
+        return held if held is None else {(item["kind"], item["name"]) for item in held}
+
+    offered = contents()
+    assert offered is not None
+    assert ("hunts", "cold-oven") in offered
+
+    bench.install(BAKERY)
+    assert contents() == offered
+    bench.ship(BAKERY, "9.0.0", lambda pack: (pack / "hunts" / "cold-oven.yaml").unlink())
+    assert contents() == offered
+    shutil.rmtree(bench.packs / BAKERY)
+    assert contents() == offered
+
+    bench.install(TELCO)
+    damage(bench, f"packs/{TELCO}.yaml")
+    assert contents(TELCO) is None
+
+
 def test_the_pages_example_installs(bench: Bench, console: FakeHyperDX) -> None:
     page = (FIXTURES.parents[2] / "docs" / "control-plane" / "packs.md").read_text(encoding="utf-8")
     examples = re.findall(r"```(?:text|yaml)\n(.*?)```", page, re.DOTALL)
@@ -697,6 +742,36 @@ def _catalogue(*names: str) -> list[tuple[str, str, dict[str, Any]]]:
     """Catalogue items as a fetch stores them."""
     said = {"title": "", "body": "wants: x", "path": "a.yaml", "labels": {"level": "high"}}
     return [("catalogue", name, {"id": name.partition("/")[2], **said}) for name in names]
+
+
+def test_an_installed_pack_is_named_on_its_feed_and_group_until_removed(bench: Bench) -> None:
+    bench.app.state.feed_types = {NAME: MadeUpType()}
+    _shipped("feeds/recipes.yaml", **_FEED)(bench)
+    _shipped("rule_groups/ovens.yaml", feed="recipes", match={"level": ["high"]})(bench)
+    offered = bench.get(BAKERY)
+    held = {(item["kind"], item["name"]) for item in offered["contents"]}
+    assert {("feeds", "recipes"), ("rule_groups", "ovens")} <= held
+    assert offered["objects"] == []
+
+    bench.install(BAKERY)
+    own = [
+        ("feeds", "mine", _FEED),
+        ("rule_groups", "mine", {"feed": "mine", "match": {}, "orgs": ["org_a"]}),
+    ]
+    bench.crud.put_many(own, "admin", "cfg: a person's own")
+
+    def named(kind: str) -> dict[str, str | None]:
+        url = f"/api/v1/{kind}"
+        rows = bench.ok(bench.client.get(url, headers=bench.headers))["items"]
+        for row in rows:
+            single = bench.ok(bench.client.get(f"{url}/{row['name']}", headers=bench.headers))
+            assert single["pack"] == row["pack"]
+        return {row["name"]: row["pack"] for row in rows}
+
+    assert named("feeds") == {"recipes": BAKERY, "mine": None}
+    assert named("rule-groups") == {"ovens": BAKERY, "mine": None}
+    bench.ok(bench.act(BAKERY, "remove"))
+    assert (named("feeds"), named("rule-groups")) == ({"mine": None}, {"mine": None})
 
 
 @pytest.mark.parametrize("change", ["update", "remove"])

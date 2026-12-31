@@ -327,6 +327,23 @@ class ReviewBranchFile:
     """Whether the branch removes the file, where *content* is empty."""
 
 
+@dataclass(frozen=True, slots=True)
+class UnmergedBranch:
+    """A review branch whose head isn't in the tracked branch's history.
+
+    Attributes:
+        name: The branch.
+        head: Its head.
+        base: Its merge base with the tracked branch, None when they share no history.
+        committed_at: When its last commit that is no merge was made, in seconds since the epoch.
+    """
+
+    name: str
+    head: bytes
+    base: bytes | None
+    committed_at: int
+
+
 # Every review branch gitcrud opens is named under this (gitcrud/routing.pr_branch_name).
 _REVIEW_REF_PREFIX = b"refs/heads/dfe/"
 
@@ -952,23 +969,68 @@ class GitopsRepo:
         Raises:
             GitopsUnavailableError: The deploy repo is not attached.
         """
-        from dulwich.repo import Repo
+        return self.heads_among(self.listed_refs())
 
-        held = self.branch_heads(fetch=False)
+    def listed_refs(self) -> dict[bytes, bytes] | None:
+        """Every ref the remote lists now, None where it doesn't answer or this clone doesn't push.
+
+        Call it outside :meth:`read_locked`, which nothing may hold across a network call.
+
+        Raises:
+            GitopsUnavailableError: The deploy repo is not attached.
+        """
+        self.require_attached()
         if not self.pushes():
-            return held
+            return None
         try:
             listed = self._remote_op(lambda _errstream: self._ls_remote()).refs
         except GitopsRemoteError as exc:
             self._note_unreachable(exc)
+            return None
+        return {ref: sha for ref, sha in listed.items() if sha is not None}
+
+    def heads_among(self, listed: Mapping[bytes, bytes] | None) -> BranchHeads:
+        """Those of the *listed* refs whose commit this clone has, beside its own tracked head.
+
+        None gives this clone's own branches.
+        """
+        from dulwich.objects import ObjectID
+        from dulwich.repo import Repo
+
+        held = self.branch_heads(fetch=False)
+        if listed is None:
             return held
         with Repo(str(self._path)) as repo:
-            refs: dict[bytes, bytes] = {
-                ref: sha
-                for ref, sha in listed.items()
-                if sha is not None and sha in repo.object_store
-            }
+            refs = {ref: sha for ref, sha in listed.items() if ObjectID(sha) in repo.object_store}
         return BranchHeads(refs, held.tracked)
+
+    def unmerged_branches(
+        self, heads: BranchHeads, only: Callable[[str], bool]
+    ) -> list[UnmergedBranch]:
+        """The review branches *only* picks that are not merged, newest first.
+
+        One merged by squash or rebase is still listed (:meth:`TrackedHistory.has_taken`).
+        """
+        from dulwich.repo import Repo
+
+        picked = {
+            _branch_name(ref): head
+            for ref, head in heads.refs.items()
+            if ref.startswith(_REVIEW_REF_PREFIX) and only(_branch_name(ref))
+        }
+        with Repo(str(self._path)) as repo:
+            merged = _in_history(repo, heads.tracked, set(picked.values()))
+            found = [
+                UnmergedBranch(
+                    name,
+                    head,
+                    None if heads.tracked is None else _merge_base(repo, head, heads.tracked),
+                    _last_own_commit(repo, head).commit_time,
+                )
+                for name, head in picked.items()
+                if head not in merged
+            ]
+        return sorted(found, key=lambda b: (b.committed_at, b.name), reverse=True)
 
     @contextmanager
     def history(self, heads: BranchHeads) -> Generator[TrackedHistory]:

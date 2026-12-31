@@ -144,7 +144,7 @@ def test_an_order_that_cannot_be_read_is_left_by_a_remove(bench: Bench) -> None:
 
     removed = bench.ok(bench.act(BAKERY, "remove"))
 
-    assert removed["warnings"] == ["the receiver's rule order can't be read, so it stays as it is"]
+    assert removed["warnings"] == ["The receiver's rule order can't be read, so it stays as it is"]
     assert bench.crud.get(SETTINGS_CLASS, ORDER_SETTING) == damaged
 
 

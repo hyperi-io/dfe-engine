@@ -25,7 +25,7 @@ from dfe_engine.feeds.models import (
     RuleGroup,
     RuleTuning,
 )
-from dfe_engine.gitcrud.engine import GitCrud, UnreadableResourceError, load_fault
+from dfe_engine.gitcrud.engine import GitCrud, UnreadableResourceError, load_fault, printable_name
 from dfe_engine.hunts.customers import orgs_of
 from dfe_engine.hunts.rule_names import feed_origin, is_generated_hunt, rule_entries
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
@@ -134,9 +134,7 @@ def listed_apart(crud: GitCrud, cls_name: str) -> tuple[list[str], list[str]]:
         if crud.can_name(cls_name, name):
             usable.append(name)
             continue
-        # A file name that isn't UTF-8 carries surrogates, which no answer can send.
-        raw = f"{cls_name}/{name}".encode("utf-8", "surrogateescape")
-        skipped.append(raw.decode("utf-8", "backslashreplace"))
+        skipped.append(printable_name(f"{cls_name}/{name}"))
         log_skipped(skipped[-1])
     return usable, skipped
 
