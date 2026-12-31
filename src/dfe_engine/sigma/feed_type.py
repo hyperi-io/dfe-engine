@@ -20,7 +20,7 @@ from typing import Any, Self
 import yaml
 from sigma.collection import SigmaCollection, deep_dict_update
 from sigma.exceptions import SigmaError
-from sigma.rule import SigmaRule
+from sigma.rule import SigmaLogSource, SigmaRule
 
 from dfe_engine.feeds.types import (
     Binding,
@@ -55,6 +55,10 @@ _SEVERITIES = {
 }
 
 
+# A rule's text as parsed with its log source, or why it doesn't parse.
+_Read = tuple[dict[str, Any], SigmaLogSource] | Rejected
+
+
 class SigmaFeedType:
     """Sigma rules, bound to the sources whose events their log source means."""
 
@@ -69,13 +73,15 @@ class SigmaFeedType:
         """Keep where the field maps and the deployment's naming standard are read from."""
         self._field_maps = field_maps
         self._default_standard = default_standard
-        # By source and standard, in a copy for one pass only: a map may change later.
+        # Kept by a copy for one pass only: a map or a source may change later.
         self._resolved: dict[tuple[str, str], RuleFields] | None = None
+        self._read: dict[str, _Read] | None = None
+        self._models: dict[str, Source] | None = None
 
     def for_pass(self) -> Self:
-        """Return a copy that resolves each source's fields once."""
+        """Return a copy that parses each rule and resolves each source once."""
         held = copy.copy(self)
-        held._resolved = {}
+        held._resolved, held._read, held._models = {}, {}, {}
         return held
 
     def parse(self, path: str, text: str) -> list[Item]:
@@ -94,21 +100,16 @@ class SigmaFeedType:
 
     def describe(self, body: str) -> Item:
         """Return the title, level, author and tags of one rule."""
-        return _item(yaml.load(body, Loader=StrictLoader), body)  # noqa: S506, RUF100 - StrictLoader is a SafeLoader
+        read = None if self._read is None else self._read.get(body)
+        return _item(read[0] if isinstance(read, tuple) else self._load(body), body)
 
     def bind(self, body: str, source: SourceView) -> Binding:
         """Bind one rule to *source*."""
-        try:
-            rule = yaml.load(body, Loader=StrictLoader)  # noqa: S506, RUF100 - StrictLoader is a SafeLoader
-            if not isinstance(rule, dict):
-                return Rejected("the text isn't a Sigma rule")
-            # Its detection alone would match every event the correlation only counts.
-            if "correlation" in rule:
-                return Rejected("Sigma correlations aren't supported")
-            logsource = lower_logsource(SigmaRule.from_dict(rule).logsource)
-        except Exception as exc:  # whatever a malformed rule raises, no source runs it
-            return Rejected(f"the rule doesn't parse: {exc}")
-        model = Source.model_validate(source.definition)
+        read = self._read_once(body)
+        if isinstance(read, Rejected):
+            return read
+        rule, logsource = read
+        model = self._model(source)
         standard = self._default_standard()
         view = model.view_for("sigma", default_standard=standard)
         if view is None or not serves(
@@ -139,6 +140,37 @@ class SigmaFeedType:
             fields.columns_behind(field["text"] for field in converted.bound_condition["fields"]),
             tuple(converted.missing),
         )
+
+    def _read_once(self, body: str) -> _Read:
+        """:meth:`_parsed` of *body*, kept where this copy is for one pass."""
+        if self._read is None:
+            return self._parsed(body)
+        if (found := self._read.get(body)) is None:
+            found = self._read[body] = self._parsed(body)
+        return found
+
+    def _load(self, body: str) -> Any:
+        return yaml.load(body, Loader=StrictLoader)  # noqa: S506, RUF100 - StrictLoader is a SafeLoader
+
+    def _parsed(self, body: str) -> _Read:
+        try:
+            rule = self._load(body)
+            if not isinstance(rule, dict):
+                return Rejected("the text isn't a Sigma rule")
+            # Its detection alone would match every event the correlation only counts.
+            if "correlation" in rule:
+                return Rejected("Sigma correlations aren't supported")
+            return rule, lower_logsource(SigmaRule.from_dict(rule).logsource)
+        except Exception as exc:  # whatever a malformed rule raises, no source runs it
+            return Rejected(f"the rule doesn't parse: {exc}")
+
+    def _model(self, source: SourceView) -> Source:
+        """*source*'s definition as a model, kept where this copy is for one pass."""
+        if self._models is None:
+            return Source.model_validate(source.definition)
+        if (found := self._models.get(source.name)) is None:
+            found = self._models[source.name] = Source.model_validate(source.definition)
+        return found
 
     def _fields(
         self, model: Source, source: SourceView, field_maps: FieldMapRegistry, standard: str
