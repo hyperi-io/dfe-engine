@@ -48,8 +48,10 @@ fails the fire.
 """
 
 import json
+import math
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -64,7 +66,7 @@ from dfe_engine.clickhouse.errors import (
 from dfe_engine.clickhouse.inserts import written_rows
 from dfe_engine.clickhouse.quoting import quote_identifier, quote_literal
 from dfe_engine.hunts.alert_resend import AlertsOf, RunAlerts
-from dfe_engine.hunts.ch_coordinator import ChCoordinator
+from dfe_engine.hunts.ch_coordinator import ALERT_MARK, ChCoordinator
 from dfe_engine.hunts.checkpoint import DETECTION_TIME_COLUMNS, predicate, read_from, window
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.execution_cost import measure_hunt_cost
@@ -113,6 +115,9 @@ if TYPE_CHECKING:
     from dfe_engine.hunts.runner import HuntFailures
 
 WINDOW_TOKEN = "{window}"  # noqa: S105, RUF100 - a SQL template placeholder
+
+_ALERT_POLL_SECONDS = 1.0
+"""Seconds between tries for the claim on a hunt's alerts."""
 
 
 class EmptyHuntQuery(RuntimeError):
@@ -269,8 +274,10 @@ class HuntWorker:
         max_memory: int = 0,
         alert_retry_seconds: int = ALERT_RETRY_SECONDS,
         alerts_of: AlertsOf = lambda _hunt_id: {},
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._ch = ch
+        self._sleep = sleep
         # Times a hold when the server's own clock could not be read with the horizon.
         self._clock = clock
         self._overlap = overlap_seconds
@@ -956,22 +963,25 @@ class HuntWorker:
         # Timed before the estimate, which is a preview read and not part of the fire.
         elapsed = time.monotonic() - began
         window_minutes, estimate = self._execution_cost(spec, batched_per_minute)
-        alert = (
-            self._alerts.start(spec, scheduled_start, written, matched) if self._alerts else None
-        )
-        self._coord.check_lease(spec.hunt_id)
-        # Past the watermark no fire would find these matches again, so their alert is stored first.
-        self._coord.record_run(
-            spec.hunt_id,
-            scheduled_start,
-            written,
-            error=skipped,
-            duration_ms=elapsed * 1000,
-            cost_window_minutes=window_minutes,
-            cost_estimate=estimate,
-            alert=alert,
-        )
-        stored.on_row = True
+        with self.alert_turn(spec.hunt_id, scheduled_start):
+            alert = (
+                self._alerts.start(spec, scheduled_start, written, matched)
+                if self._alerts
+                else None
+            )
+            self._coord.check_lease(spec.hunt_id)
+            # Past the watermark no fire would find these matches again, so their alert is stored first.
+            self._coord.record_run(
+                spec.hunt_id,
+                scheduled_start,
+                written,
+                error=skipped,
+                duration_ms=elapsed * 1000,
+                cost_window_minutes=window_minutes,
+                cost_estimate=estimate,
+                alert=alert,
+            )
+            stored.on_row = True
         self._coord.check_lease(spec.hunt_id)
         self._coord.set_watermark(spec.hunt_id, end)
         del self._stored[spec.hunt_id]
@@ -1011,6 +1021,32 @@ class HuntWorker:
         # The matches on the row are joined from there.
         found = _Stored() if stored.on_row else stored
         return self._alerts.failed(spec, found.rows, found.matched, stopped)
+
+    @contextmanager
+    def alert_turn(self, hunt_id: str, fire: int) -> Generator[None]:
+        """Hold the claim a resend takes while a row with a waiting alert is rewritten.
+
+        A sender that stopped frees it within one lease. Past that the row is written
+        without it, so a destination may get the message twice and none misses it.
+        """
+        if self._alerts is None or self._coord.owed_alert(hunt_id, fire) is None:
+            yield
+            return
+        key = f"{hunt_id}{ALERT_MARK}"
+        for _ in range(math.ceil(self._coord.lease_seconds / _ALERT_POLL_SECONDS) + 1):
+            self._coord.check_lease(hunt_id)
+            if self._coord.try_claim(key, fire):
+                # The client waits longer than a lease for a write, so the claim is renewed.
+                with self._coord.held(key, fire):
+                    yield
+                return
+            self._sleep(_ALERT_POLL_SECONDS)
+        logger.warning(
+            "hunt alert still being sent after a whole lease, so its run is written beside it",
+            hunt_id=hunt_id,
+            fire=fire,
+        )
+        yield
 
     def joined_alert(self, spec: HuntSpec, fire: int, alert: RunAlert) -> RunAlert:
         """*alert* with the message the fire's row still waits on, for the row to hold both."""

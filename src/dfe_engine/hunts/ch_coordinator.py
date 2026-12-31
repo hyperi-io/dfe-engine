@@ -280,6 +280,11 @@ class ChCoordinator:
         """This worker's lease-owner id."""
         return self._worker_id
 
+    @property
+    def lease_seconds(self) -> int:
+        """How long a claim outlives a holder that stopped."""
+        return self._lease_seconds
+
     def now(self) -> int:
         """Current epoch seconds (int) from the injected clock."""
         return int(self._clock())

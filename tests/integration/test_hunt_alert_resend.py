@@ -12,6 +12,7 @@ clock is the test's, so a wait of an hour or a day is a step of it.
 """
 
 import re
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from functools import partial
@@ -101,6 +102,22 @@ class _LabClock:
 
     def _timed(self, sql: str) -> str:
         return sql.replace("toInt64(now())", f"toInt64({self._now()})")
+
+
+class _Renewals:
+    """The real client, noting which claims are being renewed as each run row is written."""
+
+    def __init__(self, ch: Any) -> None:
+        self._ch = ch
+        self.seen: list[set[str]] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._ch, name)
+
+    def command(self, sql: str, **kwargs: Any) -> Any:
+        if _RUN in sql:
+            self.seen.append({thread.name for thread in threading.enumerate()})
+        return self._ch.command(sql, **kwargs)
 
 
 # What each write is told by: the hunt's watermark, a fire's row, that row's alert, a stop.
@@ -193,6 +210,7 @@ class _Lab:
         failures: HuntFailures | None = None,
         queries: Sequence[str] = (),
         ch: Any = None,
+        sleep: Callable[[float], None] = lambda _s: None,
     ) -> HuntRunner:
         coord = self.coordinator(worker_id, ch)
         coord.ensure_schema()
@@ -202,6 +220,7 @@ class _Lab:
             notifier=MatchNotifier(self.registry, dispatcher_factory=dispatcher),
             alert_retry_seconds=limit,
             alerts_of=partial(hunt_alerts, self.hunt_dir),
+            sleep=sleep,
         )
         specs = load_specs(self.hunt_dir)
         if queries:
@@ -502,6 +521,7 @@ def test_a_failed_fire_holds_its_window_and_alerts_what_it_stored(lab, marker, s
         lab.tick(runner, lab.now + 3600)
 
     assert hook.detected == [1]
+    assert [r.alert_status for r in lab.runs()] == ["sent"]
 
 
 @pytest.mark.parametrize("run_now", [False, True], ids=["a_peers_record", "a_run_now"])
@@ -763,3 +783,43 @@ def test_a_fire_run_again_joins_its_matches_to_the_message_still_waiting(lab, th
         assert ("auto-disabled" in body["title"]) is stopped
         assert ("The hunt runner stopped" in body["message"]) is stopped
     assert [(r.status, r.alert_status) for r in lab.runs()] == [(want_status, "sent")]
+
+
+@pytest.mark.parametrize(
+    ("again", "ends", "want"),
+    [
+        pytest.param("succeeds", True, [2], id="it_succeeds"),
+        pytest.param("fails", True, [2], id="it_fails_again"),
+        pytest.param("succeeds", False, [1, 2], id="the_sender_outlasts_a_lease"),
+    ],
+)
+def test_a_fire_run_again_waits_for_a_peer_sending_its_alert(lab, again, ends, want):
+    fire, peer = lab.fire, lab.coordinator("peer")
+    key = f"{HUNT}{ALERT_MARK}"
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        if ends and len(waits) == 3:
+            sending = peer.owed_alert(HUNT, fire)
+            assert sending is not None
+            assert peer.record_alert(HUNT, fire, sending.ended({}, lab.now, 3600))
+            peer.release(key, fire)
+
+    with Webhook() as hook:
+        lab.hunt(hook.url)
+        lab.match(1, "first")
+        first = lab.runner(queries=[lab.copies(), lab.fails()])
+        assert peer.try_claim(key, fire)
+        lab.tick(first, fire + 1)
+        assert (hook.asked, [r.alert_status for r in lab.runs()]) == (0, ["waiting"])
+
+        lab.match(2, "second")
+        second = [lab.copies(), *[lab.fails()] * (again == "fails")]
+        ch = _Renewals(lab.ch)
+        lab.tick(lab.runner("w2", queries=second, ch=ch, sleep=sleep), fire + 2)
+
+    assert [f"hunt-lease-{key}" in names for names in ch.seen] == [ends]
+    assert hook.detected == want
+    assert [r.alert_status for r in lab.runs()] == ["sent"]
+    assert sum(waits) == 3 if ends else sum(waits) > peer.lease_seconds

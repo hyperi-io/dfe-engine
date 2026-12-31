@@ -141,6 +141,9 @@ class _RecordingCoordinator:
     def current_lease(self, hunt_id: str):
         return None
 
+    def check_lease(self, hunt_id: str) -> None:
+        """The hunt is this runner's for as long as the test runs."""
+
     def now(self) -> int:
         return 0
 
@@ -229,6 +232,10 @@ class _Worker:
 
     def failed_alert(self, spec, stopped: str | None) -> object | None:
         return None
+
+    @contextmanager
+    def alert_turn(self, hunt_id: str, fire: int) -> Generator[None]:
+        yield
 
 
 class _CountingWorker(_Worker):
@@ -1130,6 +1137,7 @@ class _RunRecordingCoordinator(_RecordingCoordinator):
         self.runs: list[dict] = []
 
     def record_run(self, hunt_id: str, fire: int, rows_written: int, **extra) -> None:
+        self.calls.append("record_run")
         self.runs.append({"hunt_id": hunt_id, "rows_written": rows_written, **extra})
 
 
@@ -1162,3 +1170,33 @@ def test_a_failed_fire_stores_only_what_a_caller_may_read(server, stored):
     runner.tick(now)
 
     assert [(run["status"], run["error"]) for run in coord.runs] == [("failed", stored)]
+
+
+@pytest.mark.parametrize("renews", [True, False], ids=["its_run_failed", "its_lease_cant_renew"])
+def test_a_failed_fire_is_recorded_before_its_hunt_is_released(renews):
+    from dfe_engine.hunts.hunt_spec import HuntSpec
+
+    class _Coordinator(_RunRecordingCoordinator):
+        def held(self, hunt_id: str, fire: int):
+            if hunt_id == "bad" and not renews:
+                raise RuntimeError("can't start new thread")
+            return super().held(hunt_id, fire)
+
+    class _BadFails(_CountingWorker):
+        def run(self, spec, fire: int) -> None:
+            if spec.hunt_id == "bad":
+                raise DatabaseError(MISSING_TABLE)
+            super().run(spec, fire)
+
+    coord, worker = _Coordinator(), _BadFails()
+    specs = {
+        name: HuntSpec(hunt_id=name, interval_seconds=600, queries=["SELECT 1"])
+        for name in ("bad", "good")
+    }
+
+    ran = HuntRunner(coord, worker, specs, cap=8).tick(600_000)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+
+    assert (ran, worker.runs) == (1, 1)
+    assert [(run["hunt_id"], run["status"]) for run in coord.runs] == [("bad", "failed")]
+    ends = [call for call in coord.calls if call in ("record_run", "release")]
+    assert ends == ["record_run", "release", "release"]
