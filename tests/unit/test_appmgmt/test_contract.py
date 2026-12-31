@@ -1928,6 +1928,33 @@ class TestTheMappingBesideACredentialDecides:
     def test_a_document_root_is_never_the_holder(self, path, value):
         assert contract.restore_masked_at(self.DOC, path, value) == value
 
+    @pytest.mark.parametrize(
+        ("path", "value", "want"),
+        [
+            pytest.param("alerts.enabled", False, False, id="beside"),
+            pytest.param("alerts.channels", [R], ["json://hook.example/a"], id="itself"),
+            pytest.param(
+                "alerts",
+                {"channels": [R], "enabled": False},
+                {"channels": ["json://hook.example/a"], "enabled": False},
+                id="whole",
+            ),
+        ],
+    )
+    def test_a_field_beside_alert_channels_changes_and_keeps_them(self, path, value, want):
+        doc = {"alerts": {"channels": ["json://hook.example/a"], "enabled": True}}
+        assert contract.restore_masked_at(doc, path, value) == want
+
+    @pytest.mark.parametrize(
+        "channels", ["json://hook.example/a", {"ops": "json://hook.example/a"}, ["json://a", ["b"]]]
+    )
+    def test_alert_channels_mask_in_any_shape_and_destinations_show(self, channels):
+        doc = {"alerts": {"destinations": ["ops"], "channels": channels}}
+        shown = contract.redact_resource(doc)["alerts"]
+        assert shown["destinations"] == ["ops"]
+        assert "json://" not in str(shown["channels"])
+        assert contract.REDACTED in str(shown["channels"])
+
     def test_a_whole_document_is_judged_below_its_root(self):
         stored = self.DOC["config"]
         shown = _read("config", stored)

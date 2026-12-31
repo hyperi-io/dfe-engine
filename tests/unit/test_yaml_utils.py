@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+import traceback
 from enum import StrEnum
 from pathlib import Path
 
@@ -333,6 +334,32 @@ def test_a_fault_names_the_key_or_line_and_no_value(content, fault):
         yaml_load_string(content)
 
     assert yaml_fault(content) == fault
+
+
+@pytest.mark.parametrize(
+    ("content", "says"),
+    [
+        pytest.param("a: 1\nb: ['SECRET\n", "ScannerError|line 3", id="unclosed_quote"),
+        pytest.param("a: [SECRET\nb: 1\n", "ParserError|line 2", id="unclosed_list"),
+        pytest.param("a: *SECRET\n", "ComposerError|line 1", id="unknown_alias"),
+        pytest.param("a: 1\nSECRET: 1\nSECRET: 2\n", "DuplicateKeyError|line 3", id="key_twice"),
+        pytest.param("a: 1\na: SECRET\n", "DuplicateKeyError|line 2", id="value_twice"),
+        pytest.param("a: !SECRET x\n", "ConstructorError|line 1", id="unknown_tag"),
+        pytest.param("a: !!int SECRET\n", "hunt.yaml: ValueError", id="not_a_number"),
+        pytest.param("a: !!bool SECRET\n", "hunt.yaml: a value", id="not_a_bool"),
+        pytest.param("a: SECRET\x07\n", "", id="control_character"),
+    ],
+)
+def test_a_load_error_says_its_kind_and_line_and_no_content(tmp_path, content, says):
+    path = tmp_path / "hunt.yaml"
+    path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(STORED_YAML_ERRORS) as raised:
+        yaml_load(path)
+
+    assert "SECRET" not in "".join(traceback.format_exception(raised.value))
+    for part in says.split("|"):
+        assert part in str(raised.value)
 
 
 def test_content_that_loads_has_no_fault():

@@ -433,6 +433,7 @@ def invoke_action(
             raise ProblemError(403, f"{target}: {_UNREAD_REFUSAL}", code="action_forbidden")
         raise ProblemError(422, f"{target}: {refusal}", code=ErrorCode.INVALID_TARGET)
 
+    masked = store.masked_params(action)
     diff = _shown_diff(request, user, preview.diff, unreadable)
     if dry_run:
         return InvokeResponse(
@@ -475,12 +476,15 @@ def invoke_action(
         )
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
+    shown_params = {
+        key: contract.REDACTED if key in masked else value for key, value in (params or {}).items()
+    }
     audit_resource_change(
         user.user_id,
         "action",
         name,
         "invoked",
-        {"commit": outcome.commit_sha, "pr": outcome.pr_url, "params": params or {}},
+        {"commit": outcome.commit_sha, "pr": outcome.pr_url, "params": shown_params},
     )
     return InvokeResponse(
         dry_run=False,
@@ -638,7 +642,8 @@ def create_action(
     ``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``
     where it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves
     a ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over
-    every org.
+    every org. 409 ``file_unreadable`` where the stored action of that name can't be loaded,
+    so delete it first.
     """
     _check_name(body.name)
     refusals = _class_write_refusals(request, user, body)
@@ -655,6 +660,8 @@ def create_action(
         raise ProblemError(403, str(exc), code="action_forbidden") from exc
     except CredentialInActionError as exc:
         raise ProblemError(400, str(exc), code="credential_in_action") from exc
+    with contextlib.suppress(ResourceNotFoundError):
+        _actions(request).get(body.name)
 
     def _write(branch: str):
         return _actions(request).save(body, user.user_id, branch=branch)
@@ -679,13 +686,11 @@ def create_action(
     dependencies=[Depends(require_action(scopes_dict["governance_write"]))],
 )
 def delete_action(name: str, user: CurrentUser, request: Request, response: Response) -> None:
-    """Remove a defined action."""
+    """Remove a defined action, one that can't be loaded included."""
     _check_name(name)
     # Surface 404 before any review routing.
-    try:
-        _actions(request).get(name)
-    except ResourceNotFoundError as exc:
-        raise ProblemError(404, str(exc), code="not_found") from exc
+    if name not in _actions(request).list():
+        raise ProblemError(404, f"Action '{name}' not found", code="not_found")
 
     def _write(branch: str):
         return _actions(request).delete(name, user.user_id, branch=branch)

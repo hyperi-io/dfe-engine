@@ -18638,7 +18638,7 @@
           "hunts"
         ],
         "summary": "List Hunts",
-        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.",
+        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.\nOne whose file doesn't read is listed by its name, with an ``error``.",
         "operationId": "hunts.list",
         "parameters": [
           {
@@ -33719,7 +33719,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Create Action",
-        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``\nwhere it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves\na ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over\nevery org.",
+        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``\nwhere it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves\na ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over\nevery org. 409 ``file_unreadable`` where the stored action of that name can't be loaded,\nso delete it first.",
         "operationId": "governance.admin.actions",
         "requestBody": {
           "content": {
@@ -33812,7 +33812,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Delete Action",
-        "description": "Remove a defined action.",
+        "description": "Remove a defined action, one that can't be loaded included.",
         "operationId": "governance.admin.actions.delete",
         "parameters": [
           {

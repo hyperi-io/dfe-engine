@@ -299,6 +299,7 @@ class TestProdTeamPrRouting:
             ("auth.bearer-tokens", "chart-tok-4410"),
             ("minio.rootPassword", "minio-pw-4431"),
             ("extraEnv.PGPASSWORD", "pg-pw-4432"),
+            ("config.hunts.alert_channels", ["slack://T0AAAA/B0BBBB/made-up-7731"]),
         ],
     )
     def test_a_credential_is_named_not_shown_in_the_pr(
@@ -313,11 +314,13 @@ class TestProdTeamPrRouting:
             headers=admin_headers,
         )
         assert resp.status_code == 200, resp.text
-        assert credential not in resp.text
+        secret = credential[0] if isinstance(credential, list) else credential
+        assert secret not in resp.text
 
         body = forge.calls[0]["body"]
-        assert credential not in body
-        assert f"{path}={contract.REDACTED!r}" in body
+        assert secret not in body
+        mask = [contract.REDACTED] if isinstance(credential, list) else contract.REDACTED
+        assert f"{path}={mask!r}" in body
         written = self._branch_doc(bare, gc, forge.calls[0]["head"])
         assert get_path(written, path) == credential
 

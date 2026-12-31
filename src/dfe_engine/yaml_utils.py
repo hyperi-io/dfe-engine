@@ -35,6 +35,7 @@ from typing import Any
 
 import yaml
 from ruamel.yaml import YAML, MappingNode, YAMLError
+from ruamel.yaml.error import MarkedYAMLError
 from ruamel.yaml.resolver import implicit_resolvers
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.logger import logger
@@ -131,6 +132,7 @@ def _alias_bounded(data: Any, text: str, name: str) -> Any:
 
 
 def _safe_load(text: str, name: str) -> Any:
+    """Load *text*, whose errors give their kind, *name* and any line, and none of its content."""
     stream = StringIO(text)
     stream.name = name  # ruamel names the file in its errors from this.
     loader = _safe()
@@ -139,6 +141,16 @@ def _safe_load(text: str, name: str) -> Any:
         data = loader.load(stream)
     except RecursionError as exc:  # ruamel recurses per nesting level, and 1,000 levels hit it
         raise YamlLimitError(f"{name}: nested deeper than the parser can follow") from exc
+    except MarkedYAMLError as exc:
+        exc.context = exc.note = None
+        exc.problem = type(exc).__name__
+        exc.args = ()
+        raise exc from None
+    except ValueError as exc:
+        exc.args = (f"{name}: {type(exc).__name__}, a value in it can't be built",)
+        raise exc from None
+    except LookupError:  # ruamel looks up a tagged bool's word and an int's first digit
+        raise ValueError(f"{name}: a value in it can't be built") from None
     # ruamel keeps a %YAML directive's version for every later load of the same loader.
     if "%YAML" not in text:
         _local.safe = loader

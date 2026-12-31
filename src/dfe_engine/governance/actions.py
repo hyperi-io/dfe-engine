@@ -35,9 +35,9 @@ from dfe_engine.appmgmt.appconfig import OverlayConflictError
 from dfe_engine.appmgmt.catalogue import AppDescriptor
 from dfe_engine.appmgmt.scaling import keda_by_default
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError, del_path, get_path, set_path
-from dfe_engine.gitcrud.commit_policy import added_violations
+from dfe_engine.gitcrud.commit_policy import CommitPolicyError, added_violations
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
-from dfe_engine.gitops.repo import PublishResult
+from dfe_engine.gitops.repo import GitopsPathEscapeError, PublishResult
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
@@ -45,6 +45,7 @@ from dfe_engine.hunts.validator import HuntValidator
 from dfe_engine.orgs.tenancy import writes_signed_sites
 from dfe_engine.packs.record import RECORD_CLASS
 from dfe_engine.source.site_writes import SourceBoundError
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 from .models import UNSET, ActionDef, VarChange, is_unset, param_ref
 from .policies import PolicyStore, ProtectedVarError
@@ -107,15 +108,51 @@ class InvalidParamsError(ValueError):
     """Raised when supplied invoke params violate the action's declared constraints."""
 
 
+def _field_path(loc: tuple[int | str, ...]) -> str:
+    """A fault's place in a definition, a key that is no plain name left out."""
+    return ".".join(
+        str(p) if str(p).replace("-", "_").isidentifier() or isinstance(p, int) else "?"
+        for p in loc
+    )
+
+
+class UnloadableActionError(ValueError):
+    """Raised when a stored definition does not load, naming the fields at fault and no value."""
+
+    def __init__(self, name: str, fault: ValidationError | None = None) -> None:
+        # Only the check of the changes against the params names no field.
+        errors = fault.errors() if fault else []
+        fields = dict.fromkeys(_field_path(e["loc"]) or "changes" for e in errors)
+        reason = (
+            f"fix {', '.join(fields)} in its file" if fields else "its file is not a YAML mapping"
+        )
+        super().__init__(f"action '{name}' can't be loaded: {reason}")
+
+
 class InvalidDocumentError(ValueError):
     """Raised when an action would leave a hunt or rule document the hunts API refuses."""
 
 
-def resolve_params(action: ActionDef, params: dict[str, Any] | None) -> dict[str, Any]:
+def _loaded(name: str, doc: dict) -> ActionDef:
+    """The stored definition *doc* of the action *name*.
+
+    Raises:
+        UnloadableActionError: It is not a valid definition.
+    """
+    try:
+        return ActionDef.model_validate(doc)
+    except ValidationError as exc:
+        raise UnloadableActionError(name, exc) from None
+
+
+def resolve_params(
+    action: ActionDef, params: dict[str, Any] | None, *, masked: Collection[str] = ()
+) -> dict[str, Any]:
     """Validate supplied params against the declared constraints, applying defaults.
 
     Raises InvalidParamsError on an unknown name, a missing no-default param, or
-    a value outside its closed constraint. Returns the full resolved mapping.
+    a value outside its closed constraint, which the error leaves out for a param in
+    ``masked``. Returns the full resolved mapping.
     """
     given = dict(params or {})
     unknown = sorted(set(given) - set(action.params))
@@ -132,6 +169,10 @@ def resolve_params(action: ActionDef, params: dict[str, Any] | None) -> dict[str
         try:
             resolved[pname] = spec.check(pname, value)
         except ValueError as exc:
+            if pname in masked:
+                raise InvalidParamsError(
+                    f"param '{pname}' must be a value the action allows"
+                ) from None
             raise InvalidParamsError(str(exc)) from exc
     return resolved
 
@@ -253,13 +294,9 @@ def _mask_param(doc: dict, pname: str) -> None:
             }
 
 
-def _without_site_changes(doc: dict) -> dict:
+def _without_site_changes(name: str, doc: dict) -> dict:
     """*doc* with each change that sets dfe-fetcher's ``signed_files.sites`` masked."""
-    try:
-        action = ActionDef.model_validate(doc)
-    except ValidationError:
-        # No change can be judged in a definition that does not load.
-        return {**doc, "changes": contract.REDACTED, "params": contract.REDACTED}
+    action = _loaded(name, doc)
     shown = copy.deepcopy(doc)
     params: set[str] = set()
     for i, change in enumerate(action.changes):
@@ -337,14 +374,25 @@ class ActionStore:
         """List the stored action definitions by name."""
         return self._crud.list(ACTION_CLASS)
 
+    def _stored(self, name: str) -> dict:
+        try:
+            return self._crud.get(ACTION_CLASS, name)
+        except CommitPolicyError, GitopsPathEscapeError:
+            raise  # a name gitcrud refuses, not a damaged file
+        except STORED_YAML_ERRORS:
+            raise UnloadableActionError(name) from None
+
     def get(self, name: str) -> ActionDef:
-        """The stored definition as written, credentials included: for invoking it."""
-        return ActionDef.model_validate(self._crud.get(ACTION_CLASS, name))
+        """The stored definition as written, credentials included: for invoking it.
+
+        Raises:
+            UnloadableActionError: It is not a valid definition.
+        """
+        return _loaded(name, self._stored(name))
 
     def get_shown(self, name: str, *, sites: bool) -> ActionDef:
         """The stored definition for a reader, masked as :meth:`shown_doc` masks it."""
-        doc = self._crud.get(ACTION_CLASS, name)
-        return ActionDef.model_validate(self.shown_doc(name, doc, sites=sites))
+        return ActionDef.model_validate(self.shown_doc(name, sites=sites))
 
     @staticmethod
     def _new_document(cls: str, name: str) -> dict:
@@ -414,6 +462,12 @@ class ActionStore:
             f"{ch.cls}/{ch.name}:{ch.path}" for ch in action.changes if self._credential_change(ch)
         ]
 
+    def masked_params(self, action: ActionDef) -> frozenset[str]:
+        """The params of ``action`` whose own value lands on a path every read masks."""
+        refs = [param_ref(ch.value) for ch in action.changes if self._credential_change(ch)]
+        # Behind a map the secret is the mapped value, and the param is only its label.
+        return frozenset(ref[0] for ref in refs if ref is not None and ref[1] is None)
+
     def refuse_credentials(self, action: ActionDef) -> None:
         """Raise :class:`CredentialInActionError` where ``action`` would store one.
 
@@ -433,17 +487,19 @@ class ActionStore:
             if refusal is not None:
                 raise ActionForbiddenError(f"{change.cls}/{change.name}:{change.path}: {refusal}")
 
-    def shown_doc(self, name: str, doc: dict, *, sites: bool) -> dict:
+    def shown_doc(self, name: str, *, sites: bool) -> dict:
         """A stored definition as a reader sees it, its credentials masked.
 
         Args:
             name: The action.
-            doc: Its stored definition.
             sites: Whether the reader may know of dfe-fetcher's ``signed_files.sites``. Where
                 False, each change that sets them has its path and value masked.
+
+        Raises:
+            UnloadableActionError: It is not a valid definition, so no change in it can be judged.
         """
-        shown = self._without_credentials(name, doc)
-        return shown if sites else _without_site_changes(shown)
+        shown = self._without_credentials(name, self._stored(name))
+        return shown if sites else _without_site_changes(name, shown)
 
     def _without_credentials(self, name: str, doc: dict) -> dict:
         """A stored definition with every credential it carries masked.
@@ -452,10 +508,7 @@ class ActionStore:
         what it holds. Only what is read back is masked, and each such definition
         is logged once so an operator can move it to the vars routes.
         """
-        try:
-            action = ActionDef.model_validate(doc)
-        except ValidationError:
-            return contract.redact_resource(doc)
+        action = _loaded(name, doc)
         flagged = [i for i, ch in enumerate(action.changes) if self._credential_change(ch)]
         if not flagged:
             return doc
@@ -771,7 +824,7 @@ class ActionStore:
         document for the caller.
         """
         action = self.get(name)
-        resolved = resolve_params(action, params)
+        resolved = resolve_params(action, params, masked=self.masked_params(action))
         docs, diff, _ = self._walk(
             action,
             policy=policy,

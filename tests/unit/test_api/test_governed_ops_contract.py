@@ -12,6 +12,7 @@ from dfe_engine.appmgmt import contract
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import ACTION_CLASS, PolicyStore
+from tests.unit.test_api.test_hunts_review_routing import _rebind
 
 
 def _wire_gitcrud(app, tmp_path):
@@ -687,6 +688,180 @@ class TestLegacyCredentialActionsReadMasked:
         assert "legacy-rotate" in warned[0]
         for credential in self.PLAINTEXT:
             assert credential not in warned[0]
+
+
+class TestAlertChannelsReadMasked:
+    """Every route that reads or refuses a hunt's config, over one deploy repo."""
+
+    CHANNEL = "slack://T0AAAA/B0BBBB/made-up-7731"
+    TARGET = {"cls": "hunts", "name": "beacon", "path": "alerts.channels"}
+    HUNT = {
+        "cron": "*/5 * * * *",
+        "customers": ["org_a"],
+        "rules": ["certutil"],
+        "global_source_table_name": "dfe.main",
+        "global_target_table_name": "dfe.detection",
+        "log_buffer": 60,
+        "alerts": {"destinations": ["ops"], "channels": [CHANNEL]},
+    }
+    ACTIONS = {
+        "page": {
+            "changes": [{**TARGET, "value": {"$param": "to"}}],
+            "params": {"to": {"type": "enum", "values": [CHANNEL], "default": CHANNEL}},
+        },
+        "pinned": {"changes": [{**TARGET, "value": [CHANNEL]}]},
+        "no-param": {"changes": [{**TARGET, "value": [CHANNEL]}], "params": {"to": {}}},
+        "no-target": {"changes": [{"cls": "hunts", "value": [CHANNEL]}]},
+    }
+    FILES = {
+        "governance/actions/twice.yaml": f"changes: ['{CHANNEL}']\nchanges: ['{CHANNEL}']\n",
+        "governance/actions/unclosed.yaml": f"changes: ['{CHANNEL}\n",
+        "governance/actions/listed.yaml": f"- {CHANNEL}\n",
+    }
+    UNLOADABLE = ("no-param", "no-target", "twice", "unclosed", "listed")
+
+    @pytest.fixture
+    def deploy(self, client, app, tmp_path):
+        crud = _wire_gitcrud(app, tmp_path)
+        _rebind(crud, environment="dev", mode="solo")
+        crud.put("hunts", "beacon", self.HUNT, "tester")
+        crud.put(
+            "helmvars",
+            "engine",
+            {"config": {"hunts": {"alert_channels": [self.CHANNEL]}}},
+            "tester",
+        )
+        for name, action in self.ACTIONS.items():
+            crud.put(ACTION_CLASS, name, {"name": name, **action}, "tester")
+        crud.repo.publish(self.FILES, "cfg: by hand")
+        return crud
+
+    @pytest.mark.parametrize(
+        ("method", "url", "body", "status", "shows"),
+        [
+            ("GET", "gitops/classes/hunts/resources/beacon/vars", None, 200, contract.REDACTED),
+            ("GET", "helm/files/engine/vars", None, 200, contract.REDACTED),
+            ("GET", "hunts/beacon", None, 200, "beacon"),
+            ("GET", "hunts", None, 200, "beacon"),
+            ("GET", "governance/actions/page", None, 200, contract.REDACTED),
+            ("GET", "governance/actions/pinned", None, 200, contract.REDACTED),
+            ("GET", "gitops/classes/actions/resources/page/vars", None, 200, contract.REDACTED),
+            ("POST", "governance/actions/pinned/invoke?dry_run=true", None, 200, contract.REDACTED),
+            (
+                "POST",
+                "governance/actions/page/invoke",
+                {"params": {"to": CHANNEL}},
+                200,
+                contract.REDACTED,
+            ),
+            (
+                "POST",
+                "governance/actions/page/invoke",
+                {"params": {"to": "other"}},
+                422,
+                "param 'to' must be a value the action allows",
+            ),
+            (
+                "POST",
+                "governance/admin/actions/validate",
+                {"name": "new", **ACTIONS["pinned"]},
+                200,
+                contract.REDACTED,
+            ),
+            (
+                "POST",
+                "governance/admin/actions",
+                {"name": "new", **ACTIONS["pinned"]},
+                400,
+                "credential_in_action",
+            ),
+            ("GET", "gitops/log", None, 200, "beacon"),
+        ],
+    )
+    def test_a_route_shows_no_channel(
+        self, client, deploy, admin_headers, audit_events, method, url, body, status, shows
+    ):
+        resp = client.request(method, f"/api/v1/{url}", json=body, headers=admin_headers)
+
+        assert resp.status_code == status, resp.text
+        assert shows in resp.text
+        assert "made-up-7731" not in resp.text
+        assert "made-up-7731" not in str(audit_events)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            f"alerts:\n  channels: {CHANNEL}\n  channels: {CHANNEL}\n",
+            f"cron: 1\n\nalerts: *{CHANNEL}\n",
+        ],
+    )
+    def test_a_hunt_that_does_not_parse_answers_the_line_at_fault(
+        self, client, deploy, admin_headers, audit_events, text
+    ):
+        deploy.repo.publish({"config/hunts/damaged.yaml": text}, "cfg: by hand")
+
+        resp = client.delete("/api/v1/hunts/damaged", headers=admin_headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "file_unreadable")
+        assert "line 3" in resp.json()["detail"]
+        assert "made-up-7731" not in resp.text
+        assert "made-up-7731" not in str(audit_events)
+
+    def test_a_stale_write_answers_the_stored_document_masked(self, client, deploy, admin_headers):
+        stale = deploy.head_revision()
+        url = "/api/v1/helm/files/engine/vars/config.log_level"
+        client.put(url, json={"value": "debug"}, headers=admin_headers)
+
+        resp = client.put(url, json={"value": "info"}, headers={**admin_headers, "If-Match": stale})
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["current"]["config"]["hunts"]["alert_channels"] == [contract.REDACTED]
+        assert "made-up-7731" not in resp.text
+
+    def test_an_invoke_writes_the_channel_and_its_audit_entry_masks_it(
+        self, client, deploy, admin_headers, audit_events
+    ):
+        deploy.put("hunts", "beacon", {**self.HUNT, "alerts": {}}, "tester")
+
+        resp = client.post(
+            "/api/v1/governance/actions/page/invoke",
+            json={"params": {"to": self.CHANNEL}},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert deploy.get("hunts", "beacon")["alerts"]["channels"] == self.CHANNEL
+        (entry,) = [e for e in audit_events if e["event"] == "resource.action.invoked"]
+        assert entry["details"]["params"] == {"to": contract.REDACTED}
+        assert "made-up-7731" not in str(audit_events)
+
+    @pytest.mark.parametrize("name", UNLOADABLE)
+    def test_an_action_that_does_not_load_is_only_deleted(
+        self, client, deploy, admin_headers, audit_events, name
+    ):
+        actions = "/api/v1/governance"
+        replacement = {
+            "name": name,
+            "changes": [{"cls": "hunts", "name": "beacon", "path": "cron", "value": "0 * * * *"}],
+        }
+        for resp in (
+            client.get(f"{actions}/actions/{name}", headers=admin_headers),
+            client.get(
+                f"/api/v1/gitops/classes/{ACTION_CLASS}/resources/{name}/vars",
+                headers=admin_headers,
+            ),
+            client.post(f"{actions}/actions/{name}/invoke", headers=admin_headers),
+            client.post(f"{actions}/admin/actions", json=replacement, headers=admin_headers),
+        ):
+            assert (resp.status_code, resp.json()["code"]) == (409, "file_unreadable"), resp.text
+            assert f"action '{name}' can't be loaded" in resp.json()["detail"]
+            assert "made-up-7731" not in resp.text
+
+        url = f"{actions}/admin/actions/{name}"
+        assert client.delete(url, headers=admin_headers).status_code == 204
+        assert name not in deploy.list(ACTION_CLASS)
+        assert client.delete(url, headers=admin_headers).status_code == 404
+        assert "made-up-7731" not in str(audit_events)
 
 
 class TestEnumSourceAnnotations:

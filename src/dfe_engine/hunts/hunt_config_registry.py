@@ -12,6 +12,7 @@ Each hunt is stored as ``{name}.yaml``. The ``display_name`` field inside the YA
 label used by the hunt engine at runtime (legacy YAML may use ``name`` instead).
 """
 
+import copy
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,6 +112,29 @@ def alert_destination_names_from_config(config: dict[str, Any]) -> list[str]:
     if not isinstance(destinations, list):
         return []
     return [name for name in destinations if isinstance(name, str) and name]
+
+
+UNREAD_HUNT = "The hunt's file doesn't read as YAML, so the runner can't fire it"
+
+
+def _listing_row(name: str, config: dict[str, Any]) -> dict[str, Any]:
+    """What a listing says of a stored hunt."""
+    cron = config.get("cron", [])
+    if isinstance(cron, str):
+        cron_exprs = [cron]
+    else:
+        cron_exprs = list(cron) if cron else []
+    return {
+        "name": name,
+        "display_name": resolve_display_name(config, name),
+        "customers": config.get("customers", []),
+        "cron": cron_exprs[0] if len(cron_exprs) == 1 else cron_exprs,
+        "rules": [entry["rule_name"] for entry in rule_entries(config.get("rules"))],
+        "source_table": config.get("global_source_table_name", ""),
+        "target_table": config.get("global_target_table_name", ""),
+        "enabled": config.get("enabled", True),
+        "has_org_lists": ORG_LISTS in config,
+    }
 
 
 class HuntConfigRegistryError(Exception):
@@ -506,37 +530,47 @@ class HuntConfigRegistry:
         self._changed(outcome)
         return outcome
 
+    def _listing(self) -> dict[str, dict[str, Any] | None]:
+        """Each stored hunt's listing row by name, None where its file doesn't read."""
+        if self._deploy is not None:
+            return {
+                name: copy.deepcopy(row) if isinstance(row, dict) else None
+                for name, row in self._deploy.derived(_listing_row).items()
+            }
+        return {
+            name: _listing_row(name, dict(config))
+            for name in self._names()
+            if (config := self._get_raw(name)) is not None
+        }
+
     def list_hunts(self) -> list[dict[str, Any]]:
-        """Return metadata dicts for all stored hunt configs."""
-        results: list[dict[str, Any]] = []
-        for name in self._names():
-            config_data = self._get_raw(name)
-            if config_data is None:
-                continue
-            config = dict(config_data)
-            cron = config.get("cron", [])
-            if isinstance(cron, str):
-                cron_exprs = [cron]
-            else:
-                cron_exprs = list(cron) if cron else []
-            results.append(
-                {
-                    "name": name,
-                    "display_name": resolve_display_name(config, name),
-                    "customers": config.get("customers", []),
-                    "cron": cron_exprs[0] if len(cron_exprs) == 1 else cron_exprs,
-                    "rules": [entry["rule_name"] for entry in rule_entries(config.get("rules"))],
-                    "source_table": config.get("global_source_table_name", ""),
-                    "target_table": config.get("global_target_table_name", ""),
-                    "enabled": config.get("enabled", True),
-                    "has_org_lists": ORG_LISTS in config,
-                }
-            )
-        return results
+        """Return metadata dicts for all stored hunt configs.
+
+        A hunt whose file doesn't read is listed by its name, with ``error`` saying so.
+        """
+        return [
+            row if row is not None else {**_listing_row(name, {}), "error": UNREAD_HUNT}
+            for name, row in self._listing().items()
+        ]
 
     def hunt_names_referencing_rule(self, rule_name: str) -> list[str]:
-        """Hunt config file stems whose ``rules`` list includes ``rule_name``."""
-        return [row["name"] for row in self.list_hunts() if rule_name in (row.get("rules") or [])]
+        """Hunt config file stems whose ``rules`` list includes ``rule_name``.
+
+        Raises:
+            YAMLError: A hunt's file doesn't parse, so what it names isn't known.
+            ValueError: A hunt's file isn't a mapping, or holds a value that can't be built.
+            TypeError: The same, for a value of the wrong type.
+        """
+        named: list[str] = []
+        for name, row in self._listing().items():
+            if row is None:
+                config = self._get_raw(name)
+                if config is None:
+                    continue
+                row = _listing_row(name, dict(config))
+            if rule_name in row["rules"]:
+                named.append(name)
+        return named
 
     def rule_names_in_review(self, parts: Sequence[str]) -> set[str]:
         """The rules that hunts waiting for review would run.
