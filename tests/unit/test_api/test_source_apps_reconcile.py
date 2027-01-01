@@ -25,7 +25,6 @@ import pytest
 from dulwich.objects import ObjectID
 from dulwich.repo import Repo
 from fastapi import Request
-from scalo.logger import logger
 
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
@@ -1206,11 +1205,9 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
         assert f"{FETCHER}-crates-a-values" not in gc.list("helmvars")
         assert self._polled(tmp_path)["crates_io"]["topic"] == "crates-b"
 
-    @pytest.mark.parametrize("operator", [True, False], ids=["operator", "engineer"])
-    @pytest.mark.parametrize("site", [True, False], ids=["site", "no-site"])
     @pytest.mark.parametrize("way", ["source-save", "helm-write", "sync"])
-    def test_a_clash_over_signed_files_is_told_only_where_a_site_may_be_listed(
-        self, client, app, admin_headers, api_settings, tmp_path, monkeypatch, way, operator, site
+    def test_a_clash_names_its_setting_to_a_caller_who_holds_no_org(
+        self, client, app, admin_headers, api_settings, tmp_path, monkeypatch, way
     ):
         from dfe_engine.appmgmt import appconfig
 
@@ -1221,46 +1218,27 @@ class TestOneFetcherRunsEveryFetchedSourceOnCompose:
         if way == "sync":
             self._running(client, admin_headers, "pypi-a", **pypi["fetcher"])
             self._stored_before_the_upgrade(gc, monkeypatch, "crates-b", "pypi-a")
-        held = (
-            ("config.signed_files.sites.north", {}) if site else ("config.cursor.directory", "/x")
-        )
         with monkeypatch.context() as patch:
             patch.setattr(appconfig, "_write_settings", None)
             running = f"{FETCHER}-crates-b-values"
-            gc.set_key("helmvars", running, *held, "test")
+            gc.set_key("helmvars", running, "config.cursor.directory", "/x", "test")
         define_role(app, "engineer", ["source:*", "helmvars:*"], scoped=False)
         caller = caller_in_group(app, api_settings, "engineer", roles=["engineer"], org_ids=[])
-        if operator:
-            caller = client
-            caller.headers.update(admin_headers)
 
-        lines: list[str] = []
-        sink = logger.add(lines.append, format="{message} {extra}")
-        try:
-            if way == "source-save":
-                resp = caller.post("/api/v1/sources", json=pypi)
-            elif way == "sync":
-                resp = caller.post("/api/v1/sources", json=_receiver_body("edge"))
-            else:
-                url = f"/api/v1/helm/files/{FETCHER}-pypi-a-values/vars/config.sources.pypi.topic"
-                resp = caller.put(url, json={"value": "pypi-a"})
-        finally:
-            logger.remove(sink)
+        if way == "source-save":
+            resp = caller.post("/api/v1/sources", json=pypi)
+        elif way == "sync":
+            resp = caller.post("/api/v1/sources", json=_receiver_body("edge"))
+        else:
+            url = f"/api/v1/helm/files/{FETCHER}-pypi-a-values/vars/config.sources.pypi.topic"
+            resp = caller.put(url, json={"value": "pypi-a"})
 
         status = {"source-save": 422, "helm-write": 409, "sync": 202}
         assert resp.status_code == status[way], resp.text
-        # A source save doesn't know its caller, so it withholds a site's reason from everyone.
-        told = not site if way == "source-save" else operator
-        reason = "config.signed_files" if site else "config.cursor"
         answer = resp.json()["apps_sync_error"] if way == "sync" else resp.text
-        assert (reason in answer) is told, resp.text
-        assert told or "the engine log has the reason" in answer, resp.text
+        assert "config.cursor" in answer, resp.text
         if way == "helm-write":
-            code = "shared_instance_conflict" if told else "setting_refused"
-            assert resp.json()["code"] == code
-        logged = [line for line in lines if reason in line]
-        assert told or logged, lines
-        assert way != "sync" or "an app overlay was not written" in logged[0], lines
+            assert resp.json()["code"] == "shared_instance_conflict"
 
     def test_a_hand_made_instance_outside_the_hosted_set_is_refused(
         self, client, app, admin_headers, tmp_path, monkeypatch

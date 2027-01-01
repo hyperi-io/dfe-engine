@@ -26889,7 +26889,7 @@
           "Governed Ops: Helm Vars"
         ],
         "summary": "Set Var",
-        "description": "Set a helm var.\n\nA direct commit in dev or solo, and routed to a review PR (or 409\n'review_required') in production+team. 409 on a stale If-Match, 403 if protected. 409\n``setting_refused`` for dfe-fetcher's ``signed_files.sites`` or a mapping that holds it,\nor for a ``deploy.service`` moved to or from dfe-fetcher, from a caller without\n``org:read`` over every org.",
+        "description": "Set a helm var.\n\nA direct commit in dev or solo, and routed to a review PR (or 409\n'review_required') in production+team. 409 on a stale If-Match, 403 if protected.",
         "operationId": "helm.files.vars.apply",
         "parameters": [
           {
@@ -27017,7 +27017,7 @@
           "Governed Ops: Helm Vars"
         ],
         "summary": "Delete Var",
-        "description": "Revert a helm var to its chart default.\n\nRouted like set_var (a PR in prod+team). 403 if protected, since reverting a\nlocked var changes it as surely as setting it. 409 ``setting_refused`` as set_var\nanswers it.",
+        "description": "Revert a helm var to its chart default.\n\nRouted like set_var (a PR in prod+team). 403 if protected, since reverting a\nlocked var changes it as surely as setting it.",
         "operationId": "helm.files.vars.delete",
         "parameters": [
           {
@@ -28037,7 +28037,7 @@
           "App Management"
         ],
         "summary": "Create Instance",
-        "description": "Deploy an instance by creating its values overlay.\n\nThe overlay's presence is what the layer2-apps ApplicationSet turns into an Argo\nApplication, so this is the whole deployment step. A new instance stores nothing,\nso a masked value copied from another instance's read is a 400 ``masked_value``. 409\n``setting_refused`` for dfe-fetcher's ``signed_files.sites`` or a mapping that holds it,\nor for a ``deploy.service`` that names another app, from a caller without ``org:read``\nover every org.",
+        "description": "Deploy an instance by creating its values overlay.\n\nThe overlay's presence is what the layer2-apps ApplicationSet turns into an Argo\nApplication, so this is the whole deployment step. A new instance stores nothing,\nso a masked value copied from another instance's read is a 400 ``masked_value``.",
         "operationId": "apps.instances.create",
         "parameters": [
           {
@@ -28767,7 +28767,7 @@
           "App Management"
         ],
         "summary": "Set App Config",
-        "description": "Write options the app declares, and environment keys it does not.\n\nJudged against the app's own contract before anything is committed, so a value\nthe app would refuse at startup leaves the deploy repo where it was rather than\nlanding a commit an operator then has to revert.\n\nA secret is written like any other option: it goes into the overlay as the rest\nof this surface writes one, and neither this response nor a read route on this\nsurface says what it is. A masked value written back as it was read keeps the\nstored credential. The mask where nothing is stored is a 400 ``masked_value``.\nA changed field beside a stored credential, in the same mapping or with the\ncredential one mapping down (``brokers`` beside ``sasl.password``), is a 400\n``credential_reentry_required`` until that mapping is written whole with its\ncredentials typed again. A setting inside another mapping beside it, such as\n``producer.retries``, is not. ``config`` and ``extraEnv`` are roots, so a\nsetting directly under either never needs one.\n\n409 where the deployment already decides the value: a config path the chart\nderives, or an `extraEnv` name the chart sets for this app. 409 `env_not_delivered`\nfor an `extraEnv` value on a Docker deployment that names no app environment\ndirectory, because nothing would carry it to the container. 409 `setting_refused`\nfor dfe-fetcher's `signed_files.sites` or a mapping that holds it, from a caller without\n`org:read` over every org.",
+        "description": "Write options the app declares, and environment keys it does not.\n\nJudged against the app's own contract before anything is committed, so a value\nthe app would refuse at startup leaves the deploy repo where it was rather than\nlanding a commit an operator then has to revert.\n\nA secret is written like any other option: it goes into the overlay as the rest\nof this surface writes one, and neither this response nor a read route on this\nsurface says what it is. A masked value written back as it was read keeps the\nstored credential. The mask where nothing is stored is a 400 ``masked_value``.\nA changed field beside a stored credential, in the same mapping or with the\ncredential one mapping down (``brokers`` beside ``sasl.password``), is a 400\n``credential_reentry_required`` until that mapping is written whole with its\ncredentials typed again. A setting inside another mapping beside it, such as\n``producer.retries``, is not. ``config`` and ``extraEnv`` are roots, so a\nsetting directly under either never needs one.\n\n409 where the deployment already decides the value: a config path the chart\nderives, or an `extraEnv` name the chart sets for this app. 409 `env_not_delivered`\nfor an `extraEnv` value on a Docker deployment that names no app environment\ndirectory, because nothing would carry it to the container.",
         "operationId": "apps.config.put",
         "parameters": [
           {
@@ -28894,7 +28894,7 @@
           "App Management"
         ],
         "summary": "Clear App Config",
-        "description": "Remove options from the overlay, so the app runs its own default for each.\n\nA cleared option reads back unset with provenance ``default``, so it follows the\ndefault when the default next moves. Writing the default back would instead\nleave an override that only matches it today, and a PUT of null stores null,\nwhich many options take as a value of its own.\n\nA path the overlay does not hold is already clear and commits nothing. Clearing\na field beside a stored credential in the same mapping is a 400\n``credential_reentry_required``, as the PUT of a new value there is, unless the\nrequest clears that credential too. 409 ``setting_refused`` for dfe-fetcher's\n``signed_files.sites`` or a mapping that holds it, from a caller without ``org:read``\nover every org.",
+        "description": "Remove options from the overlay, so the app runs its own default for each.\n\nA cleared option reads back unset with provenance ``default``, so it follows the\ndefault when the default next moves. Writing the default back would instead\nleave an override that only matches it today, and a PUT of null stores null,\nwhich many options take as a value of its own.\n\nA path the overlay does not hold is already clear and commits nothing. Clearing\na field beside a stored credential in the same mapping is a 400\n``credential_reentry_required``, as the PUT of a new value there is, unless the\nrequest clears that credential too.",
         "operationId": "apps.config.delete",
         "parameters": [
           {
@@ -33177,7 +33177,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Get Action",
-        "description": "One defined action. A credential a legacy definition still carries comes back masked.\n\nSo do the path and value of each change that sets dfe-fetcher's ``signed_files.sites``,\nfor a caller without ``org:read`` over every org.",
+        "description": "One defined action. A credential a legacy definition still carries comes back masked.",
         "operationId": "governance.actions.get",
         "parameters": [
           {
@@ -33503,7 +33503,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Invoke Action",
-        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. So is an action that sets dfe-fetcher's ``signed_files.sites``\nor a mapping that holds it, or moves a ``deploy.service`` to or from dfe-fetcher, from a\ncaller without ``org:read`` over every org. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\nA hunt moved to a results table the runner can't write to is 422 ``invalid_target``.\n``diff`` holds the changes to what the caller may read, and ``not_shown`` names the\nrest. A refusal there gives no reason that depends on what is stored, and is 403\n``action_forbidden`` where its own code would give one.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
+        "description": "Invoke a defined action - gated on the action's OWN required_action.\n\n``body.params`` supplies values for the action's declared params (422 on a\nconstraint violation. Omitted params take their defaults). A hunt or rule\ndocument the action would leave invalid is 422 ``invalid_document``, with the\nhunts API's own message. A change to the infra overlay meets the backing-services\nguards on what the action leaves, dry run included, whatever the caller holds:\n409 ``managed_by_provider`` for a read-only value of a service DFE does not run,\nthen 400 ``scale_down_refused`` where it lowers or un-declares a node or broker\ncount.\nA hunt moved to a results table the runner can't write to is 422 ``invalid_target``.\n``diff`` holds the changes to what the caller may read, and ``not_shown`` names the\nrest. A refusal there gives no reason that depends on what is stored, and is 403\n``action_forbidden`` where its own code would give one.\nDirect commit in dev/solo. A production+team invoke is routed to a review PR (or\n409 ``review_required`` when no forge is configured).",
         "operationId": "governance.actions.invoke",
         "parameters": [
           {
@@ -33719,7 +33719,7 @@
           "Governed Ops: Actions"
         ],
         "summary": "Create Action",
-        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads. 409 ``setting_refused``\nwhere it sets dfe-fetcher's ``signed_files.sites`` or a mapping that holds it, or moves\na ``deploy.service`` to or from dfe-fetcher, and the caller has no ``org:read`` over\nevery org. 409 ``file_unreadable`` where the stored action of that name can't be loaded,\nso delete it first.",
+        "description": "Define or replace an action.\n\n400 ``credential_in_action`` where a change targets a credential: the definition\nis committed to the deploy repo, so a credential in it is plaintext in history.\n403 where the caller lacks write on a class the action changes, and 403\n``action_forbidden`` where it changes the orgs a hunt reads. 409 ``file_unreadable``\nwhere the stored action of that name can't be loaded, so delete it first.",
         "operationId": "governance.admin.actions",
         "requestBody": {
           "content": {

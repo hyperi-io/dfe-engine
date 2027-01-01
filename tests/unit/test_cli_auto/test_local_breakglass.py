@@ -423,21 +423,6 @@ def test_unset_removes_key(repo: Path):
     assert _head_message(repo).startswith("[BREAK-GLASS] ")
 
 
-@pytest.mark.parametrize(("verb", "value"), [("set", ["{}"]), ("unset", [])])
-def test_a_signed_files_site_is_not_named_in_the_commit(repo: Path, verb: str, value: list[str]):
-    site = "config.signed_files.sites.north"
-    GitCrud(GitopsRepo(local_path=str(repo), push=False), default_registry()).set_key(
-        "helmvars", "receiver-default", f"{site}.public_keys_file", "/keys", "test"
-    )
-    args = [verb, "helmvars", "receiver-default", site, *value]
-
-    result = _run(repo, [*args, "--reason", "rogue pod", "--yes", "--no-push"])
-
-    assert result.exit_code == 0, result.output
-    subject = _head_message(repo).splitlines()[0]
-    assert subject == f"[BREAK-GLASS] cfg(receiver-default): {verb} config"
-
-
 def test_revert_undoes_a_commit(repo: Path):
     setres = _run(
         repo,
