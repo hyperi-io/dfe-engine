@@ -21,7 +21,6 @@ from dfe_engine.gitcrud import (
 )
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError
 from dfe_engine.gitcrud.engine import UnreadableResourceError
-from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops.repo import GitopsPathEscapeError, GitopsRepo
 
 
@@ -98,19 +97,6 @@ def test_delete_key_reverts(crud):
     crud.delete_key("helmvars", "receiver-default", "replicaCount", actor="bob")
     doc = crud.get("helmvars", "receiver-default")
     assert "replicaCount" not in doc
-
-
-def test_a_signed_files_site_is_not_named_in_a_default_message(crud):
-    site = "config.signed_files.sites.north"
-    crud.set_key("helmvars", "receiver-default", site, {}, actor="bob")
-    crud.delete_key("helmvars", "receiver-default", site, actor="bob")
-
-    entries, _ = read_log(crud)
-
-    assert [entry.summary for entry in entries] == [
-        "helmvars(receiver-default): delete config by bob",
-        "helmvars(receiver-default): set config by bob",
-    ]
 
 
 def test_list_returns_names(crud):

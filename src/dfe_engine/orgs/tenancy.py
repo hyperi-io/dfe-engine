@@ -278,83 +278,11 @@ def _binding(tenancy: Tenancy, credential: IngestCredential) -> dict[str, Any]:
     return {"orgs": list(dict.fromkeys(orgs)), "default_org": tenancy.tenant_id(default)}
 
 
-def _sets_signed_sites(name: str) -> bool:
-    """Whether environment *name* sets dfe-fetcher's ``signed_files.sites``, or all around it."""
-    from dfe_engine.appmgmt import contract
-
-    setting = contract.env_setting("dfe-fetcher", name)
-    return _at_signed_sites(setting)
-
-
-def _env_sets_signed_sites(env: dict[str, Any]) -> bool:
-    from dfe_engine.appmgmt import contract
-
-    # By composed name, because a value can carry a second assignment.
-    return any(_sets_signed_sites(name) for name in contract.compose_env(env))
-
-
-def _at_signed_sites(setting: str) -> bool:
-    return setting == "signed_files" or f"{setting}.".startswith("signed_files.sites.")
-
-
-def writes_signed_sites(path: str, value: Any = None, *, roots: bool = True) -> bool:
-    """Whether writing *value* at *path* of an overlay sets dfe-fetcher's ``signed_files.sites``.
-
-    Args:
-        path: The dot path written or removed.
-        value: What is written there, None for a removal.
-        roots: Whether writing a whole ``config`` or ``extraEnv`` always counts. Where False,
-            only one whose *value* holds the setting does.
-    """
-    from dfe_engine.appmgmt import contract
-
-    root, _, inner = path.partition(".")
-    if root not in (contract.CONFIG_ROOT, "configOverrides", contract.ENV_ROOT):
-        return False
-    if not inner and roots:
-        return True
-    written = {inner: value} if inner else value
-    if not isinstance(written, dict):
-        return False
-    if root == contract.ENV_ROOT:
-        return _env_sets_signed_sites(written)
-    return any(_at_signed_sites(str(key)) for key in written)
-
-
-def logged_path(path: str, value: Any = None) -> str:
-    """The path a commit, a review and the audit log give for a write of *value* at *path*.
-
-    Every write that sets dfe-fetcher's ``signed_files.sites`` gives ``config``.
-    """
-    from dfe_engine.appmgmt import contract
-
-    return contract.CONFIG_ROOT if writes_signed_sites(path, value, roots=False) else path
-
-
 def without_relays(doc: Any) -> Any:
-    """*doc* with every remote site left out.
-
-    That is each ``ingest_bindings`` entry that carries ``relay``, and dfe-fetcher's
-    ``signed_files.sites``, set by an environment name or not. A mapping that held
-    nothing but those sites goes with them.
-    """
-    from dfe_engine.appmgmt import contract
-
+    """*doc* with every ``ingest_bindings`` entry that carries ``relay`` left out."""
     if not isinstance(doc, dict):
         return doc
-    shown = {}
-    for key, value in doc.items():
-        if _sets_signed_sites(str(key)):
-            continue
-        kept = without_relays(value)
-        if isinstance(kept, dict):
-            if key == "signed_files":
-                kept.pop("sites", None)
-            elif key == contract.ENV_ROOT:
-                kept = {n: v for n, v in kept.items() if not _env_sets_signed_sites({n: v})}
-            if value and not kept:
-                continue
-        shown[key] = kept
+    shown = {key: without_relays(value) for key, value in doc.items()}
     bindings = shown.get("ingest_bindings")
     if isinstance(bindings, dict) and isinstance(bound := bindings.get("credentials"), dict):
         plain = {

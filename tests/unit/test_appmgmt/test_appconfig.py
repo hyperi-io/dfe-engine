@@ -739,11 +739,6 @@ class TestOneContainerForEverySource:
             ),
             # One process stamps one org on everything it emits.
             ({"config__org_id": "acme"}, ": its config.org_id differs from okta-a's"),
-            # A hint reaches callers who may not know that a site is stored.
-            (
-                {"config__signed_files__sites__north__writes": []},
-                "; the engine log has the reason",
-            ),
         ],
     )
     def test_an_instance_the_one_process_cannot_take_is_named_and_not_run(

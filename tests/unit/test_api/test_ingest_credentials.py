@@ -40,7 +40,7 @@ from dfe_engine.api.v1 import ingest as ingest_api
 from dfe_engine.api.v1 import ingest_credentials as credentials_api
 from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
-from dfe_engine.appmgmt import appconfig, catalogue, contract, derived, instances
+from dfe_engine.appmgmt import appconfig, catalogue, derived, instances
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud, default_registry
 from dfe_engine.gitcrud.engine import get_path, set_path
 from dfe_engine.gitops.repo import (
@@ -105,7 +105,6 @@ BASE = "/api/v1/orgs/acme/ingest-credentials"
 CREATE = {"If-None-Match": "*"}
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
 RECEIVER_APP = "/api/v1/apps/dfe-receiver/main"
-FETCHER_OVERLAY = "dfe-fetcher-main-values"
 
 
 @pytest.fixture
@@ -630,27 +629,6 @@ def _wire(app, tmp_path, remote: tuple[Path, str] | None = None) -> GitCrud:
         message="test: deploy receiver",
     )
     return gc
-
-
-def _fetcher_overlay(site: str, service: str = "dfe-fetcher") -> dict:
-    """An overlay of *service* that sets *site* each way signed files take one, or takes none."""
-    doc = {"deploy": {"service": service, "instance": "main"}}
-    if not site:
-        return doc
-    writes = [{"org": "acme", "sources": ["dns"]}]
-    signed = {"signed_files": {"path": "/landing", "sites": {site: {"writes": writes}}}}
-    env = "DFE_FETCHER_SIGNED_FILES"
-    return doc | {
-        "config": signed,
-        "configOverrides": signed,
-        "extraEnv": {
-            env: f"{{sites: {{{site}: {{}}}}}}",
-            f"{env}__SITES": f"{{{site}: {{}}}}",
-            f"{env}__SITES__{site.upper()}__PUBLIC_KEYS_FILE": "/keys",
-            f"{env}__PATH": "/landing",
-            "LANG": f"C\n{env}__SITES__{site.upper()}={{}}",
-        },
-    }
 
 
 def _engineer(app, api_settings) -> TestClient:
@@ -4023,207 +4001,6 @@ class TestARelayCredential:
             assert "north" not in scoped.text, url
             assert "agents" in scoped.text, url
 
-    def test_nor_any_site_whose_signed_files_dfe_fetcher_reads(
-        self, client, app, admin_headers, api_settings, tmp_path
-    ):
-        gc = _wire(app, tmp_path)
-        overlay = FETCHER_OVERLAY
-        gc.put("helmvars", overlay, _fetcher_overlay("north"), "test", message="test: deploy")
-        engineer = _engineer(app, api_settings)
-        app_url = "/api/v1/apps/dfe-fetcher/main"
-        vars_url = f"/api/v1/helm/files/{overlay}/vars"
-
-        def answers(caller, headers):
-            stale = {**headers, "If-Match": "0" * 40}
-            level = f"{vars_url}/config.logging.level"
-            return {
-                "values": caller.get(f"{app_url}/values", headers=headers),
-                "config": caller.get(f"{app_url}/config", headers=headers),
-                "vars": caller.get(f"{vars_url}?page_size=200", headers=headers),
-                "stale": caller.put(level, json={"value": "debug"}, headers=stale),
-            }
-
-        shown, narrowed = answers(client, admin_headers), answers(engineer, {})
-        for read, resp in narrowed.items():
-            assert resp.status_code == shown[read].status_code == (409 if read == "stale" else 200)
-            assert "north" in shown[read].text.lower(), read
-            assert "north" not in resp.text.lower(), read
-            assert "/landing" in resp.text, read
-
-    def test_nor_a_mapping_that_held_nothing_else(
-        self, client, app, admin_headers, api_settings, tmp_path
-    ):
-        gc = _wire(app, tmp_path)
-        engineer = _engineer(app, api_settings)
-        # A mapping stored empty stays.
-        bare = _fetcher_overlay("") | {"resources": {}}
-        signed = {"signed_files": {"sites": {"north": {}}}}
-        env = {"DFE_FETCHER_SIGNED_FILES__SITES__NORTH": "{}"}
-        sites = bare | {"config": signed, "configOverrides": signed, "extraEnv": env}
-
-        shown = []
-        for doc in (bare, sites):
-            gc.put("helmvars", FETCHER_OVERLAY, doc, "test", message="test: deploy")
-            resp = engineer.get("/api/v1/apps/dfe-fetcher/main/values")
-            assert resp.status_code == 200, resp.text
-            shown.append(resp.json()["values"])
-
-        assert shown == [bare, bare]
-
-    def test_nor_a_write_of_one_or_an_action_that_sets_one(
-        self, client, app, admin_headers, api_settings, tmp_path
-    ):
-        gc = _wire(app, tmp_path)
-        gc.put("helmvars", FETCHER_OVERLAY, _fetcher_overlay(""), "test", message="test: deploy")
-        engineer = _engineer(app, api_settings)
-        sites = "config.signed_files.sites"
-        var = f"/api/v1/helm/files/{FETCHER_OVERLAY}/vars/{sites}.north"
-        key = {"$param": "key"}
-        enum = {"type": "enum", "values": ["/north.pub", "/north.pem"], "default": "/north.pub"}
-        branches = {"$param": "key", "map": {"/north.pub": {"north": {}}, "/north.pem": {}}}
-        changes = {
-            "literal": ({}, f"{sites}.north", {}),
-            "whole": ({}, "config", {"signed_files": {"sites": {"north": {"writes": 1}}}}),
-            "bare": ({"key": enum}, f"{sites}.north.public_keys_file", key),
-            "mapped": ({"key": enum}, sites, branches),
-        }
-
-        with _logged() as lines:
-            written = [
-                client.put(var, json={"value": {}}, headers=admin_headers),
-                client.delete(var, headers=admin_headers),
-            ]
-        for name, (params, path, value) in changes.items():
-            change = {"cls": "helmvars", "name": FETCHER_OVERLAY, "path": path, "value": value}
-            body = {"name": name, "params": params, "changes": [change]}
-            actions = "/api/v1/governance/admin/actions"
-            written.append(client.post(actions, json=body, headers=admin_headers))
-        # Its change names no class, so the definition doesn't load.
-        broken = {"name": "broken", "changes": [{"path": f"{sites}.north", "value": {}}]}
-        gc.put("actions", "broken", broken, "test", message="test: define")
-
-        assert [resp.is_success for resp in written] == [True] * 6, [r.text for r in written]
-        audited = [line for line in lines if "resource.helmvars.updated" in line]
-        assert len(audited) == 2, lines
-        assert "north" not in "".join(audited)
-        classes = "/api/v1/gitops/classes"
-        reads = {
-            "/api/v1/gitops/log": False,
-            "/api/v1/apps/dfe-fetcher/main/history": False,
-        }
-        unloadable = f"{classes}/actions/resources/broken/vars"
-        for name in changes:
-            reads[f"/api/v1/governance/actions/{name}"] = True
-            reads[f"{classes}/actions/resources/{name}/vars"] = True
-        for url, operator_sees in reads.items():
-            shown = client.get(url, headers=admin_headers)
-            resp = engineer.get(url)
-            assert (shown.status_code, resp.status_code) == (200, 200), (url, resp.text)
-            assert ("north" in shown.text) is operator_sees, (url, shown.text)
-            assert "north" not in resp.text, (url, resp.text)
-            assert "signed_files" not in resp.text, (url, resp.text)
-        for caller in (client, engineer):
-            headers = admin_headers if caller is client else None
-            resp = caller.get(unloadable, headers=headers)
-            assert resp.status_code == 409, resp.text
-            assert "north" not in resp.text, resp.text
-            assert "signed_files" not in resp.text, resp.text
-
-    @pytest.mark.parametrize(
-        ("overlay", "path", "value", "removable"),
-        [
-            (FETCHER_OVERLAY, "config", {}, True),
-            (FETCHER_OVERLAY, "config.signed_files", {"path": "/landing"}, True),
-            (FETCHER_OVERLAY, "config.signed_files.sites", {}, True),
-            (FETCHER_OVERLAY, "config.signed_files.sites.north.public_keys_file", "/keys", True),
-            (FETCHER_OVERLAY, "config.signed_files.sites.north.token", contract.REDACTED, True),
-            (FETCHER_OVERLAY, "configOverrides.signed_files.sites", {}, True),
-            (FETCHER_OVERLAY, "extraEnv", {}, True),
-            (FETCHER_OVERLAY, "extraEnv.DFE_FETCHER_SIGNED_FILES", "{}", True),
-            (FETCHER_OVERLAY, "extraEnv.dfe_fetcher__signed_files__sites", "{}", True),
-            (FETCHER_OVERLAY, "extraEnv.LANG", "C\nDFE_FETCHER_SIGNED_FILES__SITES={}", False),
-            (FETCHER_OVERLAY, "deploy.service", "dfe-loader", False),
-            (FETCHER_OVERLAY, "deploy", {"service": "dfe-loader", "instance": "main"}, False),
-            ("other-values", "deploy.service", "dfe-fetcher", False),
-            ("feeds-values", "config", {}, True),
-            ("other-values", "config", {"signed_files": {"sites": {}}}, False),
-            ("other-values", "extraEnv", {"DFE_FETCHER_SIGNED_FILES__SITES": "{}"}, False),
-        ],
-    )
-    def test_only_a_caller_with_system_scope_writes_the_sites_dfe_fetcher_reads(
-        self, client, app, admin_headers, api_settings, tmp_path, overlay, path, value, removable
-    ):
-        gc = _wire(app, tmp_path)
-        engineer = _engineer(app, api_settings)
-        service = "dfe-loader" if overlay == "other-values" else "dfe-fetcher"
-        change = {"cls": "helmvars", "name": overlay, "path": path}
-        define = {"name": "mine", "changes": [{**change, "value": value}]}
-        branches = {"$param": "to", "map": {"on": value, "off": "off"}}
-        branched = {
-            "name": "mine",
-            "params": {"to": {"type": "enum", "values": ["off", "on"], "default": "off"}},
-            "changes": [{**change, "value": branches}],
-        }
-        gc.put("actions", "stored", {**define, "name": "stored"}, "test", message="test: define")
-
-        def answers(caller, headers):
-            actions = "/api/v1/governance/admin/actions"
-            invoke = "/api/v1/governance/actions/stored/invoke"
-            var = f"/api/v1/helm/files/{overlay}/vars/{path}"
-            config = "/api/v1/apps/dfe-fetcher/main/config"
-            send = functools.partial(caller.request, headers=headers)
-            found = {
-                "define": send("POST", actions, json=define),
-                "define a branch": send("POST", actions, json=branched),
-                "validate": send("POST", f"{actions}/validate", json=define),
-                "validate a branch": send("POST", f"{actions}/validate", json=branched),
-                "preview": send("POST", invoke, params={"dry_run": True}),
-                "invoke": send("POST", invoke),
-                "set var": send("PUT", var, json={"value": value}),
-            }
-            if removable:
-                found["revert var"] = send("DELETE", var)
-            if overlay == FETCHER_OVERLAY:
-                found["set config"] = send("PUT", config, json={"changes": {path: value}})
-                found["create"] = send(
-                    "POST",
-                    "/api/v1/apps/dfe-fetcher/instances",
-                    json={"instance": "extra", "values": {path: value}},
-                )
-                if removable:
-                    found["clear config"] = send("DELETE", config, params={"path": path})
-            return found
-
-        told = {}
-        rule = "takes system scope: only a caller with org:read over every org"
-        for site in ("", "north"):
-            doc = _fetcher_overlay(site, service)
-            gc.put("helmvars", overlay, doc, "test", message="test: deploy")
-            head = gc.head_revision()
-            refused = answers(engineer, {})
-            assert gc.head_revision() == head
-            for route, resp in refused.items():
-                assert rule in resp.text, (route, resp.text)
-                body = resp.json()
-                if route.startswith("validate"):
-                    assert (resp.status_code, body["valid"], body["diff"]) == (200, False, [])
-                    told.setdefault(route, []).append(body["errors"])
-                    continue
-                ran = route in ("preview", "invoke")
-                expected = (422, "invalid_document") if ran else (409, "setting_refused")
-                assert (resp.status_code, body["code"]) == expected, (route, resp.text)
-                told.setdefault(route, []).append(body["detail"])
-        for route, (without, held) in told.items():
-            assert without == held, route
-            assert "north" not in str(held), route
-
-        allowed = answers(client, admin_headers)
-        for route, resp in allowed.items():
-            assert "system scope" not in resp.text, (route, resp.text)
-        # A mask with nothing stored under it is refused whoever sends it.
-        written = allowed["set var"]
-        assert written.is_success is (value != contract.REDACTED), written.text
-
     def test_validating_an_action_with_no_deploy_repo_is_503(self, client, app, api_settings):
         app.state.gitcrud = None
         change = {"cls": "helmvars", "name": "feeds-values", "path": "config", "value": {}}
@@ -4233,43 +4010,6 @@ class TestARelayCredential:
         )
 
         assert (resp.status_code, resp.json()["code"]) == (503, "not_configured"), resp.text
-
-    def test_a_setting_beside_them_takes_the_overlay_grant_alone(
-        self, client, app, admin_headers, api_settings, tmp_path
-    ):
-        gc = _wire(app, tmp_path)
-        doc = _fetcher_overlay("north")
-        gc.put("helmvars", FETCHER_OVERLAY, doc, "test", message="test: deploy")
-        engineer = _engineer(app, api_settings)
-        config = "/api/v1/apps/dfe-fetcher/main/config"
-        var = f"/api/v1/helm/files/{FETCHER_OVERLAY}/vars"
-        actions = "/api/v1/governance"
-        beside = {
-            "cls": "helmvars",
-            "name": FETCHER_OVERLAY,
-            "path": "config.signed_files.interval_secs",
-            "value": 30,
-        }
-        env_path = "extraEnv.DFE_FETCHER_SIGNED_FILES__PATH"
-        south = f"{var}/config.signed_files.sites.south"
-
-        landed = [
-            engineer.put(config, json={"changes": {"config.signed_files.enabled": True}}),
-            engineer.put(f"{var}/config.signed_files.path", json={"value": "/files"}),
-            engineer.put(f"{var}/{env_path}", json={"value": "/files"}),
-            engineer.post(f"{actions}/admin/actions", json={"name": "beside", "changes": [beside]}),
-            engineer.post(f"{actions}/actions/beside/invoke"),
-            engineer.delete(config, params={"path": env_path}),
-            client.put(south, json={"value": {}}, headers=admin_headers),
-        ]
-
-        assert [r.is_success for r in landed] == [True] * 7, [r.text for r in landed]
-        assert gc.get("helmvars", FETCHER_OVERLAY)["config"]["signed_files"] == {
-            "enabled": True,
-            "path": "/files",
-            "interval_secs": 30,
-            "sites": {**doc["config"]["signed_files"]["sites"], "south": {}},
-        }
 
     def test_nor_is_a_caller_who_may_not_list_one_answered_with_it(
         self, client, app, admin_headers, api_settings, sources, tmp_path

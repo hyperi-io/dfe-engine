@@ -73,7 +73,6 @@ from dfe_engine.gitops.repo import (
     GitopsRepo,
 )
 from dfe_engine.manifest import ManifestError
-from dfe_engine.orgs.tenancy import logged_path
 from dfe_engine.settings import get_settings
 from dfe_engine.source.site_writes import SourceBoundError
 from dfe_engine.yaml_utils import yaml_dump_string
@@ -665,7 +664,7 @@ def set_cmd(
     _safety_warn(cls, name, before, after, yes=yes)
     reason = _resolve_reason(reason, allow_prompt=not yes)
     _guard(repo_path=crud.repo_path, diff_text=_yaml_diff(before, after), yes=yes)
-    msg = _bg_message_for_class(crud, cls, name, f"set {logged_path(path, val)}", actor, reason)
+    msg = _bg_message_for_class(crud, cls, name, f"set {path}", actor, reason)
     result = crud.set_key(cls, name, path, val, actor, message=msg)
     typer.echo(f"committed {result.commit_sha or '(unchanged)'}")
     _finish_write(crud, push=push, yes=yes)
@@ -692,7 +691,7 @@ def unset_cmd(
     _safety_warn(cls, name, before, after, yes=yes)
     reason = _resolve_reason(reason, allow_prompt=not yes)
     _guard(repo_path=crud.repo_path, diff_text=_yaml_diff(before, after), yes=yes)
-    msg = _bg_message_for_class(crud, cls, name, f"unset {logged_path(path)}", actor, reason)
+    msg = _bg_message_for_class(crud, cls, name, f"unset {path}", actor, reason)
     result = crud.delete_key(cls, name, path, actor, message=msg)
     typer.echo(f"committed {result.commit_sha or '(unchanged)'}")
     _finish_write(crud, push=push, yes=yes)

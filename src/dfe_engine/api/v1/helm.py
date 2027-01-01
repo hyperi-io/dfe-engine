@@ -26,9 +26,7 @@ from scalo.api import ListParams, Page, ProblemError, paginate
 from dfe_engine.api.deps import (
     CurrentUser,
     is_action_allowed,
-    refuse_signed_sites,
     require_action,
-    sees_relays,
     shown_bindings,
 )
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -47,7 +45,6 @@ from dfe_engine.gitcrud.commit_policy import (
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, flatten
 from dfe_engine.gitcrud.routing import ReviewRequiredError, route_write
 from dfe_engine.governance import ACTION_CLASS, ActionStore, PolicyStore, ProtectedVarError
-from dfe_engine.orgs.tenancy import logged_path, writes_signed_sites
 
 router = APIRouter(prefix="/helm", tags=["Governed Ops: Helm Vars"], dependencies=[WRITE_TURN])
 
@@ -128,7 +125,7 @@ def shown_vars(request: Request, user: Any, gc: GitCrud, cls: str, name: str) ->
         ResourceNotFoundError: The resource does not exist. The caller maps it.
     """
     if cls == ACTION_CLASS:
-        doc = ActionStore(gc).shown_doc(name, sites=sees_relays(request, user, "org_read"))
+        doc = ActionStore(gc).shown_doc(name)
     else:
         doc = gc.get(cls, name)
     try:
@@ -176,8 +173,6 @@ def set_var_governed(
     check_name(name)
     gc = gitcrud_of(request)
     settings = request.app.state.settings
-    if cls == _CLASS:
-        refuse_signed_sites(request, user, name, [(path, value)])
 
     stored = _stored_doc(gc, cls, name)
     # The vars routes read credentials masked, so one written back as read keeps its value.
@@ -192,12 +187,11 @@ def set_var_governed(
 
     protected = enforce_protected(request, user, cls, name, path)
 
-    named = logged_path(path, value)
     msg = build_message(
         CommitContext(
             ctype="cfg",
             scope=name,
-            summary=f"set {named.split('.')[-1]}",
+            summary=f"set {path.split('.')[-1]}",
             actor=user.user_id,
             role="helmvars:write",
             base_revision=if_match or "",
@@ -210,8 +204,7 @@ def set_var_governed(
         )
 
     # The review PR's text leaves the deploy repo, so a credential is named, not shown.
-    hides = writes_signed_sites(path, value, roots=False)
-    shown = "" if hides else f"={contract.shown_var(stored, path, value)!r}"
+    shown = contract.shown_var(stored, path, value)
     try:
         outcome = route_write(
             gc=gc,
@@ -219,11 +212,11 @@ def set_var_governed(
             environment=settings.env,
             mode=settings.gitops.mode,
             rbac_class=cls,
-            resource=f"{cls}/{name}:{named}",
+            resource=f"{cls}/{name}:{path}",
             actor=user.user_id,
             protected=protected,
-            title=f"cfg({name}): set {named}",
-            body=f"Governed helm-var change to {name} ({named}{shown}) "
+            title=f"cfg({name}): set {path}",
+            body=f"Governed helm-var change to {name} ({path}={shown!r}) "
             f"by {user.user_id}. Opened for review because production+team may "
             "not commit straight to main.",
             write=_write,
@@ -237,7 +230,7 @@ def set_var_governed(
         cls,
         name,
         "updated",
-        {"path": named, "commit": outcome.commit_sha, "pr": outcome.pr_url},
+        {"path": path, "commit": outcome.commit_sha, "pr": outcome.pr_url},
     )
     return WriteResult(
         changed=outcome.changed,
@@ -258,8 +251,6 @@ def delete_var_governed(cls: str, name: str, path: str, user: Any, request: Requ
     check_name(name)
     gc = gitcrud_of(request)
     settings = request.app.state.settings
-    if cls == _CLASS:
-        refuse_signed_sites(request, user, name, [(path, None)])
     try:
         validate_revert(
             _stored_doc(gc, cls, name), path, keda_by_default=scaling.keda_by_default(cls, name)
@@ -267,7 +258,6 @@ def delete_var_governed(cls: str, name: str, path: str, user: Any, request: Requ
     except CommitPolicyError as exc:
         raise ProblemError(403, str(exc), code="policy_violation") from exc
     protected = enforce_protected(request, user, cls, name, path)
-    named = logged_path(path)
 
     def _write(branch: str):
         return gc.delete_key(cls, name, path, user.user_id, branch=branch)
@@ -279,17 +269,17 @@ def delete_var_governed(cls: str, name: str, path: str, user: Any, request: Requ
             environment=settings.env,
             mode=settings.gitops.mode,
             rbac_class=cls,
-            resource=f"{cls}/{name}:{named}",
+            resource=f"{cls}/{name}:{path}",
             actor=user.user_id,
             protected=protected,
-            title=f"cfg({name}): revert {named}",
-            body=f"Revert helm-var {name} ({named}) by {user.user_id}. Opened for "
+            title=f"cfg({name}): revert {path}",
+            body=f"Revert helm-var {name} ({path}) by {user.user_id}. Opened for "
             "review because production+team may not commit straight to main.",
             write=_write,
         )
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
-    audit_resource_change(user.user_id, cls, name, "updated", {"path": named, "revert": True})
+    audit_resource_change(user.user_id, cls, name, "updated", {"path": path, "revert": True})
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,
@@ -341,10 +331,7 @@ def set_var(
     """Set a helm var.
 
     A direct commit in dev or solo, and routed to a review PR (or 409
-    'review_required') in production+team. 409 on a stale If-Match, 403 if protected. 409
-    ``setting_refused`` for dfe-fetcher's ``signed_files.sites`` or a mapping that holds it,
-    or for a ``deploy.service`` moved to or from dfe-fetcher, from a caller without
-    ``org:read`` over every org.
+    'review_required') in production+team. 409 on a stale If-Match, 403 if protected.
     """
     return set_var_governed(_CLASS, name, path, body.value, user, request, if_match)
 
@@ -358,7 +345,6 @@ def delete_var(name: str, path: str, user: CurrentUser, request: Request) -> Wri
     """Revert a helm var to its chart default.
 
     Routed like set_var (a PR in prod+team). 403 if protected, since reverting a
-    locked var changes it as surely as setting it. 409 ``setting_refused`` as set_var
-    answers it.
+    locked var changes it as surely as setting it.
     """
     return delete_var_governed(_CLASS, name, path, user, request)
