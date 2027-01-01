@@ -467,9 +467,19 @@ def test_the_attach_reads_the_sign_in_providers_again(tmp_path: Path):
     assert rebuilt
 
 
-@pytest.mark.parametrize("name", ["organisation", "auth"])
-def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path, name: str):
-    bad = f"governance/settings/{name}.yaml"
+def test_an_unreadable_organisation_doc_leaves_the_api_up_to_replace_it(tmp_path: Path):
+    bad = "governance/settings/organisation.yaml"
+    with _engine(tmp_path) as (client, headers):
+        _bring_the_forge_up(tmp_path, {bad: "name: [unclosed\n"})
+        attached = _eventually(
+            lambda: client.get("/api/v1/sources", headers=headers).status_code == 200
+        )
+
+    assert attached
+
+
+def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path):
+    bad = "governance/settings/auth.yaml"
     with _engine(tmp_path) as (client, headers):
         uncloned = client.get("/api/v1/sources", headers=headers)
         remote = _bring_the_forge_up(tmp_path, {bad: "name: [unclosed\n"})

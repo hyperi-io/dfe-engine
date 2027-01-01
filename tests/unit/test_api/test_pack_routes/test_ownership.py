@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from dulwich import porcelain
 
+from dfe_engine.api.v1 import packs as packs_api
 from dfe_engine.appmgmt import instances
 from dfe_engine.gitops.repo import GitopsUnavailableError
 from dfe_engine.orgs.registry import OrgRegistry
@@ -950,3 +951,24 @@ def test_an_update_keeps_the_default_a_first_install_filled(bench: Bench) -> Non
     assert before
     assert bench.crud.get("sources", "deliveries")["display_name"] == before
     assert actions(updated)["sources/deliveries"] == "unchanged"
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["deleted", "deleted-and-made-again"])
+def test_an_org_deleted_while_a_pack_is_installed_is_left_off_it(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, again: bool
+) -> None:
+    commit = packs_api._commit
+
+    def org_goes_first(*args: Any) -> Any:
+        bench.app.state.org_registry.delete("org_b")
+        if again:
+            bench.app.state.org_registry.create("org_b")
+        return commit(*args)
+
+    monkeypatch.setattr(packs_api, "_commit", org_goes_first)
+
+    installed = bench.install(BAKERY, orgs=["org_a", "org_b"])
+
+    assert bench.crud.get("packs", BAKERY)["orgs"] == ["org_a"]
+    assert bench.crud.get("hunts", HUNT)["customers"] == ["org_a"]
+    assert [w for w in installed["warnings"] if "'org_b'" in w]

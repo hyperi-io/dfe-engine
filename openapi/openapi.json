@@ -12229,7 +12229,7 @@
           "Ingest rules"
         ],
         "summary": "Open Ingest Listener",
-        "description": "Let a listener take requests without a token again.\n\nOnly a listener no accepted ingest credential lists can be opened. A record it then\ntakes lands under the default tenant id. Opening an open listener changes nothing.",
+        "description": "Let a listener take requests without a token again.\n\nOnly a listener no accepted ingest credential lists can be opened, and none while a\ncredential file cannot be read. A record it then takes lands under the default tenant id. Opening an open listener changes nothing.",
         "operationId": "ingest.listeners.open",
         "parameters": [
           {
@@ -12305,7 +12305,7 @@
             }
           },
           "409": {
-            "description": "listener_in_use: an ingest credential still lists it",
+            "description": "listener_in_use: an ingest credential still lists it. ingest_credentials_unreadable: a credential file, which may list it, cannot be read",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -60941,6 +60941,18 @@
             "type": "boolean",
             "title": "Applied",
             "description": "Whether the DDL was executed against ClickHouse"
+          },
+          "refused": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refused",
+            "description": "Why the last deploy of this version was refused its tenant access rules"
           },
           "review_required": {
             "type": "boolean",

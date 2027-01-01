@@ -329,6 +329,16 @@ class TestUnassignedTenant:
         with pytest.raises(ValueError, match=re.escape(UNASSIGNED_REFUSAL)):
             registry.update("acme", org_ids=["acme", "unassigned"])
 
+    def test_a_stored_org_holding_it_is_unreadable(self, registry: OrgRegistry, tmp_path: Path):
+        registry.create("acme")
+        registry.create("zeta")
+        path = tmp_path / "orgs" / "zeta.yaml"
+        path.write_text(path.read_text().replace("- zeta", "- unassigned"), encoding="utf-8")
+
+        orgs, unreadable = registry.snapshot()
+
+        assert ([org.name for org in orgs], unreadable) == (["acme"], {"zeta"})
+
 
 class TestRefuseHomeDelete:
     def test_rejects(self, homed_registry: OrgRegistry):

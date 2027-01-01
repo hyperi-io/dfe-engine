@@ -11,6 +11,7 @@ The reconcile stands in as a recorder of its own calls, so each test counts what
 ran, and a real prometheus manager counts how each run ended.
 """
 
+import asyncio
 import itertools
 import threading
 import time
@@ -30,7 +31,12 @@ from dfe_engine.governance.ch import (
     note_ch_projection,
     note_ch_rbac_reconciled,
 )
-from dfe_engine.governance.ch.trigger import PROJECTION_SKIPS, RECONCILES, RETRIES
+from dfe_engine.governance.ch.trigger import (
+    PROJECTION_SKIPS,
+    RECONCILES,
+    RETRIES,
+    request_every,
+)
 
 # The gauge an operator alerts on, by the name the scrape carries.
 UNCONVERGED = "ch_rbac_reconcile_unconverged"
@@ -539,3 +545,24 @@ def test_a_new_change_does_not_wait_out_the_back_off(asked_by) -> None:
 
     assert trigger.wait_idle(_WAIT / 2)
     assert recorder.calls == 2
+
+
+@pytest.mark.parametrize(("now", "waited"), [(True, 0.0), (False, 0.3)])
+def test_a_timed_pass_runs_again_with_no_change_asking_for_it(now: bool, waited: float) -> None:
+    reconcile = _Recorder()
+    trigger = ReconcileTrigger(reconcile, settle_seconds=0.0)
+    began = time.monotonic()
+    first: list[float] = []
+
+    async def watch() -> None:
+        ticker = asyncio.create_task(request_every(trigger, 0.3, now=now))
+        async with asyncio.timeout(_WAIT):
+            while reconcile.calls < 2:
+                if reconcile.calls and not first:
+                    first.append(time.monotonic() - began)
+                await asyncio.sleep(0.01)
+        ticker.cancel()
+
+    asyncio.run(watch())
+    trigger.close(_WAIT)
+    assert first[0] >= waited

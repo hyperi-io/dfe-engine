@@ -894,9 +894,7 @@ class TestADirectDeleteIsFinishedByAPass:
         ("production", "solo", False),
     ],
 )
-def test_every_engine_with_a_deploy_repo_runs_its_pass_on_a_timer(
-    api_settings, tmp_path, env, mode, repo
-):
+def test_every_engine_finishes_a_left_delete_on_a_timer(api_settings, tmp_path, env, mode, repo):
     from fastapi.testclient import TestClient
 
     from dfe_engine.api.app import create_app
@@ -916,17 +914,24 @@ def test_every_engine_with_a_deploy_repo_runs_its_pass_on_a_timer(
     with TestClient(application):
         state = application.state
         assert (getattr(state, "merged_deploy_converge", None) is not None) is repo
-        if not repo:
-            return
+        assert (getattr(state, "source_delete_retry", None) is None) is repo
         search = FakeHyperDX()
         state.hyperdx_client = search
         records = SourceDeploymentStore.from_settings(state.settings)
         # Twice, because the pass the engine starts with can take the first.
         for _ in range(2):
-            search.packs["gone"] = {"digest": "", "applied": True, "objects": [], "teams": []}
+            # Only an engine with a deploy repo holds packs to the console.
+            if repo:
+                search.packs["gone"] = {
+                    "digest": "",
+                    "applied": True,
+                    "objects": [],
+                    "teams": [],
+                }
+            search.sources["gone"] = {}
             records.retire_source_records("gone")
             deadline = time.monotonic() + 30
-            while search.packs or "gone" in records.recorded_names():
+            while search.packs or search.sources or "gone" in records.recorded_names():
                 assert time.monotonic() < deadline, "no pass ran by itself"
                 time.sleep(0.05)
 

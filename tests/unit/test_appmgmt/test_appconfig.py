@@ -805,6 +805,25 @@ class TestOneContainerForEverySource:
         assert removed == [f"{FETCHER}-old-a", f"{FETCHER}-old-b"]
         assert appconfig.REMOVE_HINT in appconfig.restart_hints(rendered)
 
+    @pytest.mark.parametrize("service", [FETCHER, VRL], ids=["shared", "per-instance"])
+    def test_a_render_that_may_not_prune_keeps_what_an_instance_it_lacks_left(
+        self, crud, tmp_path, service
+    ):
+        settings = _settings(tmp_path)
+        env_dir = Path(settings.deployment.app_env_dir)
+        env_dir.mkdir(parents=True)
+        _index(settings, service).write_text("unseen\n", encoding="utf-8")
+        env = env_dir / f"{service}-unseen{appconfig.CUSTOM_ENV_SUFFIX}"
+        env.write_text("KEY=1\n", encoding="utf-8")
+        _app_dir(settings, service, "unseen").mkdir(parents=True)
+
+        rendered = appconfig.render(crud, settings, prune=False)
+
+        assert _index(settings, service).read_text(encoding="utf-8") == "unseen\n"
+        assert env.exists()
+        assert _app_dir(settings, service, "unseen").is_dir()
+        assert not [r for r in rendered if r.removed]
+
     def test_a_kubernetes_deployment_renders_nothing_for_it(self, crud, tmp_path):
         # The chart renders one deployment per overlay there, unchanged.
         settings = _settings(tmp_path, target="kubernetes")

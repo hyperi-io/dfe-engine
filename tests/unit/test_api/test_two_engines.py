@@ -116,8 +116,10 @@ def _delete(client, headers):
 
 
 def _edit(client, headers, **body):
-    etag = client.get(AGENTS, headers=headers).headers["ETag"]
-    return client.put(AGENTS, json=body, headers={**headers, "If-Match": etag})
+    read = client.get(AGENTS, headers=headers)
+    if not read.is_success:  # A delete beside it can land first.
+        return read
+    return client.put(AGENTS, json=body, headers={**headers, "If-Match": read.headers["ETag"]})
 
 
 def _edit_off(client, headers):

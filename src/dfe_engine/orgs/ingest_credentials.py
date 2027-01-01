@@ -29,7 +29,7 @@ import builtins
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager, suppress
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Annotated, Literal, get_args
 
@@ -61,6 +61,11 @@ LISTENER_SECTIONS: dict[IngestListener, str] = {
 
 # dfe-receiver takes a site's blocks on these alone and refuses its token on the rest.
 RELAY_LISTENERS: tuple[IngestListener, ...] = ("http", "otlp")
+
+
+def unread_files(names: Iterable[str]) -> str:
+    """The credential files of *names*, as an answer names them."""
+    return ", ".join(f"ingest-credentials/{name}.yaml" for name in sorted(names))
 
 
 def _refuse_repeats(names: Iterable[str], what: str) -> None:
@@ -270,6 +275,7 @@ class IngestCredentialRegistry:
         self._listing = listing
         self._unlisting = unlisting
         self._revoking = revoking
+        self._broken: set[str] = set()
 
     def get(self, name: str) -> IngestCredential | None:
         """The credential named *name*, or None when there is none."""
@@ -281,27 +287,28 @@ class IngestCredentialRegistry:
         return self._read(path)
 
     def list(self) -> builtins.list[IngestCredential]:
-        """Every credential, sorted by id."""
-        found = []
-        for path in sorted(self._dir.glob("*.yaml")):
-            # A credential deleted since the glob is no longer one to list.
-            with suppress(FileNotFoundError):
-                found.append(self._read(path))
-        return found
-
-    def readable(self) -> builtins.list[IngestCredential]:
         """Every credential whose file loads, sorted by id."""
-        found = []
+        return self.scan()[0]
+
+    def scan(self) -> tuple[builtins.list[IngestCredential], frozenset[str]]:
+        """Every credential whose file loads, sorted by id, and the ids of those that do not."""
+        found, broken = [], set()
         for path in sorted(self._dir.glob("*.yaml")):
             try:
                 found.append(self._read(path))
             except Exception as exc:  # a parse, a shape or a read failure all leave it unloadable
-                logger.warning(
-                    "Skipped an ingest credential file that does not load",
-                    path=str(path),
-                    error=str(exc),
-                )
-        return found
+                # Deleted since the glob, unless it is a link to nothing.
+                if isinstance(exc, FileNotFoundError) and not path.is_symlink():
+                    continue
+                broken.add(path.stem)
+                if path.stem not in self._broken:
+                    logger.error(
+                        "Skipped an ingest credential file that does not load",
+                        path=str(path),
+                        error=str(exc),
+                    )
+        self._broken = broken
+        return found, frozenset(broken)
 
     def owned_by(self, org: str) -> builtins.list[IngestCredential]:
         """The credentials *org* owns, sorted by id."""
@@ -312,13 +319,27 @@ class IngestCredentialRegistry:
         return [c for c in self.list() if c.org != org and org in c.named_orgs()]
 
     def refuse_forwarded(self, name: str) -> None:
-        """Raises: SiteForwardedError: Naming each site that forwards to *name*."""
-        relays = [c for c in self.list() if c.relay is not None and name in c.relay.forwards]
+        """Raises: SiteForwardedError: Naming each site or file that forwards to *name*, or may."""
+        found, broken = self.scan()
+        relays = [c for c in found if c.relay is not None and name in c.relay.forwards]
         if relays:
             raise SiteForwardedError(
                 f"Site '{name}' is forwarded to by {', '.join(f"'{c.name}'" for c in relays)}: "
                 "take it out of their forwards first"
             )
+        if unread := [other for other in broken - {name} if self._may_forward(other, name)]:
+            raise SiteForwardedError(
+                f"Site '{name}' may be forwarded to by {unread_files(unread)}, which can't be "
+                "read: fix or remove it first"
+            )
+
+    def _may_forward(self, credential: str, site: str) -> bool:
+        """Whether the file of *credential*, which does not load, could forward to *site*."""
+        try:
+            relay = yaml_load(self._dir / f"{credential}.yaml").get("relay")
+            return relay is not None and site in relay.get("forwards", [])
+        except Exception:  # a file with no such shape to look through leaves it open
+            return True
 
     def check_forwards(self, credential: IngestCredential) -> None:
         """Check that each site *credential* forwards to is one, and that none leads back to it.
@@ -328,15 +349,31 @@ class IngestCredentialRegistry:
         """
         if credential.relay is None:
             return
-        forwards = {c.name: c.relay.forwards for c in self.list() if c.relay is not None}
+        found, broken = self.scan()
+        forwards = {c.name: c.relay.forwards for c in found if c.relay is not None}
+        held = self.get(credential.name)
+        kept = held.relay.forwards if held is not None and held.relay is not None else []
         for first in credential.relay.forwards:
             if first == credential.name:
                 raise RelayForwardError(f"'{first}' is this credential's own site")
+            # A forward already stored was checked when it was added.
+            if first in kept and first in broken:
+                continue
             if first not in forwards:
-                raise RelayForwardError(f"'{first}' is not a relay credential")
+                why = (
+                    f"can't be checked while {unread_files([first])} can't be read"
+                    if first in broken
+                    else "is not a relay credential"
+                )
+                raise RelayForwardError(f"'{first}' {why}")
             seen, left = {first}, [first]
             while left:
-                onward = forwards.get(left.pop(), [])
+                site = left.pop()
+                if site in broken and first not in kept:
+                    raise RelayForwardError(
+                        f"'{first}' can't be checked while {unread_files([site])} can't be read"
+                    )
+                onward = forwards.get(site, [])
                 if credential.name in onward:
                     raise RelayForwardError(f"'{first}' forwards back to '{credential.name}'")
                 left.extend(site for site in onward if site not in seen)
@@ -350,6 +387,7 @@ class IngestCredentialRegistry:
         current: IngestCredential | None = None,
         admit: Callable[[], None] | None = None,
         revoke: Callable[[], None] | None = None,
+        close: bool = True,
     ) -> frozenset[IngestListener]:
         """Create or replace *credential*, closing the listeners it adds first.
 
@@ -361,6 +399,8 @@ class IngestCredentialRegistry:
                 a listener closes and again before the record is placed. What it raises
                 refuses the write.
             revoke: Called after ``admit``, to take a token off before the record drops it.
+            close: False leaves the closed list as it is, for a writer who may not change
+                it, and ``admit`` then has to refuse a listener that needs no token.
 
         Returns:
             The listeners that needed no token until this write.
@@ -396,7 +436,7 @@ class IngestCredentialRegistry:
                 with self._lock:
                     self._require_unmoved(credential.name, held)
                     admit()
-            closed = self._listing(credential, added)
+            closed = self._listing(credential, added) if close else frozenset()
             with self._lock:
                 self._require_unmoved(credential.name, held)
                 if admit is not None:

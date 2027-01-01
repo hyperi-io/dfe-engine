@@ -34,6 +34,7 @@ from dfe_engine.hyperdx.sources import (
     remove_source,
 )
 from dfe_engine.schema.plan import object_names
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 if TYPE_CHECKING:
     from dfe_engine.source.models import Source
@@ -111,7 +112,15 @@ def load_deployed_sources(*, registry: Any, settings: Any) -> list[DeployedSourc
     for source in registry.get_all_sources():
         if not source.deployed_version or registry.is_core(source.source):
             continue
-        deploy = store.load_deploy(source.source, source.deployed_version)
+        try:
+            deploy = store.load_deploy(source.source, source.deployed_version)
+        except (*STORED_YAML_ERRORS, OSError) as exc:
+            logger.warning(
+                "HyperDX source skipped, its deploy record does not load",
+                source=source.source,
+                error=str(exc),
+            )
+            continue
         if deploy is None or deploy.hyperdx_source_columns is None:
             logger.warning(
                 "HyperDX source skipped, its deploy kept no columns, so deploy it again",

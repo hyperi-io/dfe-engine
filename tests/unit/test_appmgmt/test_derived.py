@@ -15,10 +15,12 @@ import pytest
 
 from dfe_engine.appmgmt import derived, instances
 from dfe_engine.gitcrud.engine import ConcurrencyConflictError, get_path
+from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.models import Source, SourceWriteRequest, source_from_write
 from dfe_engine.source.reader import SourceSnapshot
 from dfe_engine.source.registry import SourceNotFoundError
+from tests.support.present import present
 
 from .conftest import FakeRegistry as _Registry
 
@@ -497,6 +499,60 @@ class TestTheStartupReconcileYieldsToMain:
         with pytest.raises(ConcurrencyConflictError):
             _reconcile(crud, _Registry([_receiver_source()]), direct_settings)
         assert instances.read_overlay(crud, app)["replicaCount"] == 7
+
+
+class TestAnUnreadableFile:
+    ACME = Tenancy(orgs=(Org(name="acme", org_ids=["acme-prod"]),))
+    BROKEN = Tenancy(unreadable=frozenset({"acme"}))
+    FETCHED = _fetcher_source()
+    present(FETCHED.versions["1.0.0"].fetcher).org = "acme"
+    EXTERNAL = Source.model_validate(
+        {
+            "source": "theirs",
+            "state": "active",
+            "deployed_version": "1.0.0",
+            "external": {"org": "acme"},
+        }
+    )
+
+    @pytest.mark.parametrize("source", [FETCHED, EXTERNAL], ids=["fetched", "external_topic"])
+    def test_what_is_rendered_for_an_unreadable_org_stands(self, crud, settings, source):
+        loader = instances.instance_of(LOADER, "main")
+        _put(crud, loader, instances.initial_overlay(loader))
+        registry = _Registry([source])
+        _apply(crud, derived.plan(crud, registry, settings, tenancy=self.ACME))
+
+        assert derived.plan(crud, registry, settings, tenancy=self.BROKEN) == []
+
+    def test_a_topic_never_rendered_is_left_out(self, crud, settings):
+        loader = instances.instance_of(LOADER, "main")
+        _put(crud, loader, instances.initial_overlay(loader))
+
+        planned = derived.plan(crud, _Registry([self.EXTERNAL]), settings, tenancy=self.BROKEN)
+        _apply(crud, planned)
+
+        assert "external_topics" not in str(instances.read_overlay(crud, loader))
+
+    @pytest.mark.parametrize(
+        ("named", "told"),
+        [
+            (True, ["ingest credential a can't be read", "ingest credential b can't be read"]),
+            (False, ["an ingest credential file can't be read"]),
+        ],
+    )
+    def test_a_credential_file_is_a_problem_of_the_plan(self, crud, settings, named, told):
+        problems: list[str] = []
+
+        derived.plan(
+            crud,
+            _Registry([]),
+            settings,
+            tenancy=Tenancy(unreadable_credentials=frozenset({"b", "a"})),
+            problems=problems,
+            names_credentials=named,
+        )
+
+        assert problems == told
 
 
 class TestAppsFollowTheTables:

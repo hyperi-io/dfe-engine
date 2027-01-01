@@ -115,7 +115,7 @@ def test_the_target_check_reads_system_columns(ch_client, database, results_tabl
     [
         (
             "Distributed",
-            "TABLE {name} AS {db}.detection ENGINE = Distributed('default', '{db}', 'detection')",
+            "TABLE {name} AS {db}.detection ENGINE = Distributed('{{cluster}}', '{db}', 'detection')",
         ),
         ("Merge", "TABLE {name} AS {db}.detection ENGINE = Merge('{db}', '^detection$')"),
         ("View", "VIEW {name} AS SELECT * FROM {db}.detection"),

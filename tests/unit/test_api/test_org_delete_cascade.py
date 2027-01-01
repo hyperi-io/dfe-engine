@@ -422,6 +422,46 @@ class TestKeysAndTheirFiles:
         assert token not in (app.state.dfe_secrets.get_or_none("ingest/bearer-tokens/http") or "")
 
 
+def _attributed(*, app: FastAPI, org: str) -> list[bool]:
+    """Whether *org*'s two groups and its account each have sensitive attributes."""
+    groups = app.state.group_sensitive_attributes
+    return [
+        bool(groups.get(f"{org}-admins")),
+        bool(groups.get(f"{org}-viewers")),
+        bool(app.state.account_sensitive_attributes.get(f"{org}-user")),
+    ]
+
+
+def _attribute(*, app: FastAPI, org: str) -> None:
+    for name in (f"{org}-admins", f"{org}-viewers"):
+        app.state.group_sensitive_attributes.put(name, {"clearance": "high"})
+    app.state.account_sensitive_attributes.put(f"{org}-user", {"clearance": "high"})
+
+
+class TestSensitiveAttributes:
+    def test_an_org_delete_takes_them(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
+    ):
+        for org in ("globex", "initech"):
+            _attribute(app=app, org=org)
+
+        assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+
+        assert _attributed(app=app, org="globex") == [False, False, False]
+        assert _attributed(app=app, org="initech") == [True, True, True]
+
+    def test_a_new_org_takes_none_left_under_its_name(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient
+    ):
+        app.state.account_store.create("globex-user", PASSWORD, org="globex")
+        _attribute(app=app, org="globex")
+
+        resp = client.post(ORGS, headers=admin_headers, json={"name": "globex"})
+
+        assert resp.status_code == 201, resp.text
+        assert _attributed(app=app, org="globex") == [False, False, False]
+
+
 class TestStoredPasswords:
     def test_an_org_delete_takes_its_clickhouse_passwords(
         self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
@@ -479,6 +519,8 @@ class TestSeedAfterADeadDelete:
         self._dead_delete(
             admin_headers=admin_headers, app=app, client=client, monkeypatch=monkeypatch
         )
+        app.state.account_store.create("acme-user", PASSWORD, org="acme")
+        _attribute(app=app, org="acme")
         api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
         if disk == "still full":
             monkeypatch.setattr(GroupStore, "update", _disk_full)
@@ -488,9 +530,14 @@ class TestSeedAfterADeadDelete:
         with TestClient(again):
             seeded = again.state.org_registry.get("acme") is not None
             members = again.state.group_store.get("acme-admins").members
+            attributed = _attributed(app=again, org="acme")
         _registries.clear()
 
-        assert (seeded, members) == ((True, []) if disk == "freed" else (False, ["free"]))
+        assert (seeded, members, attributed) == (
+            (True, [], [False, False, False])
+            if disk == "freed"
+            else (False, ["free"], [True, True, True])
+        )
 
 
 def test_a_password_that_will_not_delete_fails_the_create_and_not_the_delete(

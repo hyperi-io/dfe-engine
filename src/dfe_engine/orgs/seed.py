@@ -28,7 +28,7 @@ from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.orgs.bound_records import finish_claimed_deletes, key_identifiers
 from dfe_engine.orgs.credential_lock import CredentialLockError
 from dfe_engine.orgs.registry import UnreadableOrgError
-from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_twin, org_role_groups
+from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_clash, org_role_groups
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
@@ -39,12 +39,12 @@ if TYPE_CHECKING:
 SEED_ACTOR = "engine"
 
 
-def _case_clash(*, name: str, registry: OrgRegistry, stores: OrgStores) -> str | None:
-    """A stored org or group that differs from *name*'s only in case, else None."""
+def _name_clash(*, name: str, registry: OrgRegistry, stores: OrgStores) -> str | None:
+    """How a stored org or group keeps *name* from being an org's, else None."""
     for org in registry.list():
         if org.name.lower() == name.lower():
-            return org.name
-    return org_group_twin(group_store=stores.groups, org=name)
+            return f"differs only in case from that of the stored org '{org.name}'"
+    return org_group_clash(group_store=stores.groups, org=name)
 
 
 def _stored_under(*, name: str, registry: OrgRegistry, stores: OrgStores) -> dict[str, int]:
@@ -67,7 +67,7 @@ def _stored_under(*, name: str, registry: OrgRegistry, stores: OrgStores) -> dic
         ),
         "api_keys": sum(k.org == name or not identifiers.isdisjoint(k.groups) for k in keys),
         "providers": sum(provider.org == name for _, provider in providers),
-        "ingest_credentials": sum(c.org == name for c in registry.ingest_credentials.readable()),
+        "ingest_credentials": sum(c.org == name for c in registry.ingest_credentials.list()),
     }
 
 
@@ -127,11 +127,11 @@ def seed_orgs(
                 unreadable=sorted(unreadable),
             )
             continue
-        if (clash := _case_clash(name=seed.name, registry=registry, stores=stores)) is not None:
+        if (clash := _name_clash(name=seed.name, registry=registry, stores=stores)) is not None:
             logger.error(
-                "organisation not seeded: its name differs only in case from a stored one",
+                "organisation not seeded: its name clashes with a stored record",
                 org=seed.name,
-                stored=clash,
+                clash=clash,
             )
             continue
         try:

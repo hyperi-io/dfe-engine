@@ -448,6 +448,12 @@ class GroupStore:
         """The stored group whose name differs from *name* only in case, or None."""
         return case_twin(self._dir, name)
 
+    def snapshot(self) -> tuple[builtins.list[Group], frozenset[str]]:
+        """The groups that load, and the names of those whose files do not."""
+        groups = self.list()
+        stored = {path.stem for path in self._dir.glob("*.yaml")}
+        return groups, frozenset(stored - {group.name for group in groups})
+
     def list(self) -> builtins.list[Group]:
         """Return all groups sorted by name."""
         groups = []

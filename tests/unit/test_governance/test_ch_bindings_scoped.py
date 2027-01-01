@@ -14,11 +14,16 @@ definitions do not declare grants nothing, so it unfences nothing either.
 
 from types import SimpleNamespace
 
+import pytest
+
+from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.roles import RoleConfig, RoleDefinition
 from dfe_engine.clickhouse.role_catalogue import tenant_setting
 from dfe_engine.governance.ch.bindings import derive_group_bindings
 from dfe_engine.governance.ch.bootstrap import reconcile_from_stores
 from dfe_engine.governance.ch.models import group_user_name
+from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import QueryViewSettings, SecretsSettings
 
 TENANT = RoleDefinition(description="a tenant's viewer", permissions=["query:execute"], scoped=True)
@@ -117,7 +122,7 @@ def test_the_reconcile_pins_a_scoped_groups_user_to_its_orgs_tenant_ids(tmp_path
         org_registry=SimpleNamespace(
             snapshot=lambda: ([_org("acme", ["t-acme-1", "t-acme-2"])], frozenset())
         ),
-        group_store=SimpleNamespace(list=lambda: [group]),
+        group_store=SimpleNamespace(snapshot=lambda: ([group], frozenset())),
         role_config=_definitions(tenant_viewer=TENANT),
     )
 
@@ -125,3 +130,59 @@ def test_the_reconcile_pins_a_scoped_groups_user_to_its_orgs_tenant_ids(tmp_path
     pins = [stmt for stmt in client.executed if user in stmt and tenant_setting() in stmt]
     assert len(pins) == 1
     assert pins[0].endswith("= 't-acme-1,t-acme-2' READONLY")
+
+
+_SHARING = "display_name: ''\norg_ids: [t1]\nenabled: true\ncreated_at: ''\nupdated_at: ''\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "user", "secret", "kept"),
+    [
+        pytest.param({"orgs/acme": "{"}, "dfe_org_acme", "ch/orgs/acme", True, id="unreadable-org"),
+        pytest.param(
+            {"orgs/acme": "{", "groups/soc": "org_ids: [acme]\n"},
+            "dfe_grp_soc",
+            "ch/groups/soc",
+            True,
+            id="group-of-an-unreadable-org",
+        ),
+        pytest.param(
+            {"groups/soc": "{"}, "dfe_grp_soc", "ch/groups/soc", True, id="unreadable-group"
+        ),
+        pytest.param({}, "dfe_grp_soc", "ch/groups/soc", False, id="deleted-group"),
+        pytest.param(
+            {"orgs/acme": _SHARING, "orgs/beta": _SHARING},
+            "dfe_org_acme",
+            "ch/orgs/acme",
+            False,
+            id="orgs-sharing-a-tenant-id",
+        ),
+    ],
+)
+def test_a_file_that_cannot_be_read_keeps_its_user(tmp_path, files, user, secret, kept):
+    class _HasUser(_AdminClient):
+        def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+            if "system.users" in sql:
+                prefix = (parameters or {}).get("prefix", "dfe_org_")
+                return SimpleNamespace(result_rows=[(user,)] if user.startswith(prefix) else [])
+            return super().query(sql, parameters)
+
+    for directory in ("orgs", "groups", "secrets"):
+        (tmp_path / directory).mkdir()
+    for name, content in files.items():
+        (tmp_path / f"{name}.yaml").write_text(content)
+    secrets = SecretsSettings(provider="file", path=str(tmp_path / "secrets"))
+    store = build_secrets(secrets)
+    store.put(secret, "old-password")
+    client = _HasUser()
+
+    reconcile_from_stores(
+        client,
+        settings=SimpleNamespace(secrets=secrets, query_views=QueryViewSettings()),
+        org_registry=OrgRegistry(tmp_path / "orgs"),
+        group_store=GroupStore(tmp_path / "groups"),
+    )
+
+    assert (f"DROP USER IF EXISTS `{user}`" in client.executed) is not kept
+    # A sharing org's secret stays until its file stops claiming the id.
+    assert store.exists(secret) is (kept or "orgs/beta" in files)

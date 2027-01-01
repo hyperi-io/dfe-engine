@@ -957,6 +957,7 @@ class RuleCreationService:
                     database=self._data_database or "",
                     tables=named,
                     ahead=dict.fromkeys(named, True),
+                    require_reads=True,
                 )
                 return ran > 0
         except Exception as exc:

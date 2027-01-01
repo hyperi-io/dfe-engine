@@ -18,7 +18,7 @@ All of it is compiled from a :class:`Tenancy` read once per compile, so the apps
 never disagree about which org a tenant id is.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -68,13 +68,13 @@ def _deployed_reads_relay() -> bool:
 
 
 def _settled(
-    read: Callable[[], list[IngestCredential]],
-) -> tuple[IngestCredential, ...]:
+    read: Callable[[], tuple[list[IngestCredential], frozenset[str]]],
+) -> tuple[tuple[IngestCredential, ...], frozenset[str]]:
     """The credentials as they stood at one moment, which one pass over their files can miss."""
     seen = read()
     while (now := read()) != seen:
         seen = now
-    return tuple(seen)
+    return tuple(seen[0]), seen[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +90,8 @@ class Tenancy:
         list_error: Why the closed list could not be read, so every listener is in
             ``token_listeners``.
         relays_read: Whether the deployed dfe-receiver takes a ``relay`` block.
+        unreadable_credentials: The ids of the credential files that do not load, none
+            of which is in ``credentials``.
     """
 
     orgs: tuple[Org, ...] = ()
@@ -99,6 +101,7 @@ class Tenancy:
     unreadable: frozenset[str] = frozenset()
     list_error: Exception | None = None
     relays_read: bool = True
+    unreadable_credentials: frozenset[str] = frozenset()
 
     @classmethod
     def read(cls, registry: OrgRegistry) -> Tenancy:
@@ -127,7 +130,7 @@ class Tenancy:
             closed = frozenset(BEARER_LISTENERS)
             list_error = exc
         orgs, unreadable = registry.snapshot()
-        credentials = _settled(registry.ingest_credentials.list)
+        credentials, unreadable_credentials = _settled(registry.ingest_credentials.scan)
         relays_read = all(c.relay is None for c in credentials) or _deployed_reads_relay()
         return cls(
             orgs=tuple(orgs),
@@ -137,6 +140,7 @@ class Tenancy:
             home=home,
             token_listeners=closed,
             list_error=list_error,
+            unreadable_credentials=unreadable_credentials,
         )
 
     def without_org(self, name: str) -> Tenancy:
@@ -152,12 +156,13 @@ class Tenancy:
         """Whether a relay credential exists and the deployed dfe-receiver reads one."""
         return self.relays_read and any(c.relay is not None for c in self.credentials)
 
-    def relay_blocks(self) -> dict[str, dict[str, Any]]:
+    def relay_blocks(self, unread: Collection[str] = ()) -> dict[str, dict[str, Any]]:
         """Each site's ``relay`` block, for the sites with something left to write.
 
         An org that is disabled or gone leaves ``writes``, and a site with no block leaves
         every other's ``forwards``. dfe-receiver refuses to start on a block with neither,
         or on a forward to a site it does not hold. Empty where it reads no ``relay``.
+        A name in *unread* is taken to be a site with a block.
         """
         if not self.relays_read:
             return {}
@@ -177,6 +182,8 @@ class Tenancy:
                     for tenant in dict.fromkeys(self.tenant_ids(entry.org))
                 )
             blocks[credential.name] = {"writes": writes, "forwards": credential.relay.forwards}
+        for name in unread:
+            blocks[name] = {"writes": [], "forwards": [], "unread": True}
         while True:
             for block in blocks.values():
                 block["forwards"] = [site for site in block["forwards"] if site in blocks]

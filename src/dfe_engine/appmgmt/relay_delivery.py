@@ -29,6 +29,7 @@ from scalo.logger import logger
 
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, get_path, set_path
+from dfe_engine.orgs.ingest_credentials import unread_files
 from dfe_engine.orgs.tenancy import RECEIVER, Tenancy
 from dfe_engine.yaml_utils import (
     STORED_YAML_ERRORS,
@@ -433,21 +434,33 @@ def _relay_held(gc: GitCrud) -> bool:
         return True
     if tenancy is None:
         return gc.relays_without_orgs
-    return _with_sites(tenancy).takes_relays or bool(tenancy.unreadable)
+    return _with_sites(tenancy).takes_relays or bool(
+        tenancy.unreadable or tenancy.unreadable_credentials
+    )
 
 
-def _still_held(names: set[str]) -> set[str]:
-    """Those of *names* a sync would bind again, or all of them where that cannot be told."""
+def _still_held(names: set[str]) -> tuple[set[str], frozenset[str]]:
+    """Those of *names* a sync would bind again, or all of them where that cannot be told.
+
+    Returns:
+        The names, and the ids of the credential files that do not load where one of
+        those files is why a name is kept.
+    """
     # At call time: the source registry reads this package.
     from dfe_engine.source.registry import current_tenancy
 
+    none: frozenset[str] = frozenset()
     if not names:
-        return names
+        return names, none
     try:
         tenancy = current_tenancy()
     except Exception:  # _relay_held has logged it
-        return names
-    return names if tenancy is None else names & _with_sites(tenancy).relay_blocks().keys()
+        return names, none
+    if tenancy is None:
+        return names, none
+    sites, broken = _with_sites(tenancy), tenancy.unreadable_credentials
+    kept = names & sites.relay_blocks(unread=broken).keys()
+    return kept, broken if kept - sites.relay_blocks().keys() else none
 
 
 def require_safe_change(
@@ -605,8 +618,13 @@ def _added_faults(
             if old.get(name) == new.get(name):
                 del faults[fault]
     # With no receiver a site keeps its records on its own disk.
-    if service == RECEIVER and not undeployed and _still_held(was - now):
-        faults[_BINDINGS] = f"{_BINDINGS} has to keep every site the engine holds a credential for"
+    if service == RECEIVER and not undeployed:
+        kept, broken = _still_held(was - now)
+        if kept:
+            unread = f", and {unread_files(broken)} can't be read" if broken else ""
+            faults[_BINDINGS] = (
+                f"{_BINDINGS} has to keep every site the engine holds a credential for{unread}"
+            )
     return faults
 
 

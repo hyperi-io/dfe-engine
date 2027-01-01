@@ -11,7 +11,7 @@
 from collections.abc import Iterable, Mapping
 
 from dfe_engine.auth.accounts import Account
-from dfe_engine.auth.groups import Group, GroupStore
+from dfe_engine.auth.groups import Group, GroupStore, identifier_holder
 from dfe_engine.auth.membership import groups_held
 from dfe_engine.auth.models import ORG_ADMIN_ROLE, ORG_VIEWER_ROLE
 
@@ -136,11 +136,19 @@ def check_org_role_groups(*, group_store: GroupStore, org: str) -> None:
         raise OrgRecordsLeftError(f"Role groups of org '{org}' can't be read") from exc
 
 
-def org_group_twin(*, group_store: GroupStore, org: str) -> str | None:
-    """A stored group that keeps one of *org*'s two from being made, differing from it only in case."""
+def org_group_clash(*, group_store: GroupStore, org: str) -> str | None:
+    """How a stored group keeps *org*'s name from getting its own two groups, or None."""
+    listed = group_store.list()
     for name in org_role_groups(org=org):
         if not group_store.holds(name) and (twin := group_store.twin(name)) is not None:
-            return twin
+            return f"differs only in case from that of the stored group '{twin}'"
+        group = group_store.get(name)
+        if group is not None and group.scope_org != org:
+            return f"needs the group '{name}', which is stored and isn't tied to the org"
+        # A key naming this group would otherwise resolve to the other one.
+        holder = identifier_holder(exclude=name, groups=listed, name=name, source_id="")
+        if holder is not None:
+            return f"needs the group '{name}', the provider id of the stored group '{holder.name}'"
     return None
 
 

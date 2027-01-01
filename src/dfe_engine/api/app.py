@@ -206,6 +206,7 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
     from dfe_engine.api.deps import get_hunt_config_registry_optional
     from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.api_keys import APIKeyStore
+    from dfe_engine.auth.attributes import AttributeStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
     from dfe_engine.gitops.repo import GitopsRemoteError
@@ -233,6 +234,8 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
             providers=OIDCProviderRegistry(auth_dir / "oidc-providers"),
             secrets=getattr(app.state, "dfe_secrets", None) or build_secrets(settings.secrets),
             deploy_repo=getattr(app.state, "gitcrud", None),
+            group_attributes=AttributeStore(auth_dir / "sensitive-group-attributes"),
+            account_attributes=AttributeStore(auth_dir / "sensitive-account-attributes"),
         )
         seed_orgs(
             stores=stores,
@@ -495,7 +498,8 @@ def _compile_deploy_repo(
     ) as exc:  # seeded again on the next start, a source binding it refused till then
         logger.warning("compatibility profiles not seeded at startup", error=str(exc))
     # Behind a remote that doesn't answer, this clone may hold less than main does.
-    if source_registry is not None and gitcrud.repo.follow_remote():
+    current = gitcrud.repo.follow_remote()
+    if source_registry is not None and current:
         try:
             transforms = transform_instances(gitcrud)
             tenancy = Tenancy.read(app.state.org_registry)
@@ -514,7 +518,7 @@ def _compile_deploy_repo(
     # Where no chart renders the overlay into the app's own config file, the
     # engine does it -- and it must happen before the containers that mount the
     # result are gated on this one becoming healthy.
-    for hint in appconfig.render_and_report(gitcrud, settings):
+    for hint in appconfig.render_and_report(gitcrud, settings, prune=current):
         logger.info("An app's rendered config needs its container restarted", hint=hint)
     return reconciled, transforms
 
@@ -910,7 +914,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 carried = await asyncio.to_thread(source_registry.get_all_sources)
             except Exception as exc:  # an unreadable registry must never break startup
                 logger.warning("kafka topics not ensured at startup", error=str(exc))
-        credentials = await asyncio.to_thread(app.state.org_registry.ingest_credentials.readable)
+        credentials = await asyncio.to_thread(app.state.org_registry.ingest_credentials.list)
         if not carried and not wec_rows(credentials):
             return
         # Not awaited: nothing is served until startup returns, and each broker call can stall.
@@ -1113,6 +1117,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             reconcile_from_stores,
             request_ch_rbac_reconcile,
         )
+        from dfe_engine.governance.ch.trigger import RBAC_PASS_SECONDS, request_every
 
         def reconcile_ch_rbac_now() -> ReconcileResult:
             result = reconcile_from_stores(
@@ -1132,6 +1137,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             logger.info("CH RBAC reconcile complete")
         # Wired after the startup run, which already covers the orgs seeded above.
         app.state.org_registry.on_change(lambda: request_ch_rbac_reconcile(app.state))
+        app.state.ch_rbac_ticker = asyncio.create_task(
+            request_every(app.state.ch_rbac_reconcile, RBAC_PASS_SECONDS, now=False),
+            name="ch-rbac-ticker",
+        )
     else:
         # The service users are the workers' least privilege, not the tenant fence,
         # so the hunt runner and the view reader get theirs with isolation off too.
@@ -1168,6 +1177,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             registry=app.state.org_registry,
             clear_saved=app.state.saved_objects,
             deploy_repo=app.state.gitcrud,
+            group_attributes=app.state.group_sensitive_attributes,
+            account_attributes=app.state.account_sensitive_attributes,
         ),
         on_providers_removed=functools.partial(refresh_relying_party, app),
     )
@@ -1343,6 +1354,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
             name="source-ticker",
         )
+    else:
+        # With no deploy repo nothing merges, and a delete left unfinished still needs retrying.
+        from dfe_engine.api.v1.sources import converge_merged_deploys
+        from dfe_engine.governance.ch.trigger import request_every
+
+        loop = asyncio.get_running_loop()
+
+        def finish_source_deletes() -> Any:
+            deletes = converge_merged_deploys(app, deploys=False)
+            return asyncio.run_coroutine_threadsafe(deletes, loop).result()
+
+        app.state.source_delete_retry = ReconcileTrigger(
+            finish_source_deletes,
+            metrics=ReconcileMetrics(app.state.metrics_manager),
+            reconcile="merged_deploys",
+        )
+        app.state.source_ticker = asyncio.create_task(
+            request_every(app.state.source_delete_retry, settings.gitops.converge_interval_seconds),
+            name="source-ticker",
+        )
 
     if gitcrud is not None:
         _run_feeds_in_the_background(app, settings)
@@ -1442,10 +1473,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if startup_topic_ensure is not None:
         startup_topic_ensure.cancel()
         await asyncio.gather(startup_topic_ensure, return_exceptions=True)
-    source_ticker = getattr(app.state, "source_ticker", None)
-    if source_ticker is not None:
-        source_ticker.cancel()
-        await asyncio.gather(source_ticker, return_exceptions=True)
+    for ticker in (
+        getattr(app.state, "source_ticker", None),
+        getattr(app.state, "ch_rbac_ticker", None),
+    ):
+        if ticker is not None:
+            ticker.cancel()
+            await asyncio.gather(ticker, return_exceptions=True)
     rule_pass = getattr(app.state, "rule_pass", None)
     if rule_pass is not None:
         rule_pass.stop()
@@ -1459,6 +1493,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     rule_feeds_pass = getattr(app.state, "rule_feeds_pass", None)
     if rule_feeds_pass is not None:
         await asyncio.to_thread(rule_feeds_pass.close, 10.0)
+    source_delete_retry = getattr(app.state, "source_delete_retry", None)
+    if source_delete_retry is not None:
+        await asyncio.to_thread(source_delete_retry.close, 10.0)
     merged_deploy_converge = getattr(app.state, "merged_deploy_converge", None)
     if merged_deploy_converge is not None:
         # A run reads the registries and the deploy repo, so it ends before they close.

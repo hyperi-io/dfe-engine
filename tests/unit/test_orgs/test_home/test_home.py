@@ -70,9 +70,16 @@ class TestHomeOrgStore:
             store.set(actor="admin", name="acme")
             assert yaml_load(source=tmp_path / PLAIN_FILE) == {"name": "acme"}
 
-        def test_commits_to_the_deploy_repo(self, tmp_path: Path):
+        @pytest.mark.parametrize(
+            "held",
+            [None, "name: [", "- acme\n- beta\n"],
+            ids=["no_doc", "not_yaml", "a_list"],
+        )
+        def test_commits_to_the_deploy_repo(self, tmp_path: Path, held: str | None):
             crud = make_gitcrud(path=tmp_path / "deploy")
             store = make_home_org_store(config_dir=tmp_path, crud=crud)
+            if held is not None:
+                crud.repo.publish({PLAIN_FILE.as_posix(): held}, "seed")
             store.set(actor="admin", name="acme")
             assert (
                 store.get(),

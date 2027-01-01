@@ -1286,7 +1286,14 @@ def _retire_instance_containers(
     ]
 
 
-def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) -> list[RenderedApp]:
+def _indexed(settings: Any, service: str) -> bool:
+    directory = custom_env_dir(settings)
+    return directory is not None and (directory / f"{service}{INSTANCE_INDEX_SUFFIX}").is_file()
+
+
+def render(
+    gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None, *, prune: bool = True
+) -> list[RenderedApp]:
     """Render every app's config from the deploy repo. Returns what was written.
 
     Safe to call on every write: an app whose rendered content is unchanged is
@@ -1295,6 +1302,9 @@ def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) ->
 
     ``into`` is filled as each app is written, so a caller still holds the apps
     written before one that raised.
+
+    ``prune`` False removes nothing an instance missing from this clone left behind, and
+    writes an app's instance index only where there is none.
     """
     if not enabled(settings):
         return []
@@ -1307,7 +1317,8 @@ def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) ->
             merged, not_run = _merged_overlay(gc, app, settings)
             written.append(_render_one(gc, app, None, settings, out_root, mount_root, doc=merged))
             written.extend(not_run)
-            written.extend(_retire_instance_containers(settings, app, out_root))
+            if prune:
+                written.extend(_retire_instance_containers(settings, app, out_root))
             continue
         found = _instances_for(gc, app)
         written.extend(
@@ -1316,6 +1327,10 @@ def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) ->
         if app.multiplicity is not Multiplicity.PER_CONFIG:
             continue
         names = [i.instance for i in found if i is not None]
+        if not prune:
+            if not _indexed(settings, app.service):
+                write_instance_index(settings, app.service, names)
+            continue
         # An app-level render's file-set directories share this parent with the instances.
         dropped = _prune_instance_dirs(
             out_root / app.service, [*names, *(fs.name for fs in app.files)]
@@ -1345,7 +1360,11 @@ def restart_hints(rendered: list[RenderedApp]) -> list[str]:
 
 
 def render_and_report(
-    gc: GitCrud | None, settings: Any, failures: list[str] | None = None
+    gc: GitCrud | None,
+    settings: Any,
+    failures: list[str] | None = None,
+    *,
+    prune: bool = True,
 ) -> list[str]:
     """Render, log what changed, and return the restart hints for the API response.
 
@@ -1358,7 +1377,7 @@ def render_and_report(
         return []
     rendered: list[RenderedApp] = []
     try:
-        render(gc, settings, into=rendered)
+        render(gc, settings, into=rendered, prune=prune)
     except Exception as exc:  # the next write renders it again
         logger.warning("app config not rendered for the running containers", error=str(exc))
         if failures is not None:

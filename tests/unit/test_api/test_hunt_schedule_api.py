@@ -434,6 +434,7 @@ def test_a_put_publishes_the_schedule_only_where_the_runner_would_read_it(
     monkeypatch.setattr(schedule_publish, "publish_hunt_schedule", _publish)
     monkeypatch.setattr(deps, "get_interactive_clickhouse_client", lambda _settings: _ClickHouse())
     # The engine's own wiring, which is what gives each publish the stored mode.
+    deps.shutdown_registries()
     deps.bootstrap_registries(app.state.settings, gitcrud=gc, forge=forge)
 
     put = _choose(client, admin_headers, "auto_level")

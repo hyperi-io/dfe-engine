@@ -138,7 +138,7 @@ def _projected_tiers(client) -> int:
 
 
 def test_with_the_schema_phase_on_the_projection_fills_once_a_late_clickhouse_answers(
-    late_clickhouse, hunt_runner_minted, tmp_path, monkeypatch
+    late_clickhouse, tmp_path, monkeypatch
 ):
     """The schema pass that converges late creates the projection tables, and they get filled.
 

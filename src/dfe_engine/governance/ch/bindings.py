@@ -61,12 +61,11 @@ def _report_problem(group: str, detail: tuple[str, ...]) -> bool:
         return True
 
 
-def _forget_resolved(groups: list[Any], problems: set[str]) -> None:
-    """Drop the record of each group in this run that no longer has a problem."""
+def _forget_resolved(problems: set[str]) -> None:
+    """Drop the record of each group, deleted ones too, that has no problem in this run."""
     with _reported_lock:
-        for group in groups:
-            if group.name not in problems:
-                _reported.pop(group.name, None)
+        for name in _reported.keys() - problems:
+            del _reported[name]
 
 
 def derive_group_bindings(
@@ -75,6 +74,7 @@ def derive_group_bindings(
     *,
     role_config: RoleConfig | None = None,
     unreadable: frozenset[str] = frozenset(),
+    held: set[str] | None = None,
 ) -> list[GroupChBinding]:
     """Map RBAC groups onto CH bindings, dropping any that cannot be expressed.
 
@@ -84,6 +84,9 @@ def derive_group_bindings(
     membership for an auth context. ``role_config`` is the role definitions
     ``authorize()`` reads, so a ``scoped`` role fences here as it does in the
     API. None reads the shipped ones.
+
+    A group skipped because its org can't be told while a file of ``unreadable`` does not
+    load is added to ``held``, so its ClickHouse user is left as it is.
 
     The tier is left empty so the reconciler resolves it to the default analyst
     tier - the least-privilege end of the tier list.
@@ -126,10 +129,12 @@ def derive_group_bindings(
         # narrowed to the others it claims.
         if unreadable and not all(resolve_orgs([marker], orgs) for marker in claimed):
             problems.add(group.name)
+            if held is not None:
+                held.add(group.name)
             if _report_problem(group.name, ("unreadable", *sorted(claimed))):
                 logger.error(
                     "group claims an org that can't be told while an org file does not load; "
-                    "skipping its CH user",
+                    "leaving its CH user as it is",
                     group=group.name,
                     claimed=sorted(claimed),
                 )
@@ -165,5 +170,5 @@ def derive_group_bindings(
             )
         )
 
-    _forget_resolved(groups, problems)
+    _forget_resolved(problems)
     return bindings

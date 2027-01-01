@@ -308,23 +308,46 @@ class TestReconcilePasswordSync:
         assert store.exists("ch/groups/soc")
         assert result.forgotten == ["group/deleted"]
 
-    def test_a_drop_that_fails_keeps_the_secret(self, tmp_path):
-        """The user is still live, so its password stays with the operator until the drop lands."""
+    @pytest.mark.parametrize(
+        ("error", "stops"),
+        [
+            pytest.param(RuntimeError("Code: 497. DB::Exception: refused"), False, id="refused"),
+            pytest.param(OperationalError("connection reset"), True, id="run-stopped"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        ("user", "path"),
+        [("dfe_org_gone", "ch/orgs/gone"), ("dfe_grp_gone", "ch/groups/gone")],
+    )
+    def test_a_user_left_by_its_drop_holds_no_stored_password(
+        self, tmp_path, user, path, error, stops
+    ):
+        class _FailsDrops(_UsersClient):
+            failing = True
 
-        class _RefusesDrops(_FakeAdminClient):
             def command(self, stmt: str) -> None:
-                if stmt.startswith("DROP USER"):
-                    raise RuntimeError("Code: 497. DB::Exception: refused")
+                if self.failing and stmt.startswith("DROP USER"):
+                    raise error
                 super().command(stmt)
 
         store = self._store(tmp_path)
-        store.put("ch/groups/deleted", "old-password")
-        result = ChRbacReconciler(
-            _RefusesDrops(group_users=["dfe_grp_deleted"]), secrets_store=store
-        ).reconcile(tiers=self._analyst_tiers(), service_roles=[], orgs=[], bindings=[])
-        assert store.exists("ch/groups/deleted")
-        assert result.forgotten == []
-        assert len(result.errors) == 1
+        store.put(path, "old-password")
+        client = _FailsDrops(user)
+        reconciler = ChRbacReconciler(client, secrets_store=store)
+
+        def run():
+            return reconciler.reconcile(
+                tiers=self._analyst_tiers(), service_roles=[], orgs=[], bindings=[]
+            )
+
+        with pytest.raises(OperationalError) if stops else contextlib.nullcontext():
+            run()
+        assert not store.exists(path)
+        assert user in client.users
+
+        client.failing = False
+        run()
+        assert user not in client.users
 
     def test_a_group_still_bound_under_another_user_keeps_its_secret(self, tmp_path):
         """Its live user reads the same ``ch/groups/<group>`` secret as the one dropped."""
@@ -805,6 +828,57 @@ def test_a_renamed_tenant_setting_waits_for_the_users_pinned_to_the_old_one(run,
     assert "SQL_current_tenant_id" in error
 
 
+def test_users_still_follow_the_config_while_a_setting_rename_is_refused(tmp_path):
+    """The ids go under the setting the policies read, and an org with no user gets none."""
+    (analyst,) = [t for t in default_tiers() if t.kind == "analyst" and t.default]
+
+    class _WithRoles(_DiscoveringAdminClient):
+        def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+            if sql == "SELECT name FROM system.roles":
+                return SimpleNamespace(result_rows=[(analyst.role(),), (tenant_role(),)])
+            return super().query(sql, parameters)
+
+    held = [(tenant_policy_name(db, t), db, t) for db, t in ORG_TABLES]
+    client = _WithRoles(held=held, setting="SQL_former", pinned=("dfe_org_acme",))
+    store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path)))
+
+    result = ChRbacReconciler(client, database="dfe", secrets_store=store).reconcile(
+        tiers=[analyst],
+        service_roles=[],
+        orgs=[_org("acme", ["t-left"]), _org("newco", ["t-new"])],
+        bindings=[],
+    )
+
+    users = [stmt for stmt in client.executed if "USER" in stmt]
+    assert "ALTER USER `dfe_org_acme` SETTINGS SQL_former = 't-left' READONLY" in users
+    assert (
+        f"GRANT `{analyst.role()}`, `{tenant_role()}` TO `dfe_org_acme` WITH REPLACE OPTION"
+        in client.executed
+    )
+    assert not [stmt for stmt in client.executed if "newco" in stmt]
+    assert not [stmt for stmt in client.executed if "getSetting" in stmt]
+    assert any("SQL_former" in error for error in result.errors)
+
+
+@pytest.mark.parametrize(
+    "refused",
+    ["GRANT SELECT ON `dfe`.`zeek`", "CREATE ROLE IF NOT EXISTS `dfe_hunt_rule"],
+    ids=["the-read", "the-rule-role"],
+)
+@pytest.mark.parametrize("require_reads", [True, False])
+def test_a_hunt_read_not_granted_raises_only_where_reads_are_required(refused, require_reads):
+    class _Refuses(_DiscoveringAdminClient):
+        def command(self, stmt: str) -> None:
+            if stmt.startswith(refused):
+                raise RuntimeError("Code: 497. DB::Exception: refused")
+            super().command(stmt)
+
+    client = _Refuses()
+    with pytest.raises(TenantFenceError) if require_reads else contextlib.nullcontext():
+        fence_tables(client, database="dfe", tables=["zeek"], require_reads=require_reads)
+    assert any(stmt.startswith("ALTER ROW POLICY") for stmt in client.executed)
+
+
 @pytest.mark.parametrize("run", [_full_run, _service_run, _fence_run])
 def test_a_deny_policy_refused_under_a_renamed_setting_is_said(run):
     class _Refuses(_DiscoveringAdminClient):
@@ -829,11 +903,15 @@ def test_a_deny_policy_refused_under_a_renamed_setting_is_said(run):
     assert "SQL_former" in refusal
 
 
-@pytest.mark.parametrize("refused", ["`zeek_ecs`", ""], ids=["view refused", "view fenced"])
+@pytest.mark.parametrize(
+    "refused",
+    ["ON `dfe`.`zeek_ecs` AS", "GRANT SELECT ON `dfe`.`zeek_ecs`", ""],
+    ids=["view refused", "read refused", "view fenced"],
+)
 def test_a_views_refused_policy_leaves_it_unfenced(refused):
     class _Refuses(_DiscoveringAdminClient):
         def command(self, stmt: str) -> None:
-            if refused and "ROW POLICY" in stmt and refused in stmt:
+            if refused and refused in stmt:
                 raise RuntimeError("Code: 497. DB::Exception: refused")
             super().command(stmt)
 

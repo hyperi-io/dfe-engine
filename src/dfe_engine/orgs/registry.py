@@ -45,6 +45,7 @@ from dfe_engine.orgs.ingest_credentials import (
     IngestCredentialRegistry,
     IngestListener,
     RecordNotChangedError,
+    unread_files,
 )
 from dfe_engine.orgs.models import (
     ORG_NAME_PATTERN,
@@ -90,6 +91,10 @@ _LOAD_ERRORS = (OSError, RecursionError, TypeError, ValueError, YAMLError)
 
 # Every write puts these in an org's file, so one lacking any has been cut short or half edited.
 _WRITTEN_FIELDS = frozenset(Org.model_fields) - {"name"}
+
+
+class UnassignedTenantError(ValueError):
+    """A stored org holds the tenant id of records that name no org."""
 
 
 class OrgIdsMovedError(OrgChangedError):
@@ -203,10 +208,11 @@ class OrgRegistry:
         """
         if self._revoker is None:
             return
-        # A site that writes to this org alone is left out of the bindings with it.
-        if any(
-            c.org == name or (c.relay is not None and name in c.named_orgs())
-            for c in self.ingest_credentials.list()
+        found, broken = self.ingest_credentials.scan()
+        # A file that does not load may be this org's, and a site that writes to this org
+        # alone is left out of the bindings with it.
+        if broken or any(
+            c.org == name or (c.relay is not None and name in c.named_orgs()) for c in found
         ):
             self._revoker(lambda tenancy: tenancy.without_org(name))
 
@@ -513,6 +519,10 @@ class OrgRegistry:
         self._clash = clashing
         return clashing
 
+    def clashing(self) -> frozenset[str]:
+        """The names the last read skipped for claiming one tenant id."""
+        return self._clash
+
     def unreadable(self) -> frozenset[str]:
         """The names of the orgs whose files do not load."""
         return self.snapshot()[1]
@@ -688,7 +698,7 @@ class OrgRegistry:
             # Looked at under the lock, or an org another engine has just made loses its own.
             if self.holds(name):
                 return []
-            left = [c.name for c in self.ingest_credentials.readable() if c.org == name]
+            left = [c.name for c in self.ingest_credentials.list() if c.org == name]
             if left:
                 # With no record for the org, the secrets as compiled now leave its tokens out.
                 self.revoke_dropped()
@@ -763,6 +773,8 @@ class OrgRegistry:
             if missing := _WRITTEN_FIELDS - data.keys():
                 raise ValueError(f"Org file lacks {', '.join(sorted(missing))}")
             org = Org.model_validate(data)
+            if UNASSIGNED_ORG_ID in org_tenant_ids(org):
+                raise UnassignedTenantError(UNASSIGNED_REFUSAL)
         except _LOAD_ERRORS as exc:
             # A link to nothing is a broken file, not an org that was never there.
             if isinstance(exc, FileNotFoundError) and not path.is_symlink():
@@ -799,9 +811,14 @@ def refuse_bound_delete(name: str, credentials: IngestCredentialRegistry) -> Non
     Its records would otherwise be held to an org that no longer exists.
 
     Raises:
-        OrgBoundError: Naming each credential that binds *name* or writes to it, or each
-            site another org's site forwards to.
+        OrgBoundError: Naming each credential that binds *name* or writes to it, each
+            site another org's site forwards to, or each file that does not load.
     """
+    if broken := credentials.scan()[1]:
+        raise OrgBoundError(
+            f"Org '{name}' may be named by {unread_files(broken)}, which can't be read: fix "
+            "or remove it first"
+        )
     binding = credentials.binding(name)
     if binding:
         held = ", ".join(f"'{c.name}' of org '{c.org}'" for c in binding)

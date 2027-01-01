@@ -34,6 +34,7 @@ from .models import (
     HUNT_RUNNER,
     META_ORGS_ID,
     META_TIERS_ID,
+    GroupChBinding,
     database_placeholder,
     default_service_roles,
     default_tiers,
@@ -493,6 +494,22 @@ class ChRbacReconciler:
         result.minted.append(label)
         return pw_hash
 
+    def _user_hashes(
+        self, orgs: list[Any], bindings: list[Any], result: ReconcileResult
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """The password hash of each org user and each group user, none without a store."""
+        org_hashes: dict[str, str] = {}
+        group_hashes: dict[str, str] = {}
+        if self._secrets is None:
+            return org_hashes, group_hashes
+        for o in orgs:
+            path = org_secret_path(o.name)
+            org_hashes[o.name] = self._principal_hash(path, f"org/{o.name}", result)
+        for b in bindings:
+            path = group_secret_path(b.group)
+            group_hashes[b.group] = self._principal_hash(path, f"group/{b.group}", result)
+        return org_hashes, group_hashes
+
     def _service_hashes(self, service_roles: list[Any], result: ReconcileResult) -> dict[str, str]:
         """Hash every minted service user that has a password, recording each in ``result``."""
         hashes: dict[str, str] = {}
@@ -540,24 +557,20 @@ class ChRbacReconciler:
                     failed |= self._apply(stmt.fallback(), result)
         return failed
 
-    def _forget_dropped(
-        self,
-        dropped: list[tuple[str, str, str, str]],
-        failed: set[str],
-        result: ReconcileResult,
-    ) -> None:
-        """Delete the secret of each (user, kind, name, path) dropped.
+    def _delete_secrets(
+        self, dropped: list[tuple[str, str, str, str]], result: ReconcileResult
+    ) -> list[str]:
+        """Delete the secret of each (user, kind, name, path) about to be dropped.
 
-        A drop that failed keeps its secret, because that user is still live and the
-        stored password is still the one it answers to. The next run drops it again.
-        A delete that failed puts the user back under a password nothing holds, so
-        the next run finds it and tries again.
+        A secret goes before its user, so a run stopped between the two finds that user again.
+
+        Returns:
+            The users whose secret did not delete.
         """
         if self._secrets is None:
-            return
+            return []
+        stuck: list[str] = []
         for user, kind, name, path in dropped:
-            if _drop_user(user) in failed:
-                continue
             try:
                 self._secrets.delete(path)
             except Exception as exc:
@@ -566,9 +579,16 @@ class ChRbacReconciler:
                     f"deleting the secret of dropped {kind} {name!r} failed; "
                     "the engine log has the reason"
                 )
-                self._apply([render_bare_user(user, _unstored_hash())], result)
+                stuck.append(user)
                 continue
             result.forgotten.append(f"{kind}/{name}")
+        return stuck
+
+    def _keep_findable(self, stuck: list[str], failed: set[str], result: ReconcileResult) -> None:
+        """Put each dropped user in ``stuck`` back bare, so the next run deletes its secret."""
+        for user in stuck:
+            if _drop_user(user) not in failed:
+                self._apply([render_bare_user(user, _unstored_hash())], result)
 
     def _materialise(
         self,
@@ -727,7 +747,6 @@ class ChRbacReconciler:
             stmts += render_tier(t)
         stmts += self._render_service_identities(service_roles, service_hashes)
         default_analyst = _default_tier_name(tiers, "analyst")
-        default_tier_role = role_name(default_analyst)
         stmts += render_tenant_axis(org_tables, deny_tables, former=former)
         policies = render_tenant_policies(org_tables, deny_tables or (), former=former)
         stmts += self._render_rule_role(service_roles, service_hashes, rule_tables, fenced, former)
@@ -738,7 +757,32 @@ class ChRbacReconciler:
             | {t.role() for t in tiers}
             | {r.role() for r in service_roles}
         )
-        missing = missing_roles if missing_roles is not None else []
+        return stmts + self._render_users(
+            orgs,
+            bindings,
+            default_analyst,
+            org_hashes,
+            group_hashes,
+            available=available,
+            missing=missing_roles if missing_roles is not None else [],
+            after=policies if former else (),
+        )
+
+    @staticmethod
+    def _render_users(
+        orgs: list[Any],
+        bindings: list[Any],
+        default_analyst: str,
+        org_hashes: dict[str, str],
+        group_hashes: dict[str, str],
+        *,
+        available: set[str] | None,
+        missing: list[str],
+        after: Collection[str] = (),
+        pin_names: Collection[str] = (),
+        tenant_roles: Collection[str] = (),
+    ) -> list[str]:
+        """Each org user, then each group user, that has a password hash."""
 
         def pinned(user: str, pw_hash: str, tier_role: str, org_ids: list[str], extra=()):
             absent = [
@@ -753,16 +797,22 @@ class ChRbacReconciler:
                 tier_role=tier_role,
                 org_ids=org_ids,
                 extra_roles=[r for r in extra if r not in absent],
-                after=policies if former else (),
+                after=after,
+                pin_names=pin_names,
+                tenant_roles=tenant_roles,
             )
 
+        stmts: list[str] = []
         # The org's pinned user: the identity its hyperdx team connects as.
         orgs_by_name = {o.name: o for o in orgs}
         for o in orgs:
             if o.name not in org_hashes:
                 continue  # no minted secret (no secrets store) -> skip the user
             stmts += pinned(
-                org_user_name(o.name), org_hashes[o.name], default_tier_role, org_tenant_ids(o)
+                org_user_name(o.name),
+                org_hashes[o.name],
+                role_name(default_analyst),
+                org_tenant_ids(o),
             )
         for b in bindings:
             if b.group not in group_hashes:
@@ -774,16 +824,50 @@ class ChRbacReconciler:
             stmts += pinned(b.user(), group_hashes[b.group], tier_role, org_ids, extra)
         return stmts
 
+    def _repin_users(
+        self,
+        tiers: list[Any],
+        orgs: list[Any],
+        bindings: list[Any],
+        result: ReconcileResult,
+    ) -> None:
+        """Give each user in ClickHouse its current roles and ids while the policies stay put.
+
+        The ids are pinned under each setting the policies read, with the roles they name.
+        """
+        policies = self._tenant_policies()
+        pin_names = {name for *_, using in policies for name in _SETTING_READ.findall(using)}
+        tenant_roles = {role for _, _, _, roles, _ in policies for role in roles}
+        present = self._existing_org_users() | self._existing_group_users()
+        orgs = [o for o in orgs if org_user_name(o.name) in present]
+        bindings = [b for b in bindings if b.user() in present]
+        org_hashes, group_hashes = self._user_hashes(orgs, bindings, result)
+        missing: list[str] = []
+        stmts = self._render_users(
+            orgs,
+            bindings,
+            _default_tier_name(tiers, "analyst"),
+            org_hashes,
+            group_hashes,
+            available=self._existing_roles(),
+            missing=missing,
+            pin_names=sorted(pin_names),
+            tenant_roles=sorted(tenant_roles),
+        )
+        result.errors += [f"role {entry} not granted: it does not exist" for entry in missing]
+        self._apply(stmts, result)
+
     def _drop_offboarded(
         self,
         orgs: list[Any],
         bindings: list[Any],
         unreadable_orgs: Collection[str],
+        held: set[str],
         result: ReconcileResult,
     ) -> None:
-        """Drop the users of orgs and groups that are gone, on a run that changes nothing else."""
-        group_users = self._existing_group_users()
-        org_users = self._existing_org_users()
+        """Drop the users of orgs and groups that are gone, bar those in ``held``."""
+        group_users = self._existing_group_users() - held
+        org_users = self._existing_org_users() - held
         result.dropped = compute_drops(
             set(),
             [],
@@ -793,11 +877,12 @@ class ChRbacReconciler:
             existing_group_users=group_users,
             bindings=bindings,
         )
-        failed = self._apply(result.dropped, result)
         kept = {o.name for o in orgs} | set(unreadable_orgs)
-        self._forget_dropped(
-            _dropped_secrets(org_users, kept, group_users, bindings), failed, result
+        stuck = self._delete_secrets(
+            _dropped_secrets(org_users, kept, group_users, bindings), result
         )
+        failed = self._apply(result.dropped, result)
+        self._keep_findable(stuck, failed, result)
 
     # ---- reconcile -------------------------------------------------------
 
@@ -809,9 +894,19 @@ class ChRbacReconciler:
         orgs: list[Any],
         bindings: list[Any],
         unreadable_orgs: Collection[str] = (),
+        held_orgs: Collection[str] = (),
+        held_groups: Collection[str] = (),
     ) -> ReconcileResult:
-        """Discover, mint, render, apply, and drop-stale, idempotently."""
+        """Discover, mint, render, apply, and drop-stale, idempotently.
+
+        ``unreadable_orgs`` keep their secrets. ``held_orgs`` and ``held_groups``, whose
+        files can't be read, keep their users as well.
+        """
         result = ReconcileResult()
+        held = {org_user_name(name) for name in held_orgs}
+        held |= {GroupChBinding(group=name).user() for name in held_groups}
+        if held:
+            logger.warning("CH users kept: their files can't be read", users=sorted(held))
         # Resolve {db} before anything reads the grants: the granted-db list the
         # deny policies are built from is parsed straight out of them.
         tiers = resolve_grant_databases(tiers, self._database)
@@ -833,20 +928,13 @@ class ChRbacReconciler:
 
         refusal = self.refuse_renamed_setting([*org_tables, *deny_tables], result)
         if refusal:
-            self._drop_offboarded(orgs, bindings, unreadable_orgs, result)
+            self._drop_offboarded(orgs, bindings, unreadable_orgs, held, result)
+            self._repin_users(tiers, orgs, bindings, result)
             result.errors.append(refusal)
             return result
 
         service_hashes = self._service_hashes(service_roles, result)
-        group_hashes: dict[str, str] = {}
-        org_hashes: dict[str, str] = {}
-        if self._secrets is not None:
-            for o in orgs:
-                path = org_secret_path(o.name)
-                org_hashes[o.name] = self._principal_hash(path, f"org/{o.name}", result)
-            for b in bindings:
-                path = group_secret_path(b.group)
-                group_hashes[b.group] = self._principal_hash(path, f"group/{b.group}", result)
+        org_hashes, group_hashes = self._user_hashes(orgs, bindings, result)
 
         missing_roles: list[str] = []
         existing_roles = self._existing_roles()
@@ -870,8 +958,8 @@ class ChRbacReconciler:
         for entry in missing_roles:
             logger.warning("CH RBAC role not granted: it does not exist", role=entry)
             result.errors.append(f"role {entry} not granted: it does not exist")
-        existing_group_users = self._existing_group_users()
-        existing_org_users = self._existing_org_users()
+        existing_group_users = self._existing_group_users() - held
+        existing_org_users = self._existing_org_users() - held
         drops = compute_drops(
             self._existing_org_roles(),
             existing_policies,
@@ -885,13 +973,12 @@ class ChRbacReconciler:
         )
         materialise = self._materialise(orgs, tiers, result, keep_orgs=unreadable_orgs)
 
-        failed = self._apply(stmts + drops + materialise, result)
         kept = {o.name for o in orgs} | set(unreadable_orgs)
-        self._forget_dropped(
-            _dropped_secrets(existing_org_users, kept, existing_group_users, bindings),
-            failed,
-            result,
+        stuck = self._delete_secrets(
+            _dropped_secrets(existing_org_users, kept, existing_group_users, bindings), result
         )
+        failed = self._apply(stmts + drops + materialise, result)
+        self._keep_findable(stuck, failed, result)
         retired = self._retire_tenant_roles(former, org_tables, deny_tables, result)
         late = self._open_late_tables(org_set, result)
         result.statements = stmts + materialise + retired + late
@@ -966,6 +1053,7 @@ def fence_tables(
     tiers: list[Any] | None = None,
     with_unfenced: bool = False,
     ahead: Mapping[str, bool] | None = None,
+    require_reads: bool = False,
 ) -> int:
     """Re-apply the tenant row policies alone, and report how many statements ran.
 
@@ -985,6 +1073,8 @@ def fence_tables(
     ``with_unfenced`` adds to ``tables`` every table holding no tenant policy, so a fence that failed on one deploy is applied by the next.
 
     ``ahead`` names tables of the reconciler's database about to be made, each with whether it carries ``_org_id``, so the policy stands before the table does.
+
+    ``require_reads`` raises as well where the hunt rule role did not get its read of ``tables``.
 
     A tree that renames the tenant setting under pinned users runs none of this (:meth:`ChRbacReconciler.refuse_renamed_setting`).
 
@@ -1028,6 +1118,7 @@ def fence_tables(
     while pending:
         stmt = pending.pop(0)
         if not failed.isdisjoint(getattr(stmt, "after", ())):
+            failed.add(stmt)
             continue
         try:
             admin_client.command(stmt)
@@ -1048,8 +1139,11 @@ def fence_tables(
         [t for t in deny_tables if t in asked],
         former=former,
     )
+    if require_reads and (reads := [t for t in org_tables if t in asked]):
+        if readable := reconciler._rule_tables(reads):
+            required += render_rule_reads(readable, former=former)
     if refused := failed.intersection(required):
-        raise TenantFenceError(f"ClickHouse refused {len(refused)} tenant policy statements")
+        raise TenantFenceError(f"ClickHouse did not take {len(refused)} tenant access statements")
     return applied
 
 
@@ -1063,6 +1157,8 @@ def reconcile_ch_rbac(
     bindings: list[Any] | None = None,
     provided_passwords: Mapping[str, str] | None = None,
     unreadable_orgs: Collection[str] = (),
+    held_orgs: Collection[str] = (),
+    held_groups: Collection[str] = (),
 ) -> ReconcileResult:
     """The one entry point to reconcile the CH-RBAC config into ClickHouse.
 
@@ -1082,6 +1178,8 @@ def reconcile_ch_rbac(
         orgs=orgs or [],
         bindings=bindings or [],
         unreadable_orgs=unreadable_orgs,
+        held_orgs=held_orgs,
+        held_groups=held_groups,
     )
 
 

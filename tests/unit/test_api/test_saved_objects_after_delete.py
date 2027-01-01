@@ -699,21 +699,31 @@ def test_only_a_caller_reaching_every_org_deletes_a_damaged_account(
 
 
 @pytest.mark.usefixtures("orgs")
+def _replace_org(state, name: str, org_ids: list[str]) -> None:
+    """Delete acme and make org *name* holding *org_ids*."""
+    state.org_registry.delete("acme")
+    state.org_registry.create(name, org_ids)
+
+
+@pytest.mark.usefixtures("orgs")
 @pytest.mark.parametrize(
-    ("scope", "scope_id", "delete"),
+    ("scope", "scope_id", "meanwhile"),
     [
-        ("org", "beta", lambda state: state.org_registry.delete("beta")),
+        ("org", "acme", lambda state: state.org_registry.delete("acme")),
         ("group", "beta-admins", lambda state: state.group_store.delete("beta-admins")),
+        ("org", "acme", lambda state: _replace_org(state, "acme", ["t-acme"])),
+        ("org", "t-acme", lambda state: _replace_org(state, "gamma", ["t-acme"])),
+        ("group", "acme-admins", lambda state: _replace_org(state, "acme", ["t-acme"])),
     ],
-    ids=["org", "group"],
+    ids=["org", "group", "org-remade", "tenant-id-taken", "group-of-an-org-remade"],
 )
 def test_a_write_its_owner_is_deleted_under_leaves_nothing(
-    scope, scope_id, delete, app, client, admin_headers, server, monkeypatch
+    scope, scope_id, meanwhile, app, client, admin_headers, server, monkeypatch
 ):
     put = RepositoryStore.put
 
     def put_after_the_delete(store, *args: Any, **kwargs: Any):
-        delete(app.state)
+        meanwhile(app.state)
         return put(store, *args, **kwargs)
 
     monkeypatch.setattr(RepositoryStore, "put", put_after_the_delete)
@@ -724,3 +734,45 @@ def test_a_write_its_owner_is_deleted_under_leaves_nothing(
 
     assert resp.status_code == 404, resp.text
     assert not RepositoryStore(server).list(scope, scope_id, "notes")
+
+
+@pytest.mark.usefixtures("orgs")
+def test_taking_a_late_write_back_leaves_the_next_holders_own(
+    app, client, admin_headers, server, monkeypatch
+):
+    put = RepositoryStore.put
+
+    def put_then_the_next_holders(store, *args: Any, **kwargs: Any):
+        meta = put(store, *args, **kwargs)
+        _replace_org(app.state, "acme", ["t-acme"])
+        put(store, "org", "acme", "notes", "late", b"theirs", "text/plain", "them")
+        return meta
+
+    monkeypatch.setattr(RepositoryStore, "put", put_then_the_next_holders)
+    monkeypatch.setitem(app.dependency_overrides, get_clickhouse_client, lambda: server)
+
+    resp = client.put(
+        "/api/v1/repository/objects/org/acme/notes/late", content=b"mine", headers=admin_headers
+    )
+
+    assert resp.status_code == 404, resp.text
+    stored = RepositoryStore(server).get("org", "acme", "notes", "late")
+    assert stored is not None
+    assert stored["value"] == b"theirs"
+
+
+@pytest.mark.usefixtures("orgs")
+def test_a_write_to_an_org_being_deleted_keeps_what_it_holds(
+    app, client, admin_headers, server, monkeypatch
+):
+    monkeypatch.setitem(app.dependency_overrides, get_clickhouse_client, lambda: server)
+    url = "/api/v1/repository/objects/org/acme/notes/kept"
+    assert client.put(url, content=b"v1", headers=admin_headers).status_code == 200
+
+    with app.state.org_registry.deleting("acme"):
+        resp = client.put(url, content=b"v2", headers=admin_headers)
+
+    assert resp.status_code == 404, resp.text
+    stored = RepositoryStore(server).get("org", "acme", "notes", "kept")
+    assert stored is not None
+    assert stored["value"] == b"v1"

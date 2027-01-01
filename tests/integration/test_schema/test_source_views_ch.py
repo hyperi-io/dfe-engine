@@ -598,7 +598,14 @@ def test_a_refused_fence_leaves_a_view_made_where_orgs_are_not_isolated(
 
 @pytest.mark.own_clickhouse
 def test_an_org_reads_its_own_rows_alone_while_a_converge_makes_each_view(
-    tmp_path, ch_client, manager_client, ch_params, source_database, seeded_maps, monkeypatch
+    tmp_path,
+    ch_client,
+    manager_client,
+    ch_params,
+    source_database,
+    seeded_maps,
+    monkeypatch,
+    request,
 ):
     """Read as the org after every statement: a view made first, one made again, one replaced."""
     db = source_database
@@ -614,6 +621,8 @@ def test_an_org_reads_its_own_rows_alone_while_a_converge_makes_each_view(
     store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
     tier = ChTier(name="viewreader", kind="analyst", grants=[f"SELECT ON {db}.*"])
     org = SimpleNamespace(name="orga", org_ids=["orga"])
+    for left in (f"USER IF EXISTS `{org_user_name('orga')}`", f"ROLE IF EXISTS `{tier.role()}`"):
+        request.addfinalizer(lambda left=left: ch_client.command(f"DROP {left}"))
     minted = reconciler.ChRbacReconciler(ch_client, secrets_store=store, database=db)
     assert minted.reconcile(tiers=[tier], service_roles=[], orgs=[org], bindings=[]).errors == []
     reader = clickhouse_connect.get_client(

@@ -355,6 +355,8 @@ def render_pinned_user(
     org_ids: list[str],
     extra_roles: list[str] | None = None,
     after: Collection[str] = (),
+    pin_names: Collection[str] = (),
+    tenant_roles: Collection[str] = (),
 ) -> list[str]:
     """DDL for a tenant-scoped (or unrestricted) CH user.
 
@@ -384,12 +386,15 @@ def render_pinned_user(
     demoted tier, a dropped ``extra_roles`` entry or a lifted tenant pin is
     revoked rather than left granted beside the new set. ``after`` holds it back as it does
     a :class:`FencedGrant`.
+
+    ``pin_names`` and ``tenant_roles`` are the settings pinned and the tenant roles granted,
+    by default the current one of each.
     """
     qu = quote_identifier(user)
     roles = [tier_role, *(extra_roles or [])]
     pin = tenant_pin(org_ids) if org_ids else ""
     if pin:
-        roles.append(tenant_role())
+        roles += tenant_roles or [tenant_role()]
     granted = ", ".join(quote_identifier(role) for role in roles)
     stmts = [
         f"CREATE USER IF NOT EXISTS {qu} IDENTIFIED WITH sha256_hash BY {quote_literal(pw_hash)}",
@@ -397,7 +402,9 @@ def render_pinned_user(
     ]
     # Pinned before it may read, or it could set the tenant ids itself in between.
     if pin:
-        pinned = f"ALTER USER {qu} SETTINGS {tenant_setting()} = {quote_literal(pin)} READONLY"
+        value = f"{quote_literal(pin)} READONLY"
+        settings = ", ".join(f"{name} = {value}" for name in pin_names or [tenant_setting()])
+        pinned = f"ALTER USER {qu} SETTINGS {settings}"
         stmts.append(pinned)
         after = [*after, pinned]
     stmts.append(FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after))

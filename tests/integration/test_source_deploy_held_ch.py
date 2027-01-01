@@ -46,6 +46,32 @@ LOADER = "dfe-loader"
 GIT_IDENTITY = b"reviewer <reviewer@example.com>"
 
 
+@pytest.fixture(autouse=True)
+def _access_rules_on(monkeypatch):
+    """Every deploy here keeps access rules unless its test turns them off."""
+    monkeypatch.delenv(TENANT_ISOLATION_ENV, raising=False)
+
+
+@pytest.fixture
+def source_name(kafka_bootstrap):
+    """Make a source name, and delete its topics once the engine has stopped.
+
+    Name it ahead of the engine's fixture, which pytest then tears down first.
+    """
+    names: list[str] = []
+
+    def named(prefix: str) -> str:
+        names.append(f"{prefix}-{uuid.uuid4().hex[:8]}")
+        return names[-1]
+
+    yield named
+    own = tuple(f"{name}_" for name in names)
+    if doomed := [topic for topic in _topics(kafka_bootstrap) if topic.startswith(own)]:
+        admin = AdminClient({"bootstrap.servers": kafka_bootstrap})
+        for deleted in admin.delete_topics(doomed).values():
+            deleted.result(10)
+
+
 class _RecordingForge:
     """Opens each review PR as a forge would, recording its branch."""
 
@@ -188,12 +214,12 @@ def _assert_held(stack: SimpleNamespace, body: dict, name: str, applied_version:
 
 
 def test_a_held_deploy_changes_nothing_until_its_review_merges(
-    ch_client, held_kafka_stack, kafka_bootstrap
+    ch_client, source_name, held_kafka_stack, kafka_bootstrap
 ):
     stack = held_kafka_stack
     forge = _RecordingForge()
     stack.app.state.forge = forge
-    name = f"held-{uuid.uuid4().hex[:8]}"
+    name = source_name("held")
     _create(stack, name, {"type": "timeseries", "version": "1.0.0"})
     loader = _run_loader(stack)
 
@@ -232,10 +258,12 @@ def test_a_held_deploy_changes_nothing_until_its_review_merges(
     assert again.statements_applied == statements
 
 
-def test_a_review_closed_unmerged_leaves_the_table_untouched(ch_client, held_kafka_stack):
+def test_a_review_closed_unmerged_leaves_the_table_untouched(
+    ch_client, source_name, held_kafka_stack
+):
     stack = held_kafka_stack
     stack.app.state.forge = _RecordingForge()
-    name = f"closed-{uuid.uuid4().hex[:8]}"
+    name = source_name("closed")
     _create(stack, name, {"type": "minimal", "version": "1.0.0"})
     first = _deploy(stack, name)
     _merge_reviews(stack)
@@ -316,10 +344,12 @@ def _assert_finished(ch_client, stack, name: str, version: str, loader, bootstra
     assert name in str(instances.read_overlay(stack.crud, loader))
 
 
-def test_a_merged_deploy_waits_for_its_access_rules(ch_client, held_kafka_stack, kafka_bootstrap):
+def test_a_merged_deploy_waits_for_its_access_rules(
+    ch_client, source_name, held_kafka_stack, kafka_bootstrap
+):
     stack = held_kafka_stack
     stack.app.state.forge = _RecordingForge()
-    name = f"rules-{uuid.uuid4().hex[:8]}"
+    name = source_name("rules")
     _create(stack, name, {"type": "timeseries", "version": "1.0.0"})
     loader = _run_loader(stack)
     version = _deploy(stack, name)["version"]
@@ -340,10 +370,10 @@ def test_a_merged_deploy_waits_for_its_access_rules(ch_client, held_kafka_stack,
 
 @pytest.mark.parametrize("gains_a_table", [False, True], ids=["new", "gains-a-table"])
 def test_a_direct_deploy_waits_for_its_access_rules(
-    ch_client, kafka_stack, kafka_bootstrap, gains_a_table
+    ch_client, source_name, kafka_stack, kafka_bootstrap, gains_a_table
 ):
     stack = kafka_stack
-    name = f"rules-{uuid.uuid4().hex[:8]}"
+    name = source_name("rules")
     body = _body(name, {"type": "timeseries", "version": "1.0.0"})
     first = {key: value for key, value in body.items() if not (gains_a_table and key == "schema")}
     created = stack.client.post("/api/v1/sources", headers=stack.headers, json=first)
@@ -363,9 +393,11 @@ def test_a_direct_deploy_waits_for_its_access_rules(
     _assert_finished(ch_client, stack, name, version, loader, kafka_bootstrap)
 
 
-def test_a_deployment_that_keeps_no_access_rules_deploys_without_them(kafka_stack, monkeypatch):
+def test_a_deployment_that_keeps_no_access_rules_deploys_without_them(
+    source_name, kafka_stack, monkeypatch
+):
     monkeypatch.setenv(TENANT_ISOLATION_ENV, "false")
-    name = f"rules-{uuid.uuid4().hex[:8]}"
+    name = source_name("rules")
     created = kafka_stack.client.post(
         "/api/v1/sources",
         headers=kafka_stack.headers,
@@ -377,9 +409,11 @@ def test_a_deployment_that_keeps_no_access_rules_deploys_without_them(kafka_stac
         assert _deploy(kafka_stack, name)["applied"] is True
 
 
-def test_a_new_version_waits_for_its_access_rules(ch_client, kafka_stack, kafka_bootstrap):
+def test_a_new_version_waits_for_its_access_rules(
+    ch_client, source_name, kafka_stack, kafka_bootstrap
+):
     stack = kafka_stack
-    name = f"rules-{uuid.uuid4().hex[:8]}"
+    name = source_name("rules")
     created = stack.client.post(
         "/api/v1/sources",
         headers=stack.headers,
@@ -408,9 +442,9 @@ def test_a_new_version_waits_for_its_access_rules(ch_client, kafka_stack, kafka_
     _assert_finished(ch_client, stack, name, version, loader, kafka_bootstrap)
 
 
-def test_a_view_is_recorded_once_its_access_rules_land(ch_client, kafka_stack):
+def test_a_view_is_recorded_once_its_access_rules_land(ch_client, source_name, kafka_stack):
     stack = kafka_stack
-    name = f"rules-{uuid.uuid4().hex[:8]}"
+    name = source_name("rules")
     body = _body(name, {"type": "timeseries", "version": "1.0.0"})
     body["views"] = [{"standard": "ecs"}]
     created = stack.client.post("/api/v1/sources", headers=stack.headers, json=body)

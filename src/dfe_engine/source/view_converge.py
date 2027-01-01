@@ -330,6 +330,7 @@ def _fence(client: Any, database: str, source: Source, standards: Iterable[str])
             database=database,
             tables=[source.table_name, *(f"{source.table_name}_{s}" for s in standards)],
             with_unfenced=True,
+            require_reads=True,
         )
     except Exception as exc:
         logger.warning(

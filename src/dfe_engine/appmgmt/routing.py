@@ -105,6 +105,10 @@ class RoutingNotApplicableError(ValueError):
     """
 
 
+class OrgUnreadableError(RoutingNotApplicableError):
+    """The source's org file does not load, so what is rendered for it stands."""
+
+
 class TenancyNotGivenError(TypeError):
     """A compiler that writes tenancy was called with no tenancy to compile from.
 
@@ -410,8 +414,13 @@ def _fetched_tenant(source: Source, tenancy: Tenancy | None, app: AppDescriptor)
     org = source.fetcher.org if source.fetcher is not None else None
     if org is None:
         return default_tenant_id(tenancy)
+    tenancy = _required(tenancy, app)
+    if org in tenancy.unreadable:
+        raise OrgUnreadableError(
+            f"source {source.source!r} belongs to org {org!r}, whose file does not load"
+        )
     try:
-        return _required(tenancy, app).tenant_id(org)
+        return tenancy.tenant_id(org)
     except UnknownOrgError as exc:
         raise RoutingNotApplicableError(
             f"source {source.source!r} belongs to org {org!r}, which is not registered"
@@ -614,6 +623,8 @@ def status(
 
 def _keep_own(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[str, Any]:
     """*compiled*, with the overlay's own ``routing.dlq`` keys and acknowledgements settings in it."""
+    if "external_topics" in compiled.get("routing", {}):
+        compiled = {**compiled, "routing": _keep_topics(app, doc, compiled["routing"])}
     kept = dict(compiled)
     if "routing" in compiled:
         own = get_path(doc, f"{app.routing_paths['routing']}.dlq")
@@ -625,6 +636,20 @@ def _keep_own(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[s
         own = get_path(doc, app.routing_paths[block])
         if own is not None:
             kept[block] = own
+    return kept
+
+
+def _keep_topics(app: AppDescriptor, doc: dict, routing: dict[str, Any]) -> dict[str, Any]:
+    """*routing*, with the overlay's own entry for each external topic carrying no tenant id."""
+    stored = get_path(doc, f"{app.routing_paths['routing']}.external_topics", default=None)
+    held = {entry.get("source"): entry for entry in stored or []}
+    topics = [
+        entry if entry["org_id"] else held.get(entry["source"])
+        for entry in routing["external_topics"]
+    ]
+    kept = {**routing, "external_topics": [entry for entry in topics if entry]}
+    if not kept["external_topics"]:
+        del kept["external_topics"]
     return kept
 
 

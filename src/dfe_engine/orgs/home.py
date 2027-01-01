@@ -8,6 +8,7 @@
 
 """Which registered org is the deployment's own ("your org"), the one root accounts are bound to."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -71,8 +72,22 @@ class HomeOrgStore:
         """Your org's name as this replica last read or wrote it, without reading the doc again."""
         return self._known
 
-    def set(self, *, actor: str, name: str) -> None:
-        """Name *name* as your org: a direct commit to the deploy repo, else the plain file."""
+    def revision(self) -> str | None:
+        """The deploy repo revision to read the doc at, None with gitops off."""
+        return self._crud.head_revision() if self._crud is not None else None
+
+    def retry_on_conflict[T](self, attempt: Callable[[], T]) -> T:
+        """Run *attempt* again while another write lands between its read and its ``set``."""
+        return attempt() if self._crud is None else self._crud.retry_on_conflict(attempt)
+
+    def set(self, *, actor: str, name: str, base_revision: str | None = None) -> None:
+        """Name *name* as your org: a direct commit to the deploy repo, else the plain file.
+
+        The doc is replaced whole, so one that can't be read doesn't stop the write.
+
+        Raises:
+            ConcurrencyConflictError: The deploy repo moved off *base_revision*.
+        """
         if self._crud is None:
             self._path.parent.mkdir(exist_ok=True, parents=True)
             yaml_dump(data={KEY: name}, dest=self._path)
@@ -81,12 +96,12 @@ class HomeOrgStore:
         context = CommitContext(
             actor=actor, ctype="cfg", scope=NAME, summary=f"your organisation {name}"
         )
-        self._crud.set_key(
+        self._crud.put(
             actor=actor,
+            base_revision=base_revision,
             cls_name=CLASS,
-            dotpath=KEY,
+            doc={KEY: name},
             message=build_message(context),
             name=NAME,
-            value=name,
         )
         self._known = name

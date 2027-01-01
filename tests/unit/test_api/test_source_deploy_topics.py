@@ -22,6 +22,13 @@ from dfe_engine.api.v1.sources import (
 )
 from dfe_engine.appmgmt.catalogue import transform_engines
 from dfe_engine.appmgmt.instances import instance_of
+from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
+from dfe_engine.governance.ch import reconciler
+from dfe_engine.governance.ch.bootstrap import TENANT_ISOLATION_ENV
+from dfe_engine.governance.ch.reconciler import (
+    TenantFenceError,
+    TenantSettingRenamedError,
+)
 from dfe_engine.kafka.topics import TopicEnsureResult, TopicRemoveResult
 from dfe_engine.settings import KafkaSettings, TransportSettings
 from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
@@ -33,6 +40,7 @@ from dfe_engine.source.models import (
     _topic_policy,
 )
 from dfe_engine.transport import SourceTransport
+from tests.support.meta_schemas import write_meta_schema
 
 REFUSED = "the broker refused it (POLICY_VIOLATION); the engine log has the reason"
 
@@ -581,6 +589,63 @@ class TestTheDeployRoute:
         assert stored["deployed_version"] is None
         (audit,) = [e for e in audit_events if e.get("event") == "resource.schema.deploy_failed"]
         assert audit["details"]["topics_failed"] == [f"{name}_land"]
+
+    @pytest.mark.parametrize(
+        ("isolation", "refusal", "deployed_before"),
+        [
+            ("true", TenantFenceError("ClickHouse refused a policy"), False),
+            ("true", TenantSettingRenamedError("the setting was renamed"), True),
+            ("false", TenantSettingRenamedError("the setting was renamed"), False),
+        ],
+        ids=["refused-by-clickhouse", "renamed-on-a-redeploy", "renamed-isolation-off"],
+    )
+    def test_refused_access_rules_apply_nothing_and_the_record_says_why(
+        self,
+        client,
+        api_settings,
+        admin_headers,
+        sample_source,
+        monkeypatch,
+        isolation,
+        refusal,
+        deployed_before,
+    ):
+        name = sample_source["source"]
+        meta = write_meta_schema(schemas_dir=api_settings.schemas.schemas_dir, name="syslog")
+        body = {**sample_source, "schema": {"meta_schema": meta}}
+        created = client.post("/api/v1/sources", json=body, headers=admin_headers)
+        assert created.status_code == 201, created.text
+        url = f"/api/v1/sources/{name}"
+        version = client.get(url, headers=admin_headers).json()["current"]
+        if deployed_before:
+            with monkeypatch.context() as applying:
+                self._fake_ddl(applying)
+                applying.setattr(
+                    "dfe_engine.kafka.topics.ensure_topics",
+                    lambda _specs, **_kw: TopicEnsureResult(),
+                )
+                first = client.post(f"{url}/deploy", headers=admin_headers)
+            assert first.status_code == 200, first.text
+
+        def _refuse(*_args, **_kwargs):
+            raise refusal
+
+        server = SimpleNamespace(get_clickhouse_client=lambda: SimpleNamespace(_client=None))
+        monkeypatch.setenv(TENANT_ISOLATION_ENV, isolation)
+        monkeypatch.setattr(ClickHouseManager, "get_instance", lambda _config: server)
+        monkeypatch.setattr(sources_api, "_require_replication", lambda *_: None)
+        monkeypatch.setattr(reconciler, "fence_tables", _refuse)
+
+        resp = client.post(f"{url}/deploy", headers=admin_headers)
+
+        assert resp.status_code == 502, resp.text
+        assert resp.json()["code"] == "access_rules_not_applied"
+        record = SourceDeploymentStore.from_settings(api_settings).load_deploy(name, version)
+        assert record is not None
+        assert (record.applied, record.refused) == (
+            deployed_before,
+            resp.json()["detail"],
+        )
 
     def _stranded_deploy(
         self, client, admin_headers, sample_source, monkeypatch, *, unread: int, transforms

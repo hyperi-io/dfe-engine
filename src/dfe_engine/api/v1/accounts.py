@@ -1610,6 +1610,7 @@ def delete_org_accounts(*, actor: str, org: str, request: Request) -> None:
     remove_org_accounts(
         account_store=request.app.state.account_store,
         actor=actor,
+        attributes=request.app.state.account_sensitive_attributes,
         group_store=request.app.state.group_store,
         org=org,
     )

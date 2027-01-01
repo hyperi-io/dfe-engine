@@ -60,7 +60,7 @@ from dfe_engine.source.site_writes import (
     refuse_added_trouble,
     refuse_bound_delete,
 )
-from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load
 
 if TYPE_CHECKING:
     from scalo.rules import RuleDiagnostic
@@ -462,7 +462,8 @@ class SourceRegistry:
         """All stored source names."""
         if self._crud is not None:
             return self._crud.list(_SOURCES_CLASS)
-        return list(self._require_store().list_tables())
+        store = self._require_store()
+        return sorted({*store.list_tables(), *store._table_files()})
 
     def stored_names(self) -> list[str]:
         """Every source name main stores, including one whose definition does not parse."""
@@ -486,7 +487,14 @@ class SourceRegistry:
             except STORED_YAML_ERRORS as exc:
                 raise SourceUnreadableError(source_name, _NOT_YAML) from exc
         else:
-            raw = self._require_store().get(source_name)
+            store = self._require_store()
+            raw = store.get(source_name)
+            if raw is None and (path := store._table_files().get(source_name)):
+                # The store holds no file that doesn't parse, and None would read as deleted.
+                try:
+                    raw = yaml_load(path) or {}
+                except (OSError, *STORED_YAML_ERRORS) as exc:
+                    raise SourceUnreadableError(source_name, _NOT_YAML) from exc
         if raw is not None and not isinstance(raw, dict):
             raise SourceUnreadableError(source_name, _NOT_YAML)
         return raw

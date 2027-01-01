@@ -172,6 +172,15 @@ def unreadable_listed(tenancy: Tenancy) -> frozenset[IngestListener]:
     )
 
 
+def unreadable_orgs_listing(tenancy: Tenancy, listener: IngestListener) -> frozenset[str]:
+    """The unreadable orgs named by a credential that lists *listener*, the engine's own left out."""
+    named: set[str] = set()
+    for credential in tenancy.credentials:
+        if credential.name != SYNTHETIC_DATA_CREDENTIAL and listener in credential.listeners:
+            named |= tenancy.unreadable & credential.named_orgs()
+    return frozenset(named)
+
+
 def listeners_needing_token(tenancy: Tenancy) -> frozenset[IngestListener]:
     """The listeners stored as closed, and those a credential lists.
 

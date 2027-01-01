@@ -15,7 +15,7 @@ documentation range (RFC 5737).
 
 import pytest
 
-from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
 from tests.support.held_callers import caller_in_group, define_role
@@ -314,3 +314,63 @@ def test_an_operator_runs_an_action_without_write_on_what_it_changes(
 
     assert operator.post("/api/v1/governance/actions/repoint/invoke").status_code == 200
     assert crud.get("hunts", "windows_hunt")["cron"] == "*/15 * * * *"
+
+
+def _commits_first(monkeypatch, write) -> None:
+    """Make *write* land just ahead of the first commit of an invoke, as another writer's would."""
+    real = GitCrud.put_many
+
+    def racing(crud, *args, **kwargs):
+        monkeypatch.setattr(GitCrud, "put_many", real)
+        write(crud)
+        return real(crud, *args, **kwargs)
+
+    monkeypatch.setattr(GitCrud, "put_many", racing)
+
+
+def test_an_action_keeps_an_edit_committed_while_it_ran(
+    client, app, admin_headers, tmp_path, monkeypatch
+):
+    crud = _wire(app, tmp_path)
+    _define(client, admin_headers, "cron", "*/15 * * * *")
+    _commits_first(
+        monkeypatch,
+        lambda gc: gc.put("hunts", "windows_hunt", {**_HUNT, "log_buffer": 90}, actor="operator"),
+    )
+
+    resp = client.post("/api/v1/governance/actions/repoint/invoke", headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert crud.get("hunts", "windows_hunt") == {**_HUNT, "log_buffer": 90, "cron": "*/15 * * * *"}
+
+
+def test_an_action_checks_the_target_a_commit_moved_while_it_ran(
+    client, admin_headers, stored_rule, results_tables, monkeypatch
+):
+    results_tables.hold("alerts")
+    results_tables.hold("narrow", columns=["rule_id"])
+    disabled = {**_HUNT, "enabled": False, "global_target_table_name": "dfe.alerts"}
+    stored_rule.put("hunts", "windows_hunt", disabled, actor="admin")
+    _define(client, admin_headers, "enabled", True)
+    moved = {**disabled, "global_target_table_name": "dfe.narrow"}
+    _commits_first(monkeypatch, lambda gc: gc.put("hunts", "windows_hunt", moved, actor="operator"))
+
+    resp = client.post("/api/v1/governance/actions/repoint/invoke", headers=admin_headers)
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == "invalid_target"
+    assert stored_rule.get("hunts", "windows_hunt") == moved
+
+
+def test_an_action_does_not_bring_back_a_hunt_removed_while_it_ran(
+    client, app, admin_headers, tmp_path, monkeypatch
+):
+    crud = _wire(app, tmp_path)
+    _define(client, admin_headers, "cron", "*/15 * * * *")
+    _commits_first(monkeypatch, lambda gc: gc.delete("hunts", "windows_hunt", "operator"))
+
+    resp = client.post("/api/v1/governance/actions/repoint/invoke", headers=admin_headers)
+
+    assert resp.status_code >= 400, resp.text
+    with pytest.raises(ResourceNotFoundError):
+        crud.get("hunts", "windows_hunt")

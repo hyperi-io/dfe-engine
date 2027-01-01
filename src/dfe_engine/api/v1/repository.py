@@ -213,17 +213,33 @@ def _require_write(request: Request, user: AuthContext, scope: str, scope_id: st
     return stored_id
 
 
-def _owner_there(request: Request, scope: str, scope_id: str) -> bool:
-    """Whether a group, or an org not being deleted, holds an org or group layer."""
-    if scope == "group":
-        return request.app.state.group_store.holds(scope_id)
-    if scope != "org":
-        return False
+def _owners(request: Request, scope: str, scope_id: str) -> frozenset[tuple[str, str]] | None:
+    """The group and orgs holding an org or group layer, None while one of those orgs is being deleted.
+
+    An org goes with when it was made, which tells it from a later holder of its name.
+    """
     registry = request.app.state.org_registry
-    return any(
-        scope_id in (org.name, *org_tenant_ids(org)) and not registry.being_deleted(org.name)
-        for org in registry.list()
-    )
+    held: set[tuple[str, str]] = set()
+    if scope == "org":
+        orgs = [o for o in registry.list() if scope_id in (o.name, *org_tenant_ids(o))]
+    elif scope == "group" and request.app.state.group_store.holds(scope_id):
+        held.add((scope_id, ""))
+        group = request.app.state.group_store.get(scope_id)
+        orgs = [o for o in registry.list() if group is not None and o.name == group.scope_org]
+    else:
+        orgs = []
+    if any(registry.being_deleted(org.name) for org in orgs):
+        return None
+    return frozenset(held | {(org.name, org.created_at) for org in orgs})
+
+
+def _take_back(
+    store: RepositoryStore, scope: str, scope_id: str, namespace: str, key: str, etag: str
+) -> None:
+    """Delete the object a write stored, unless a later write has replaced it."""
+    stored = store.get(scope, scope_id, namespace, key)
+    if stored is not None and stored["etag"] == etag:
+        store.delete(scope, scope_id, namespace, key)
 
 
 def _decode_json(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -424,8 +440,10 @@ async def put_object(
     """Store raw bytes (body) under a scope-aligned key."""
     _validate_names(namespace, key)
     # Looked for ahead of the body read, which a delete of the owner can outrun.
-    owned = await run_blocking(functools.partial(_owner_there, request, scope, scope_id))
+    owners = await run_blocking(functools.partial(_owners, request, scope, scope_id))
     stored_id = _require_write(request, user, scope, scope_id)
+    if owners is None:
+        raise _not_found()
 
     body = await request.body()
     content_type = request.headers.get("Content-Type") or "application/octet-stream"
@@ -447,9 +465,11 @@ async def put_object(
         )
     except ConflictError as exc:
         return _precondition_failed(exc.current_etag)
-    if owned and not await run_blocking(functools.partial(_owner_there, request, scope, scope_id)):
+    if await run_blocking(functools.partial(_owners, request, scope, scope_id)) != owners:
         # The delete may have cleared the layer already, and a later owner of the name reads it.
-        await run_blocking(functools.partial(store.delete, scope, stored_id, namespace, key))
+        await run_blocking(
+            functools.partial(_take_back, store, scope, stored_id, namespace, key, meta["etag"])
+        )
         raise _not_found()
     audit_resource_change(
         user.user_id, "repository_object", f"{scope}/{scope_id}/{namespace}/{key}", "updated"

@@ -105,12 +105,14 @@ def plan(
     tenancy: Tenancy,
     has_table: Callable[[Source], bool | None] = lambda _source: True,
     problems: list[str] | None = None,
+    names_credentials: bool = True,
 ) -> list[DerivedChange]:
     """Every overlay write that brings the deploy repo into step with the sources and tenancy.
 
     A source that *has_table* says has none yet is added to no overlay. Where a source can't
     be read, or its table can't be looked up, the overlays it could be in stay as they are.
-    So does an overlay that can't be read. Each is added to *problems*.
+    So does an overlay that can't be read. Each is added to *problems*, which names the
+    unreadable credential files only where *names_credentials*.
     """
     problems = [] if problems is None else problems
     stored = set(registry.stored_names())
@@ -119,6 +121,12 @@ def plan(
     readable = sources.get_all_sources()
     unsure = stored - {s.source for s in readable}
     problems += [f"source {name} can't be read" for name in sorted(unsure)]
+    if broken := sorted(tenancy.unreadable_credentials):
+        problems += (
+            [f"ingest credential {name} can't be read" for name in broken]
+            if names_credentials
+            else ["an ingest credential file can't be read"]
+        )
     unmade: set[str] = set()
     for source in readable:
         made = not source.deployed_version or has_table(source)
@@ -153,6 +161,9 @@ def plan(
                 compiled = routing.compile_for(
                     desc, ready, settings, instance=source.source, tenancy=tenancy
                 )
+            except routing.OrgUnreadableError:
+                kept_as_is.add(source.source)
+                continue
             except routing.RoutingNotApplicableError:
                 continue
             except SourceUnreadableError:

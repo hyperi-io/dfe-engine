@@ -565,6 +565,7 @@ def reconcile_derived_apps(
             tenancy=request_tenancy(request),
             has_table=functools.partial(table_made, settings),
             problems=unrendered,
+            names_credentials=held_org_names(request, user, scopes_dict["org_read"]) is None,
         )
         if follows_review is None and changes:
             follows_review = MergedReview("main", head[:12] if head else "unborn")
@@ -2959,8 +2960,9 @@ def _still_due(registry: Any, store: SourceDeploymentStore, name: str, version: 
 
 
 def _still_deleted(registry: Any, name: str, gc: Any) -> bool:
-    """Whether main as it is now lacks *name*."""
-    return (gc is None or gc.repo.follow_remote()) and not registry.source_exists(name)
+    """Whether the remote's main, as it is now, lacks *name*."""
+    with contextlib.nullcontext(True) if gc is None else gc.repo.settled() as answered:
+        return answered and not registry.source_exists(name)
 
 
 async def _finish_deletes(
@@ -2995,7 +2997,7 @@ async def _finish_deletes(
     return left
 
 
-async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
+async def converge_merged_deploys(app: Any, *, deploys: bool = True) -> MergedDeploysPass:
     """Bring what runs into step with the sources on main.
 
     Each version main records deployed that this engine hasn't applied gets the deploy an
@@ -3007,6 +3009,8 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
     A held deploy or delete reaches main when its review merges, so one closed unmerged
     never runs. The overlays are compiled from the merged sources, so they commit to main
     naming the review in a ``DFE-Follows-Review`` trailer, and no second review opens.
+
+    ``deploys`` False finishes the deletes alone, for an engine with no deploy repo.
     """
     outcome = MergedDeploysPass()
     registry = get_source_registry_optional()
@@ -3023,7 +3027,7 @@ async def converge_merged_deploys(app: Any) -> MergedDeploysPass:
         for name in work.damaged
         if name not in work.deletes
     ]
-    for name, version in work.deploys:
+    for name, version in work.deploys if deploys else ():
         label = f"{name}@{version}"
         reviewed = registry.holds_writes_for_review
         try:
@@ -3397,8 +3401,9 @@ def _fence_source_table(
     """Put the tenant policy of a source's table and its *views*, by standard, in place.
 
     Raises:
-        ProblemError: 502 ``access_rules_not_applied`` when ClickHouse doesn't take it and the
-            deployment isolates tenants.
+        ProblemError: 502 ``access_rules_not_applied`` when the tenant setting was renamed
+            under pinned users, or ClickHouse doesn't take the policy and the deployment
+            isolates tenants.
     """
     from dfe_engine.governance.ch.bootstrap import tenant_isolation_enabled
     from dfe_engine.governance.ch.reconciler import TenantSettingRenamedError, fence_tables
@@ -3409,17 +3414,38 @@ def _fence_source_table(
         fence_tables(ch._client, database=database, tables=tables, **how)
     except Exception as exc:
         logger.warning("Tenant fence not applied for a deploy", source=name, error=str(exc))
-        if tenant_isolation_enabled():
+        renamed = isinstance(exc, TenantSettingRenamedError)
+        if renamed or tenant_isolation_enabled():
             raise ProblemError(
                 502,
                 f"The access rules of source '{name}' can't be put in place, so it was not "
                 f"deployed. {exc}"
-                if isinstance(exc, TenantSettingRenamedError)
+                if renamed
                 else f"ClickHouse didn't take the access rules of source '{name}', so it was not "
                 "deployed. Deploy again once ClickHouse takes them",
                 code=ACCESS_RULES_NOT_APPLIED,
                 source=name,
             ) from exc
+
+
+def _record_refused_deploy(
+    store: SourceDeploymentStore, source: Source, version: str, ddl: str, reason: str
+) -> None:
+    """Say on the deploy record of *version* why it was refused, keeping what was applied."""
+    held = store.load_deploy(source.source, version)
+    record = (
+        held.model_copy(update={"refused": reason})
+        if held is not None
+        else SchemaDeployResult(
+            source_name=source.source,
+            version=version,
+            dry_run=False,
+            applied=False,
+            create_table=ddl,
+            refused=reason,
+        )
+    )
+    store.save_deploy(record, source, deployed=False)
 
 
 def _apply_source_schema(
@@ -3522,7 +3548,18 @@ def _apply_source_schema(
     db = settings.clickhouse.effective_data_database
     # The rules go in before the table they cover is made.
     org_scoped = any(column.name == "_org_id" for column in result.columns)
-    _fence_source_table(ch, db, source, ahead={source.table_name: org_scoped})
+    store = SourceDeploymentStore.from_settings(settings)
+    try:
+        _fence_source_table(ch, db, source, ahead={source.table_name: org_scoped})
+    except ProblemError as exc:
+        _record_refused_deploy(
+            store,
+            source,
+            version_id,
+            result.create_table_ddl,
+            exc.problem.detail or exc.problem.title,
+        )
+        raise
     # Planned under the lease too, so the columns it diffs against are the ones the DDL meets.
     try:
         with ddl_lease(
@@ -3531,12 +3568,18 @@ def _apply_source_schema(
             planned, applied = _plan_and_apply_ddl(
                 builder, source, version_id, result, ch=ch, db=db, name=name, platform=platform
             )
-            store = SourceDeploymentStore.from_settings(settings)
             # Again now the columns are final, and for any table an earlier fence missed.
             try:
                 _fence_source_table(ch, db, source, views=planned.views, with_unfenced=True)
-            except ProblemError:
+            except ProblemError as exc:
                 store.mark_views_unfenced(source, planned.views)
+                _record_refused_deploy(
+                    store,
+                    source,
+                    version_id,
+                    result.create_table_ddl,
+                    exc.problem.detail or exc.problem.title,
+                )
                 raise
             # Under the DDL's lease: a view converge must not read the views as they were.
             store.save_live_views(

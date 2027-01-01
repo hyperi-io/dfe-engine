@@ -328,7 +328,7 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - A listener is every org's, so an operator closes it before an org's admin adds a credential to it. Below system scope, an apply that lists an open listener answers `409 listener_open` and changes nothing.
 - A caller holding `org:ingest_credentials:write` at system scope also closes a listener by applying a credential that lists it.
-- `close` and `open` need `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. `open` answers `409 listener_in_use` while a credential lists the listener.
+- `close` and `open` need `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. `open` answers `409 listener_in_use` while a credential lists the listener, and `409 ingest_credentials_unreadable` while a credential file can't be read, naming the file.
 - `close` and `open` also answer `409 ingest_listeners_unreadable` while the closed list can't be read, and `409 conflict` when another write got there first. Both answer `503` when the list can't be saved. `open` answers `503` too while a credential naming an org whose file does not load lists the listener.
 - A rotate returns the new token once. One that stands although the receiver's bearer secrets were not rewritten answers `200` with the token and says so in `apps_sync_error`. A rotate that loses a race answers the same: `412` on an `If-Match` it sent, else `409 conflict`.
 

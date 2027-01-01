@@ -40,6 +40,7 @@ from tests.unit.test_source.factories import make_source_registry
 NOT_REGISTERED = "HyperDX engine sources not registered, trying again until they are"
 REGISTERED = "HyperDX engine sources registered"
 NO_COLUMNS = "HyperDX source skipped, its deploy kept no columns, so deploy it again"
+NOT_LOADED = "HyperDX source skipped, its deploy record does not load"
 ENGINE_SOURCES = ["all_sources", "dlq"]
 
 
@@ -329,6 +330,27 @@ class TestLoadDeployedSources:
             [(entry.source.source, entry.columns) for entry in loaded],
             [e["source"] for e in audit_events if e["event"] == NO_COLUMNS],
         ) == ([("cisco-asa", ("_timestamp_load", "_json"))], ["fortinet"])
+
+    @pytest.mark.parametrize(
+        "record",
+        ["versions: [", "- a list", "source: another\n"],
+        ids=["not YAML", "not a mapping", "another source's"],
+    )
+    def test_a_deploy_record_that_does_not_load_skips_its_source_alone(
+        self, record: str, audit_events: list[dict], settings: DFESettings
+    ):
+        for name in ("cisco-asa", "fortinet"):
+            self._deploy(columns=["_json"], deployed_version="1.0.0", name=name, settings=settings)
+        store = SourceDeploymentStore.from_settings(settings)
+        (store.deploys_dir / "cisco-asa.yaml").write_text(record, encoding="utf-8")
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+
+        loaded = load_deployed_sources(registry=registry, settings=settings)
+
+        assert (
+            [entry.source.source for entry in loaded],
+            [e["source"] for e in audit_events if e["event"] == NOT_LOADED],
+        ) == (["fortinet"], ["cisco-asa"])
 
     @pytest.mark.parametrize(
         "columns",

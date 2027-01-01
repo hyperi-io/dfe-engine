@@ -111,7 +111,7 @@ from dfe_engine.orgs.registry import (
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
     check_org_role_groups,
-    org_group_twin,
+    org_group_clash,
 )
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
 from dfe_engine.orgs.token_listeners import ListenersNotStoredError
@@ -322,7 +322,7 @@ def _create_hunts_first(
 
     Raises:
         ProblemError: 409 ``conflict`` for a name taken, a tenant id another org holds or a
-            group differing from one of the new org's only in case, or 409
+            stored group in the way of one of the new org's two, or 409
             ``tenant_id_held`` for a tenant id a hunt still reads for another org. Also
             409 ``conflict`` while a change to a pack, rule group or choice that names the
             org is in review.
@@ -335,12 +335,8 @@ def _create_hunts_first(
     if other is not None:
         raise _collision(name=body.name, org_ids=body.org_ids, other=other)
     registry.require_explained_ids(body.name, body.org_ids or [])
-    if (twin := org_group_twin(group_store=stores.groups, org=body.name)) is not None:
-        raise ProblemError(
-            409,
-            f"Org name '{body.name}' differs only in case from that of the stored group '{twin}'",
-            code="conflict",
-        )
+    if (clash := org_group_clash(group_store=stores.groups, org=body.name)) is not None:
+        raise ProblemError(409, f"Org name '{body.name}' {clash}", code="conflict")
     identifiers = key_identifiers(group_store=stores.groups, org=body.name)
     if named := damaged_files_naming(identifiers=identifiers, stores=stores, org=body.name):
         told = DamagedRecordFileError(named)

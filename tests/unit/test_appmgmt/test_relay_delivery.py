@@ -61,6 +61,14 @@ WITH_A_SITE = Tenancy(
 )
 
 
+def _forwarding(site: str) -> IngestCredential:
+    """north with nothing of its own to write, forwarding *site*."""
+    relay = {"writes": [], "forwards": [site]}
+    return IngestCredential.model_validate(
+        {"name": "north", "org": "acme", "listeners": ["http"], "relay": relay}
+    )
+
+
 @pytest.fixture
 def crud(tmp_path) -> GitCrud:
     repo = GitopsRepo(local_path=str(tmp_path / "deploy"), repo_url="", branch="main", push=False)
@@ -334,15 +342,49 @@ class TestOnlyAnAddedFaultIsRefused:
         assert f"{DLQ}.enabled" not in refusal
 
     @pytest.mark.parametrize(
-        ("tenancy", "refused"),
+        ("tenancy", "refused", "named"),
         [
-            pytest.param(lambda: WITH_A_SITE, True, id="held"),
-            pytest.param(lambda: _unreadable_credential(), True, id="unreadable"),
-            pytest.param(lambda: replace(WITH_A_SITE, credentials=()), False, id="deleted"),
-            pytest.param(lambda: WITH_A_SITE.without_org("acme"), False, id="org-disabled"),
+            pytest.param(lambda: WITH_A_SITE, True, "", id="held"),
+            pytest.param(lambda: _unreadable_credential(), True, "", id="unreadable"),
+            pytest.param(
+                lambda: replace(
+                    WITH_A_SITE, credentials=(), unreadable_credentials=frozenset({"north"})
+                ),
+                True,
+                "ingest-credentials/north.yaml",
+                id="its-file-does-not-load",
+            ),
+            pytest.param(
+                lambda: replace(WITH_A_SITE, unreadable_credentials=frozenset({"beta-torn"})),
+                True,
+                "",
+                id="held-beside-another-s-torn-file",
+            ),
+            pytest.param(
+                lambda: replace(
+                    WITH_A_SITE,
+                    credentials=(_forwarding("south"),),
+                    unreadable_credentials=frozenset({"south"}),
+                ),
+                True,
+                "ingest-credentials/south.yaml",
+                id="forwards-to-a-file-that-does-not-load",
+            ),
+            pytest.param(
+                lambda: replace(
+                    WITH_A_SITE, credentials=(), unreadable_credentials=frozenset({"beta-torn"})
+                ),
+                False,
+                "",
+                id="another-s-file-does-not-load",
+            ),
+            pytest.param(lambda: replace(WITH_A_SITE, credentials=()), False, "", id="deleted"),
+            pytest.param(lambda: WITH_A_SITE.without_org("acme"), False, "", id="org-disabled"),
         ],
     )
-    def test_a_binding_stays_while_a_sync_would_write_it(self, crud, settings, tenancy, refused):
+    def test_a_binding_stays_while_a_sync_would_write_it(
+        self, crud, settings, tenancy, refused, named
+    ):
         other = Tenancy(
             orgs=WITH_A_SITE.orgs,
             credentials=(WITH_A_SITE.credentials[0].model_copy(update={"name": "south"}),),
@@ -355,7 +397,11 @@ class TestOnlyAnAddedFaultIsRefused:
 
         refusal = _refusal(crud, RECEIVER, DURABLE)
         assert (HAS_TO_KEEP in refusal) is refused
-        assert "north" not in refusal
+        if named:
+            assert f"{named} can't be read" in refusal
+        else:
+            assert "north" not in refusal
+            assert "ingest-credentials/" not in refusal
 
     def test_a_name_that_cannot_be_judged_stands_at_one_value(self, crud, settings):
         path = "extraEnv.DFE_RECEIVER_ROUTING__DLQ"
@@ -747,7 +793,8 @@ def test_a_param_is_judged_with_every_change_that_takes_it(crud, settings, defau
 
 
 @pytest.mark.parametrize(
-    ("unread", "refused"), [("credential", True), ("org", True), ("contract", False)]
+    ("unread", "refused"),
+    [("credential", True), ("credential-file", True), ("org", True), ("contract", False)],
 )
 def test_an_unread_credential_or_org_counts_as_a_site(
     crud, settings, tmp_path, monkeypatch, unread, refused
@@ -755,6 +802,8 @@ def test_an_unread_credential_or_org_counts_as_a_site(
     read_tenancy_from(Tenancy)
     if unread == "credential":
         read_tenancy_from(_unreadable_credential)
+    elif unread == "credential-file":
+        read_tenancy_from(lambda: Tenancy(unreadable_credentials=frozenset({"north"})))
     elif unread == "org":
         read_tenancy_from(lambda: Tenancy(unreadable=frozenset({"acme"})))
     else:
