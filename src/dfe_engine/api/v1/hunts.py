@@ -501,11 +501,19 @@ class HuntSummary(BaseModel):
 class HuntRuleEntry(BaseModel):
     """One rule a hunt runs, as the hunt YAML names it.
 
-    ``description`` is read from the stored rule when the detail is built. It is
-    not written back onto the hunt.
+    ``display_name``, ``severity`` and ``description`` are read from the stored rule
+    when the detail is built. They are not written back onto the hunt.
     """
 
     rule_name: str
+    display_name: str | None = Field(
+        default=None,
+        description="The stored rule's title. Absent when the rule file is missing or unreadable",
+    )
+    severity: str | None = Field(
+        default=None,
+        description="The stored rule's severity. Absent when the rule file is missing or unreadable",
+    )
     description: str | None = Field(
         default=None,
         description=(
@@ -1050,7 +1058,7 @@ def _hunt_detail(
 ) -> HuntDetailResponse:
     """The stored hunt with what its rule files say, and who each rule is for if *orgs*.
 
-    A missing or unreadable rule file leaves its description blank.
+    A missing or unreadable rule file leaves its title, severity and description blank.
     """
     detail = HuntDetailResponse.from_stored_config(name, config, orgs=orgs)
     names = [entry.rule_name for entry in detail.rules]
@@ -1059,7 +1067,13 @@ def _hunt_detail(
         detail.missing_rules, names, rules, has_org_lists=ORG_LISTS in config
     )
     for entry in detail.rules:
-        entry.description = getattr(_stored_rule(rules, entry.rule_name), "description", None)
+        # The registry still holds a rule whose file went since it was read.
+        if entry.rule_name in detail.missing_rules:
+            continue
+        if stored := _stored_rule(rules, entry.rule_name):
+            entry.display_name = stored.name
+            entry.severity = stored.severity
+            entry.description = stored.description
     return detail
 
 
