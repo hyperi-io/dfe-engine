@@ -9,11 +9,13 @@ from enum import StrEnum
 from pathlib import Path
 
 import pytest
+import yaml
 from prometheus_client.parser import text_string_to_metric_families
 from ruamel.yaml import YAMLError
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.metrics import create_metrics
 
+from dfe_engine.feeds.types import StrictLoader
 from dfe_engine.yaml_health import WRITE_FAILURES, YamlWriteMetrics, write_health
 from dfe_engine.yaml_utils import (
     STORED_YAML_ERRORS,
@@ -79,11 +81,26 @@ class TestHostileDocumentsAreBounded:
             ("d: &d {x: 1}\ne: {<<: *d, y: 2}\n", {"d": {"x": 1}, "e": {"x": 1, "y": 2}}),
             ("k: &k 1\nv: [" + ", ".join(["*k"] * 1000) + "]\n", {"k": 1, "v": [1] * 1000}),
             ("a: b & c\n", {"a": "b & c"}),
+            (
+                # CPython shares a one-character str, which a merge must not dedupe keys by.
+                "a: &a {k: 1}\nb: &b {<<: *a, k: 2}\nc: {<<: *b}\n",
+                {"a": {"k": 1}, "b": {"k": 2}, "c": {"k": 2}},
+            ),
         ],
-        ids=["shared-map", "merge-key", "scalar-alias", "ampersand-in-a-string"],
+        ids=[
+            "shared-map",
+            "merge-key",
+            "scalar-alias",
+            "ampersand-in-a-string",
+            "merge-of-a-merge",
+        ],
     )
-    def test_ordinary_anchors_load(self, text, expected):
+    def test_ordinary_anchors_load(self, text, expected, tmp_path):
+        path = tmp_path / "anchors.yaml"
+        path.write_text(text, encoding="utf-8")
         assert yaml_load_string(text) == expected
+        assert yaml_load(path) == expected
+        assert yaml.load(text, Loader=StrictLoader) == expected  # noqa: S506, RUF100 - a SafeLoader
 
     def test_a_large_document_with_one_anchor_loads(self):
         text = "k: &k 1\nv:\n" + "".join(f"  - {i}\n" for i in range(20_000))

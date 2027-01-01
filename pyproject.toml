@@ -19,7 +19,7 @@ dependencies = [
     "clickhouse-connect>=1.10.0",
     "ruamel-yaml>=0.19.1",
     # libyaml, for the source catalogue's file count: ruamel's pure-Python parser is too slow there.
-    "pyyaml>=6.0.4",
+    "pyyaml>=6.0.5",
     "pydantic>=2.14.1",
     "boto3>=1.43.113",
     "croniter>=6.2.2",
