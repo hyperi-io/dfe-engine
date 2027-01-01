@@ -27,6 +27,7 @@ from tests.support import clickhouse_local as support
 def test_the_command_follows_what_the_host_has(monkeypatch, docker, on_path, ci, outcome):
     monkeypatch.setattr(support, "_docker_usable", lambda: docker)
     monkeypatch.setattr(support.shutil, "which", lambda name: on_path)
+    monkeypatch.setattr(support, "_takes_tmp", lambda binary: True)
     monkeypatch.setenv("CI", ci)
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     # The scalo cascade reads the mirror env once per process, so patch the reader instead
@@ -39,6 +40,17 @@ def test_the_command_follows_what_the_host_has(monkeypatch, docker, on_path, ci,
     command = support.clickhouse_local()
     assert (command[0] == "docker") == (outcome == "docker")
     assert (support.IMAGE in command) == (outcome == "docker")
+
+
+@pytest.mark.parametrize("takes_tmp", [True, False], ids=["recent", "older"])
+def test_a_clickhouse_on_the_path_gets_its_own_folder(monkeypatch, takes_tmp):
+    monkeypatch.setattr(support, "_docker_usable", lambda: False)
+    monkeypatch.setattr(support.shutil, "which", lambda name: "/bin/clickhouse-local")
+    monkeypatch.setattr(support, "_takes_tmp", lambda binary: takes_tmp)
+
+    command = support.clickhouse_local()
+
+    assert command == ["/bin/clickhouse-local"] + (["--tmp"] if takes_tmp else [])
 
 
 def test_the_pinned_image_is_pulled_through_the_mirror(monkeypatch):

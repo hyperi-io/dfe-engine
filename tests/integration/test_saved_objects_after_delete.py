@@ -34,7 +34,7 @@ from tests.support.accounts import admin_on_its_own_password
 from tests.support.engine_stack import ADMIN_PASSWORD, api_settings
 from tests.support.reauth import waive_reauth
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.own_clickhouse]
 
 ORGS = "/api/v1/orgs"
 ACME = [("org", "acme"), ("group", "acme-admins"), ("group", "acme-viewers")]
@@ -55,17 +55,19 @@ class _Relay:
         self._server = socket.create_server(("127.0.0.1", 0))
         self.port = self._server.getsockname()[1]
         self._open: list[socket.socket] = []
+        self._lock = threading.Lock()
         threading.Thread(target=self._accept, daemon=True).start()
 
     def _accept(self) -> None:
         with contextlib.suppress(OSError):
             while True:
                 client, _ = self._server.accept()
-                if self.down.is_set():
-                    client.close()
-                    continue
-                upstream = socket.create_connection(self._target)
-                self._open += [client, upstream]
+                with self._lock:
+                    if self.down.is_set():
+                        client.close()
+                        continue
+                    upstream = socket.create_connection(self._target)
+                    self._open += [client, upstream]
                 for source, sink in ((client, upstream), (upstream, client)):
                     threading.Thread(target=self._pump, args=(source, sink), daemon=True).start()
 
@@ -77,11 +79,13 @@ class _Relay:
             sink.shutdown(socket.SHUT_RDWR)
 
     def stop(self) -> None:
-        self.down.set()
-        for sock in self._open:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-        self._open.clear()
+        with self._lock:
+            self.down.set()
+            for sock in self._open:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+            self._open.clear()
 
     def start(self) -> None:
         self.down.clear()
@@ -203,6 +207,7 @@ def test_a_create_of_the_name_waits_for_them(stack):
     refused = client.post(ORGS, json={"name": "acme"})
     assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
 
+    app.state.saved_objects_reconcile.close(5)  # so only the create can clear them
     relay.start()
     created = client.post(ORGS, json={"name": "acme"})
 
@@ -223,13 +228,14 @@ def test_an_account_deleted_with_clickhouse_down_loses_its_objects_later(stack):
 
 
 def test_a_create_of_the_account_name_waits_for_them(stack):
-    client, _, relay, store = stack
+    client, app, relay, store = stack
     relay.stop()
     assert client.delete(f"{ACCOUNTS}/carol").status_code == 204
 
     refused = client.post(ACCOUNTS, json=ACCOUNT)
     assert (refused.status_code, refused.json()["code"]) == (503, "service_unavailable")
 
+    app.state.saved_objects_reconcile.close(5)
     relay.start()
     created = client.post(ACCOUNTS, json=ACCOUNT)
 

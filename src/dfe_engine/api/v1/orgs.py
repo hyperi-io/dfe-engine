@@ -75,6 +75,7 @@ from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_org_change, audit_resource_change
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.delete_marks import MarkNotStoredError
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
@@ -86,6 +87,7 @@ from dfe_engine.orgs.bound_records import (
     key_identifiers,
     revoke_org_keys,
 )
+from dfe_engine.orgs.credential_lock import CredentialLock
 from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.models import (
@@ -125,6 +127,7 @@ _NOT_DELETED = (
 _DELETE_AGAIN = "Send the delete again."
 _NOT_DISABLED = "The org was not disabled, but any hunt naming it was already updated."
 _DISABLE_AGAIN = "Send the request again."
+_NOT_CHANGED = "The org was not changed, but any hunt naming it was already updated."
 
 # Writes take turns with the hunt routes, whose hunts an org write rewrites.
 router = APIRouter(prefix="/orgs", tags=["Organisations"], dependencies=[WRITE_TURN])
@@ -528,7 +531,15 @@ async def update_org(
                 route="/api/v1/orgs/{name}",
             ) from exc
     org, outcome = await run_blocking(
-        functools.partial(_update_org, registry, hunts, name, body, user.user_id)
+        functools.partial(
+            _update_in_turn,
+            request.app.state.org_update_lock,
+            registry,
+            hunts,
+            name,
+            body,
+            user.user_id,
+        )
     )
     synced = None
     if body.org_ids is not None or body.enabled is not None:
@@ -572,6 +583,20 @@ def _write_org(
                 return read, registry.update(read.name, held=held, read_ids=read.org_ids, **fields)
         except OrgIdsMovedError:
             continue
+
+
+def _update_in_turn(
+    lock: CredentialLock,
+    registry: OrgRegistry,
+    hunts: Any,
+    name: str,
+    body: UpdateOrgRequest,
+    actor: str,
+) -> tuple[Org, WriteOutcome | None]:
+    """Run one engine's org update at a time, so hunts and org record end with the same ids."""
+    # A disable takes no turn: it refuses with 409 where the org moved under it.
+    with nullcontext() if body.enabled is False else lock:
+        return _update_org(registry, hunts, name, body, actor)
 
 
 def _update_org(
@@ -628,13 +653,14 @@ def _update_org(
         restored = functools.partial(_tokens_restored, registry, name)
     with restored():
         outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
+    unwritten = _NOT_DISABLED if body.enabled is False else _NOT_CHANGED
     try:
         with restored():
             before, org = _write_org(registry, existing, tenant_ids, held, update_fields)
     except OrgChangedError as exc:
-        raise _org_moved(name, told=f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
-    except (SecretsError, RecordNotChangedError) as exc:
-        raise _stopped(exc, f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
+        raise _org_moved(name, told=f"{unwritten} {_DISABLE_AGAIN}") from exc
+    except (SecretsError, RecordNotChangedError, MarkNotStoredError) as exc:
+        raise _stopped(exc, f"{unwritten} {_DISABLE_AGAIN}") from exc
     except ListenersNotStoredError as exc:
         raise listeners_problem(
             exc, route="/api/v1/orgs/{name}", told=_NOT_DISABLED, again=_DISABLE_AGAIN

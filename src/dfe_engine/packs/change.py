@@ -27,6 +27,7 @@ from dfe_engine.ingest.store import ORDER_SETTING, SETTINGS_CLASS
 from dfe_engine.packs.console import CONSOLE_KINDS, console_object, console_problem, sources_read
 from dfe_engine.packs.feed_files import feed_files
 from dfe_engine.packs.manifest import AppNeed, Pack, PackError, PackItem
+from dfe_engine.packs.orgs import KINDS_NAMING_ORGS
 from dfe_engine.packs.record import (
     RECORD_CLASS,
     ConsoleObject,
@@ -527,6 +528,7 @@ class Planner:
             draft.objects.append(ObjectChange(*ref, Action.MISSING))
             return None
         if stored.doc is None:
+            self._refuse_stuck_org(ref, was, target)
             draft.warnings.append(f"{kind.name}/{item.name} can't be read, so it stays as it is")
             return self._keep(ref, written, (), draft)
         if stored.hash == written:
@@ -797,13 +799,25 @@ class Planner:
             elif ref[0] != self._apps.name:
                 self._drop(pack, ref, written, draft)
                 stored = self._look(ref)
-                if target is None or stored is None or stored.doc is None:
+                if target is None or stored is None or self._held_elsewhere(pack, ref):
                     continue
-                if self._held_elsewhere(pack, ref):
+                if stored.doc is None:
+                    self._refuse_stuck_org(ref, was, target)
                     continue
                 moved = self._kinds[ref[0]].follow(ref[1], stored.doc, was, target)
                 if canonical(moved) != canonical(stored.doc):
                     draft.writes.append((*ref, self._stage(ref, moved)))
+
+    @staticmethod
+    def _refuse_stuck_org(ref: Ref, was: Sequence[str], target: Target) -> None:
+        """Refuse to take an org off an object that names orgs and can't be read."""
+        if ref[0] in KINDS_NAMING_ORGS and set(was) - set(target.orgs):
+            raise PackChangeError(
+                "pack_in_use",
+                f"{ref[0]}/{ref[1]} can't be read, so pack {target.pack!r} can't take an org "
+                "off it: mend it first",
+                [ref],
+            )
 
     def _drop_apps(self, pack: str, gone: Mapping[Ref, str], draft: _Draft) -> None:
         """Plan the end of the pack's hold on its apps, once its sources are staged as gone."""

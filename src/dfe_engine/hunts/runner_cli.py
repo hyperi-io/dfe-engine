@@ -38,6 +38,7 @@ freshly loaded specs WITHOUT the daemon loop knowing specs exist - the loop stay
 agnostic (it only calls the tick and the reload callbacks it was handed).
 """
 
+import os
 import signal
 import socket
 import time
@@ -66,7 +67,12 @@ from dfe_engine.hunts.runner import HuntFailures, HuntRunner
 from dfe_engine.hunts.schedule_mode import ScheduleMode, checkout_mode
 from dfe_engine.hunts.schedule_publish import publish_hunt_schedule, spec_sources
 from dfe_engine.hunts.smoothing import PhaseSmoother
-from dfe_engine.hunts.spec_loader import CheckoutMovingError, hunt_alerts, load_specs
+from dfe_engine.hunts.spec_loader import (
+    CheckoutMovingError,
+    checkout_of,
+    hunt_alerts,
+    load_specs,
+)
 from dfe_engine.hunts.worker import HuntWorker
 from dfe_engine.schema.plan import LOCK_ID, object_names
 from dfe_engine.secrets import build_secrets
@@ -137,8 +143,10 @@ def _connect_coordinator(settings: DFESettings) -> tuple[Any, ChCoordinator]:
     """
     client, db = _build_ch(settings)
     try:
-        # The hostname is the pod name under k8s: stable per process, distinct per pod.
-        coord = ChCoordinator(client, database=db, worker_id=socket.gethostname())
+        # A lease belongs to one process, so the id carries the pid beside the host.
+        coord = ChCoordinator(
+            client, database=db, worker_id=f"{socket.gethostname()}:{os.getpid()}"
+        )
         coord.ensure_schema()
         require_rule_role(client)
         refuse_tenant_lookups(client, settings.hunts.lookup_databases)
@@ -158,16 +166,27 @@ class _ReloadingRunner:
     Args:
         build: builds a runner from freshly loaded specs.
         check: raises :class:`LookupDatabaseError` while a lookup database is unsafe.
+        revision: names the hunt files as they are now. A tick that finds another name
+            reloads first, so it fires the hunts as their files are now.
     """
 
-    def __init__(self, build: Callable[[], HuntRunner], check: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        build: Callable[[], HuntRunner],
+        check: Callable[[], None],
+        revision: Callable[[], object] = lambda: None,
+    ) -> None:
         self._build = build
         self._check = check
+        self._revision = revision
+        self._loaded = revision()
         self._runner = build()
         self._unchecked = False
 
     def tick(self, now: int) -> int:
-        """Recheck the lookups if a reload left them unchecked, then tick the runner."""
+        """Reload moved hunt files, recheck the lookups a reload left, then tick the runner."""
+        if self._revision() != self._loaded:
+            self.reload()
         if self._unchecked:
             self._check()
             self._unchecked = False
@@ -178,11 +197,13 @@ class _ReloadingRunner:
 
         It starts where the last one stopped, so a long backlog reaches its last hunts.
         """
+        revision = self._revision()
         try:
             runner = self._build()
         except CheckoutMovingError as exc:
             logger.warning(f"{exc}, so the last ones loaded go on running")
             return
+        self._loaded = revision
         runner.next_hunt = self._runner.next_hunt
         self._runner = runner
         self._unchecked = True
@@ -403,7 +424,9 @@ def run(
         )
 
     runners = _ReloadingRunner(
-        _build_runner, lambda: refuse_tenant_lookups(ch, settings.hunts.lookup_databases)
+        _build_runner,
+        lambda: refuse_tenant_lookups(ch, settings.hunts.lookup_databases),
+        partial(checkout_of, hunt_dir),
     )
 
     # SIGTERM (k8s pod stop) and SIGINT (local ctrl-c) both flip one stop flag. The

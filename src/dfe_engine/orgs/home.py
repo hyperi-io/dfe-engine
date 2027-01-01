@@ -11,6 +11,8 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ruamel.yaml.error import YAMLError
+
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
@@ -35,14 +37,20 @@ class HomeOrgStore:
 
     def _doc(self) -> object:
         """The stored doc, an empty mapping when there is none."""
-        if self._crud is not None:
-            try:
-                return self._crud.get(cls_name=CLASS, name=NAME)
-            except ResourceNotFoundError:
+        # A parse or read failure is a doc holding no name, as the callers of get expect.
+        try:
+            if self._crud is not None:
+                try:
+                    return self._crud.get(cls_name=CLASS, name=NAME)
+                except ResourceNotFoundError:
+                    return {}
+            if not (self._path.is_file()):
                 return {}
-        if not (self._path.is_file()):
-            return {}
-        return yaml_load(source=self._path) or {}
+            return yaml_load(source=self._path) or {}
+        except (OSError, YAMLError) as exc:
+            raise ValueError(
+                f"The your-organisation doc can't be read: {type(exc).__name__}"
+            ) from exc
 
     def get(self) -> str | None:
         """Your org's name, None when none is set. Raises ``ValueError`` when the doc holds anything but a name."""

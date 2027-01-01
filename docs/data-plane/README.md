@@ -62,7 +62,7 @@ config:
 ---
 flowchart LR
   accTitle: L4 Detail -- What a source definition compiles into
-  accDescr: The engine compiles one source definition into the receiver's routing rules, the loader's table routing and the table with its standard views. The hunt runner and the query API read the table and its views.
+  accDescr: The engine compiles one source definition into the receiver's routing rules, the loader's table routing and the table with its standard views. The hunt runner reads the table, and the query API reads the table and its views.
 
   source["<b>Source definition</b>"]
 

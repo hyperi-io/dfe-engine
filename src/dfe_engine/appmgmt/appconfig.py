@@ -48,11 +48,13 @@ operator and an engine holding the docker socket would be a second one.
 """
 
 import copy
+import fcntl
 import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -279,26 +281,41 @@ def listener_restarts(settings: Any) -> dict[IngestListener, ListenerRestart]:
         held = yaml_load(path) if path.is_file() else None
         restarts = {name: ListenerRestart(**entry) for name, entry in (held or {}).items()}
         return {name: _bare_command(restart) for name, restart in restarts.items()}
-    except (OSError, YAMLError, TypeError, AttributeError) as exc:
+    except (OSError, YAMLError, TypeError, AttributeError, ValueError) as exc:
         logger.warning("listener restarts not read", path=str(path), error=str(exc))
         return {}
 
 
 def _bare_command(restart: ListenerRestart) -> ListenerRestart:
-    """*restart* with any prefix an earlier engine stored before its command taken off."""
+    """*restart* with its time as a number and any stored prefix taken off its command."""
     command = restart.command
     for prefix in _STORED_PREFIXES:
         command = command.removeprefix(prefix)
-    return replace(restart, command=command)
+    return replace(restart, command=command, since=float(restart.since))
+
+
+@contextmanager
+def _restarts_held(out_root: Path) -> Generator[None]:
+    """Hold the restart record across a read and its write, where the directory lets it."""
+    try:
+        lock = (out_root / f"{_LISTENER_RESTARTS_FILE}.lock").open("a")
+    except OSError:
+        yield
+        return
+    with lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def drop_listener_restarts(settings: Any, taken: Mapping[IngestListener, ListenerRestart]) -> None:
     """Forget each restart in *taken* that is still stored as it was read."""
-    held = listener_restarts(settings)
-    for listener, restart in taken.items():
-        if held.get(listener) == restart:
-            del held[listener]
-    _write_listener_restarts(_out_root(settings), held)
+    out_root = _out_root(settings)
+    with _restarts_held(out_root):
+        held = listener_restarts(settings)
+        for listener, restart in taken.items():
+            if held.get(listener) == restart:
+                del held[listener]
+        _write_listener_restarts(out_root, held)
 
 
 def _write_listener_restarts(out_root: Path, held: dict[IngestListener, ListenerRestart]) -> None:
@@ -1089,6 +1106,18 @@ def _render_one(
     rendered = yaml_dump_string(without_nulls(config))
     previous = target.read_text(encoding="utf-8") if target.is_file() else None
     config_changed = previous != rendered
+    auth_owed = False
+    if previous is not None and app.routing_compiler == "receiver":
+        name = reporting_name(instance, settings) if instance is not None else app.service
+        hint = apply_command(settings).format(service=container)
+        pending = ListenerRestart(since=time.time(), command=hint, telemetry_name=name)
+        # Stored ahead of the config, so a stop between the two keeps the restart owed.
+        with _restarts_held(out_root):
+            records = listener_restarts(settings)
+            held = dict(records)
+            auth_owed = _judge_auth_switches(held, previous, rendered, pending)
+            if held != records:
+                _write_listener_restarts(out_root, held)
     # Rewritten when only a file set changed, so the file's mtime moves: the
     # config file is the app's trigger surface, and a program appearing in a
     # directory it already names is invisible to a watcher polling that file.
@@ -1099,16 +1128,6 @@ def _render_one(
     # The manifest says which settings an app binds at startup: a hot-reloading
     # app takes a config change where it stands unless the change lands on one
     # of its restart paths, and every other app needs the process restarted.
-    auth_owed = False
-    records: dict[IngestListener, ListenerRestart] = {}
-    held: dict[IngestListener, ListenerRestart] = {}
-    if previous is not None and app.routing_compiler == "receiver":
-        name = reporting_name(instance, settings) if instance is not None else app.service
-        hint = apply_command(settings).format(service=container)
-        pending = ListenerRestart(since=time.time(), command=hint, telemetry_name=name)
-        records = listener_restarts(settings)
-        held = dict(records)
-        auth_owed = _judge_auth_switches(held, previous, rendered, pending)
     restart = not first_write and (
         (
             config_changed
@@ -1118,7 +1137,7 @@ def _render_one(
     )
     # A new instance has no container yet, so the deployer creates one rather
     # than restarting anything: `up` reads the index this render just wrote.
-    result = RenderedApp(
+    return RenderedApp(
         service=app.service,
         instance=instance.instance if instance is not None else "",
         directory=app_dir,
@@ -1129,9 +1148,6 @@ def _render_one(
         created=per_instance and first_write,
         apply_command=apply_command(settings),
     )
-    if held != records:
-        _write_listener_restarts(out_root, held)
-    return result
 
 
 _ABSENT = object()

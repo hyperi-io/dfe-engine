@@ -16,12 +16,16 @@ if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
 
 
+def _facet(value: str | None) -> str | None:
+    """A log source facet in lower case, an empty one read as unset."""
+    return value.lower() if value else None
+
+
 def _covers(view: SourceView, category: str | None, service: str | None) -> bool:
     """Whether a source declares a rule's category or service, or has an entry for it."""
     wanted = {(category, None), (None, service), (category, service)} - {(None, None)}
     return any(
-        (entry.category and entry.category.lower(), entry.service and entry.service.lower())
-        in wanted
+        (_facet(entry.category), _facet(entry.service)) in wanted
         for entry in [*_declared(view), *view.log_sources]
     )
 
@@ -41,7 +45,7 @@ def serves(
     naming no product goes to a source that declares its category or service, or has an
     entry of its own for it.
     """
-    category, service = category and category.lower(), service and service.lower()
+    category, service = _facet(category), _facet(service)
     if product:
         if not view.taxonomy or view.taxonomy.lower() != product.lower():
             return False

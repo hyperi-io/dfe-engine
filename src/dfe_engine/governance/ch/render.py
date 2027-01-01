@@ -397,7 +397,9 @@ def render_pinned_user(
     ]
     # Pinned before it may read, or it could set the tenant ids itself in between.
     if pin:
-        stmts.append(f"ALTER USER {qu} SETTINGS {tenant_setting()} = {quote_literal(pin)} READONLY")
+        pinned = f"ALTER USER {qu} SETTINGS {tenant_setting()} = {quote_literal(pin)} READONLY"
+        stmts.append(pinned)
+        after = [*after, pinned]
     stmts.append(FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after))
     return stmts
 

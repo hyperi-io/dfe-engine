@@ -33,6 +33,11 @@ HOME_ORG_STORE_CASES: list[HomeOrgStoreCase] = [
 
 HOME_ORG_STORE_REJECT_CASES: list[HomeOrgStoreRejectCase] = [
     {
+        "id": "not_yaml",
+        "doc": "name: [",
+        "message": "The your-organisation doc can't be read",
+    },
+    {
         "id": "a_list",
         "doc": "- acme\n- beta\n",
         "message": "The your-organisation doc is ['acme', 'beta'], not a mapping",

@@ -453,11 +453,12 @@ class PhaseSmoother:
         )
         if move is None:
             return None
-        write_offsets(
-            self._ch,
-            self._db,
-            {move.hunt_id: (specs[move.hunt_id].interval_seconds, move.new_offset)},
-        )
+        interval = specs[move.hunt_id].interval_seconds
+        # A publish can remove the hunt while this cycle computes, and the write would restore it.
+        row = read_schedule_rows(self._ch, self._db).get(move.hunt_id)
+        if row is None or row.interval_seconds != interval:
+            return None
+        write_offsets(self._ch, self._db, {move.hunt_id: (interval, move.new_offset)})
         self._metrics.phase_shift(move.hunt_id, move.new_offset)
         logger.info(
             "hunt offset moved",

@@ -26,6 +26,7 @@ Usage::
 import builtins
 import fcntl
 import hashlib
+import os
 import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -36,7 +37,7 @@ from typing import TYPE_CHECKING, Any
 from ruamel.yaml.error import YAMLError
 from scalo.logger import logger
 
-from dfe_engine.delete_marks import DeleteMarks
+from dfe_engine.delete_marks import DeleteMarks, SavedObjectsLeftError
 from dfe_engine.orgs.credential_lock import DEFAULT_TIMEOUT_SECONDS, CredentialLock
 from dfe_engine.orgs.ingest_credentials import (
     SYNTHETIC_DATA_CREDENTIAL,
@@ -377,6 +378,17 @@ class OrgRegistry:
         if set(org_ids or [name]) - held:
             self.deletes.require_readable()
 
+    def _require_unclaimed(self, name: str, org_ids: builtins.list[str]) -> None:
+        """Raise ``SavedObjectsLeftError`` where another org's delete mark notes a new id.
+
+        Asked under the write lock, which a delete holds to take its record away.
+        """
+        org = self.get(name)
+        held = set(org_tenant_ids(org)) if org is not None else set()
+        taken = set(org_ids or [name]) - held
+        if left := [mark for mark in self.deletes.claimed(taken) if mark != name]:
+            raise SavedObjectsLeftError(f"org '{left[0]}'")
+
     def create(
         self,
         name: str,
@@ -410,6 +422,7 @@ class OrgRegistry:
                 raise ValueError(UNASSIGNED_REFUSAL)
             self._require_free_ids(name, org_ids or [])
             self.require_explained_ids(name, org_ids or [])
+            self._require_unclaimed(name, org_ids or [])
 
             now = _now()
             org = Org(
@@ -468,7 +481,12 @@ class OrgRegistry:
         """Every org whose file parses, and the names of the files that do not."""
         orgs: builtins.list[Org] = []
         unreadable: set[str] = set()
-        for path in sorted(self._dir.glob("*.yaml")):
+        # Not glob, which reads a directory that can't be listed as an empty one.
+        try:
+            files = sorted(f for f in os.listdir(self._dir) if f.endswith(".yaml"))
+        except FileNotFoundError:
+            files = []
+        for path in (self._dir / f for f in files):
             try:
                 org = self._load(path)
             except UnreadableOrgError:
@@ -572,6 +590,7 @@ class OrgRegistry:
                 # Again under the lock, or another engine's write gives one id to two orgs.
                 self._require_free_ids(name, new_org_ids)
                 self.require_explained_ids(name, new_org_ids)
+                self._require_unclaimed(name, new_org_ids)
             if disabling:
                 self.revoke_org(name)
                 try:
@@ -600,15 +619,23 @@ class OrgRegistry:
         if self.get(name) != before:
             raise OrgChangedError(f"Org '{name}' changed")
 
-    def delete(self, name: str, *, held: frozenset[IngestListener] = frozenset()) -> None:
+    def delete(
+        self,
+        name: str,
+        *,
+        held: frozenset[IngestListener] = frozenset(),
+        read: Org | None = None,
+    ) -> None:
         """Remove an org, and the ingest credentials it owns with it.
 
         Args:
             name: Org to delete.
             held: Listeners the caller has confirmed closed.
+            read: The org as the caller read it, to remove only that one with those ids.
 
         Raises:
-            KeyError: If no org with *name* exists.
+            KeyError: If no org with *name* exists, or *read* has since been replaced.
+            OrgIdsMovedError: If its tenant ids are no longer those of *read*.
             HomeOrgError: If *name* is your org.
             OrgBoundError: If another org's ingest credential binds *name*, writes to it, or
                 forwards to a site it owns.
@@ -623,6 +650,11 @@ class OrgRegistry:
         refuse_bound_delete(name, self.ingest_credentials)
         self.hold_listeners(name, held=held)
         with self.bearer_lock:
+            stored = self.get(name)
+            if stored is None or (read is not None and stored.created_at != read.created_at):
+                raise KeyError(name)
+            if read is not None and stored.org_ids != read.org_ids:
+                raise OrgIdsMovedError(f"Org '{name}' changed")
             # Checked again under the lock, which a credential write takes too.
             refuse_bound_delete(name, self.ingest_credentials)
             self.revoke_org(name)
@@ -637,8 +669,11 @@ class OrgRegistry:
 
     def holds(self, name: str) -> bool:
         """Whether a file is there for org *name*, loadable or not."""
-        path = self._path(name)
-        return path.exists() or path.is_symlink()
+        try:
+            self._path(name).lstat()
+        except FileNotFoundError:
+            return False
+        return True
 
     def remove_left_credentials(self, name: str) -> builtins.list[str]:
         """Remove the ingest credentials left under *name*, which has no record, with their tokens.

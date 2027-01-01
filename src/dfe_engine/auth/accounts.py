@@ -701,6 +701,11 @@ class AccountStore:
                     if not account.is_link_record and not account.is_soft_deleted
                     for marker in (account.username, account.session_subject)
                 }
+                loaded = {account.username for account in self.snapshot()}
+                # A file that does not load still holds its sign-in subject.
+                for entry in _yaml_entries(self._dir):
+                    if (stem := entry.name.removesuffix(".yaml")) not in loaded:
+                        held.update((stem, *_subjects_left_in(Path(entry.path))))
                 scopes = [
                     ("user", i) for i in dict.fromkeys([username, *subjects]) if i not in held
                 ]
@@ -713,7 +718,13 @@ class AccountStore:
         """Forget the delete of *username*, under which nothing was saved."""
         self.deletes.forget(username)
 
-    def delete(self, username: str, *, allow_protected: bool = False) -> None:
+    def delete(
+        self,
+        username: str,
+        *,
+        allow_protected: bool = False,
+        before_unlink: Callable[[], object] | None = None,
+    ) -> None:
         """Remove an account.
 
         The delete stays marked until :meth:`finish_delete` has cleared its saved objects.
@@ -722,6 +733,8 @@ class AccountStore:
             username: Account to delete.
             allow_protected: Delete a recovery credential -- the e2e-server
                 store wipe, and nothing else.
+            before_unlink: Removes what is held by the name, while the account
+                is still there to delete again.
 
         Raises:
             KeyError: If no account with *username* exists.
@@ -742,6 +755,8 @@ class AccountStore:
             return
         subjects = [account.session_subject] if account else _subjects_left_in(path)
         with self.deletes.marking(username, subjects):
+            if before_unlink is not None:
+                before_unlink()
             self._unlink(username, path)
         if self.on_delete_marked is not None:
             self.on_delete_marked()
@@ -904,19 +919,28 @@ class AccountStore:
             FileExistsError: A file already holds *path*. It is left untouched.
         """
         text = yaml_dump_string(account.model_dump(exclude={"username"}), target=str(path))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _locked(path) as f:
-            if _holds_account(path):
-                raise FileExistsError(path)
-            try:
-                f.truncate(0)
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            except BaseException:
-                # A partial file would read as a broken account under this name.
-                path.unlink(missing_ok=True)
-                raise
+        write_unless_held(path, text)
+
+
+def write_unless_held(path: Path, text: str) -> None:
+    """Write *text* to *path* in one locked step, unless a file there already holds content.
+
+    Raises:
+        FileExistsError: A file already holds *path*. It is left untouched.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(path) as f:
+        if _holds_account(path):
+            raise FileExistsError(path)
+        try:
+            f.truncate(0)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            # A partial file would read as a broken record under this name.
+            path.unlink(missing_ok=True)
+            raise
 
 
 # Fields update() may change. username and password_hash are excluded (the
@@ -982,8 +1006,11 @@ def _holds_account(path: Path) -> bool:
     """Whether *path* is a file with more than space, comments and ``---`` in it, even one that doesn't load."""
     try:
         return bool(yaml_load_cached(path))
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        # Unreadable is not empty, so no create writes over it.
+        return path.stat().st_size > 0
     except Exception:
         return True
 

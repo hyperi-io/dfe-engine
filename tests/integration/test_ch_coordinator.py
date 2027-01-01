@@ -162,6 +162,17 @@ def test_record_overrun_flags_too_aggressive(ch_client, dfe_db):
     assert state.overrun_count == 2
 
 
+def test_a_record_error_too_long_to_keep_says_it_was_cut(ch_client, dfe_db):
+    coord = _coord(ch_client, dfe_db, "w1")
+    coord.ensure_schema()
+
+    coord.record_run("h", 600, 0, error="x" * 5000)
+
+    [[error]] = ch_client.query(f"SELECT error FROM `{dfe_db}`.hunt_run FINAL").result_rows
+    assert len(error) == 2000
+    assert error.endswith("x ... (cut short)")
+
+
 def test_requires_explicit_database():
     with pytest.raises(ValueError):
         ChCoordinator(object(), database="")

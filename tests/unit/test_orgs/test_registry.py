@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 import inspect
+import os
 import re
 import time
 import typing
@@ -14,10 +15,15 @@ from pathlib import Path
 
 import pytest
 
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.orgs import registry as registry_module
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.models import UNASSIGNED_REFUSAL, HomeOrgError, Org
-from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
+from dfe_engine.orgs.registry import (
+    OrgIdsMovedError,
+    OrgRegistry,
+    UnreadableOrgError,
+)
 from tests.support.present import present
 from tests.unit.test_orgs.factories import make_home_org_store, make_org_registry
 
@@ -519,3 +525,74 @@ class TestBadFiles:
         registry.create("acme", org_ids=["t-acme"])
         registry._write(registry._path("t-acme"), Org(name="t-acme", org_ids=["other"]))
         assert registry.unreadable() == frozenset()
+
+
+def _gone(registry: OrgRegistry) -> None:
+    registry.delete("acme")
+
+
+def _made_again(registry: OrgRegistry) -> None:
+    registry.delete("acme")
+    registry.create("acme")
+
+
+def _ids_moved(registry: OrgRegistry) -> None:
+    registry.update("acme", org_ids=["acme", "acme-eu"])
+
+
+@pytest.mark.parametrize(
+    ("meanwhile", "refusal"),
+    [(_gone, KeyError), (_made_again, KeyError), (_ids_moved, OrgIdsMovedError)],
+)
+def test_a_delete_removes_only_the_org_its_caller_read(registry, meanwhile, refusal):
+    read = registry.create("acme")
+    meanwhile(registry)
+    kept = registry.get("acme")
+
+    with pytest.raises(refusal):
+        registry.delete("acme", read=read)
+
+    assert registry.get("acme") == kept
+
+
+def test_a_delete_another_one_beat_says_the_org_is_gone(registry, monkeypatch):
+    registry.create("acme")
+    real = registry.hold_listeners
+
+    def hold(name, **kwargs):
+        (registry._dir / "acme.yaml").unlink()
+        return real(name, **kwargs)
+
+    monkeypatch.setattr(registry, "hold_listeners", hold)
+
+    with pytest.raises(KeyError):
+        registry.delete("acme")
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda registry: registry.create("beta", org_ids=["beta", "t-old"]),
+        lambda registry: registry.update("gamma", org_ids=["gamma", "t-old"]),
+    ],
+    ids=["create", "update"],
+)
+def test_an_id_a_delete_mark_notes_is_not_given_out(registry, write):
+    registry.create("gamma")
+    with registry.deletes.marking("acme", ["t-old"]):
+        pass
+
+    with pytest.raises(SavedObjectsLeftError):
+        write(registry)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory of any mode")
+def test_a_directory_that_cannot_be_listed_is_not_read_as_empty(registry):
+    registry.create("acme")
+    registry._dir.chmod(0o300)
+    try:
+        with pytest.raises(PermissionError):
+            registry.list()
+        assert registry.holds("acme")
+    finally:
+        registry._dir.chmod(0o700)

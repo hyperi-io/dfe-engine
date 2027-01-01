@@ -281,6 +281,26 @@ class TestShippedMaps:
         with pytest.raises(FieldMapFileError, match=r"acme/_default\.yaml, key sigma\.windows"):
             registry.rule_steps("acme")
 
+    @pytest.mark.parametrize("content", ["mappings: [", "- a list\n"], ids=["yaml", "list"])
+    def test_an_operators_file_that_cant_be_read_is_not_replaced_by_the_shipped_one(
+        self, shipped, field_maps_dir, content
+    ):
+        (field_maps_dir / "sigma").mkdir()
+        (field_maps_dir / "sigma" / "_default.yaml").write_text(content, encoding="utf-8")
+
+        with pytest.raises(FieldMapFileError, match=r"sigma/_default\.yaml can't be read"):
+            shipped.get_map("sigma")
+
+    def test_a_shipped_file_that_isnt_yaml_leaves_the_rest_listed(self, tmp_path):
+        for standard, content in (("acme", "mappings: ["), ("globex", "standard: globex\n")):
+            (tmp_path / "shipped" / standard).mkdir(parents=True)
+            (tmp_path / "shipped" / standard / "_default.yaml").write_text(
+                content, encoding="utf-8"
+            )
+        registry = FieldMapRegistry("", shipped_directory=tmp_path / "shipped")
+
+        assert [entry["standard"] for entry in registry.list_maps()] == ["globex"]
+
     def test_deleting_the_operators_file_brings_the_shipped_one_back(self, shipped):
         shipped.save_map(_make_field_map(mappings={"Custom": "custom_col"}))
         shipped.delete_map("sigma")

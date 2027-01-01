@@ -170,6 +170,14 @@ def _skips(manager) -> dict[str, float]:
     }
 
 
+def test_an_emptied_provider_file_is_damaged_not_a_default_provider(tmp_path) -> None:
+    registry = OIDCProviderRegistry(tmp_path)
+    (tmp_path / "corp.yaml").write_text("")
+
+    assert registry.damaged() == [tmp_path / "corp.yaml"]
+    assert registry.list() == []
+
+
 class TestAProviderFileThatDoesNotLoad:
     """One bad file must not take the listing, and so every other provider, down with it."""
 

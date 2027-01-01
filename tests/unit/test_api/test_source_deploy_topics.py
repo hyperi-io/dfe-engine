@@ -518,13 +518,13 @@ class TestTheLaterPass:
         assert (swept, bus.deleted) == (([], ["syslog_load"]), [])
 
     def test_a_deployment_that_never_dropped_a_transform_asks_no_broker(self, monkeypatch):
-        def _boom(**_kwargs):
-            raise AssertionError("the broker was asked with no _load topic ever made")
-
-        monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", _boom)
+        # The sweep logs and swallows what the broker raises, so the ask is recorded.
+        asked: list[dict] = []
+        monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **kw: asked.append(kw))
         registry = _Sources(_source("syslog", transform=False))
 
         assert sweep_stranded_topics(registry, _settings(), set(), actor="admin") == ([], [])
+        assert asked == []
 
     def test_an_unreachable_broker_never_fails_the_reconcile(self, monkeypatch):
         def _unreachable(**_kwargs):

@@ -193,3 +193,32 @@ class TestResolveRegistryMappings:
             assert left() == {"A": "operators_a"}
         finally:
             reg.close()
+
+
+def test_a_delete_during_a_resolve_does_not_bring_in_the_shipped_map(tmp_path):
+    class _DeletedOnceRead(FieldMapRegistry):
+        def operator_document(self, standard, source=None):
+            found = super().operator_document(standard, source)
+            if found is not None and source is None:
+                self.delete_map(standard)
+            return found
+
+    shipped = tmp_path / "shipped" / "sigma"
+    shipped.mkdir(parents=True)
+    (shipped / "_default.yaml").write_text(
+        "standard: sigma\nmappings:\n  A: shipped_a\n", encoding="utf-8"
+    )
+    reg = _DeletedOnceRead(
+        tmp_path / "operator",
+        writable=True,
+        refresh_interval=0,
+        shipped_directory=tmp_path / "shipped",
+    )
+    reg.save_map(FieldMap(standard="sigma", mappings={"A": "operators_a"}))
+
+    try:
+        result = resolve_registry_mappings(reg, "sigma", "windows-audit", shipped=False)
+    finally:
+        reg.close()
+
+    assert result == {"A": "operators_a"}

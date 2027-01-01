@@ -128,5 +128,5 @@ def test_a_results_table_the_runner_could_never_write_to_is_named(
 
     assert _service(ch_client, database).target_error(database, "other") == (
         f"{database}.other has the {engine} engine, and the runner writes detections only to a "
-        "MergeTree table"
+        "MergeTree table or a materialized view"
     )

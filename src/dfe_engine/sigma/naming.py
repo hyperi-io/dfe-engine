@@ -49,6 +49,7 @@ from sigma.processing.transformations.base import (
 from sigma.rule import SigmaDetection, SigmaDetectionItem, SigmaLogSource, SigmaRule
 from sigma.types import (
     SigmaBool,
+    SigmaCasedString,
     SigmaExists,
     SigmaExpansion,
     SigmaFieldReference,
@@ -132,8 +133,11 @@ class _StandardValues(DetectionItemTransformation):
 
     def apply_detection_item(self, detection_item: SigmaDetectionItem) -> SigmaDetection | None:
         field = detection_item.field
+        if field is None:
+            return None
+        self._refuse_reference(field, detection_item.value)
         # A field the source holds in a place of its own keeps the values a rule writes.
-        if field is None or field in self.holds:
+        if field in self.holds:
             return None
         if lost := self.refused.get(field):
             self._refuse(field, lost, detection_item.value)
@@ -143,6 +147,22 @@ class _StandardValues(DetectionItemTransformation):
         detection_item.value = [self._said(field, held, value) for value in detection_item.value]
         detection_item.disable_conversion_to_plain()
         return None
+
+    def _refuse_reference(self, field: str, values: Iterable[SigmaType]) -> None:
+        """Refuse comparing a field with one whose values the standard writes otherwise."""
+
+        def rewritten(name: str) -> bool:
+            held = name in self.holds or name in self.as_written
+            return name in self.values and not held
+
+        for value in values:
+            if not isinstance(value, SigmaFieldReference) or not rewritten(value.field):
+                continue
+            if not rewritten(field):
+                raise UnknownValueError(
+                    f"{self.standard}'s events hold {value.field} in other words than {field}, "
+                    "so the two can't be compared"
+                )
 
     def _refuse(self, field: str, lost: Sequence[str], values: Iterable[SigmaType]) -> None:
         for value in values:
@@ -175,7 +195,10 @@ class _StandardValues(DetectionItemTransformation):
                 f"{self.standard} has no value for {field} {str(value)!r}, "
                 f"only for {', '.join(sorted(held))}"
             )
-        return SigmaString.from_str(held[written.lower()])
+        said = SigmaString.from_str(held[written.lower()])
+        if isinstance(value, SigmaCasedString):
+            return SigmaCasedString.from_sigma_string(said)
+        return said
 
 
 @dataclasses.dataclass
@@ -280,8 +303,16 @@ def _spare_own(item: ProcessingItem) -> None:
     by_detection = item.match_detection_item
     by_value = item.match_field_in_value
     item.match_field_name = lambda field: not _is_marked(field) and by_name(field)
+    # A marked field's item still has the field it refers to renamed.
     item.match_detection_item = lambda detection_item: (
-        not _is_marked(detection_item.field) and by_detection(detection_item)
+        (
+            not _is_marked(detection_item.field)
+            or any(
+                isinstance(value, SigmaFieldReference) and not _is_marked(value.field)
+                for value in detection_item.value
+            )
+        )
+        and by_detection(detection_item)
     )
     item.match_field_in_value = lambda value: (
         not (isinstance(value, SigmaFieldReference) and _is_marked(value.field)) and by_value(value)

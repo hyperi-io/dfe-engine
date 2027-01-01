@@ -85,6 +85,7 @@ from dfe_engine.http_errors import (
 )
 from dfe_engine.names import StoreName
 from dfe_engine.orgs.bound_records import remove_org_providers
+from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import usable_org_admins
 
 if TYPE_CHECKING:
@@ -980,8 +981,10 @@ async def create_provider(
     try:
         # Again beside the write, so an org deleted while the secrets were stored gets no provider.
         refuse_unknown_orgs(request, [body.org])
-    except ProblemError:
-        await run_blocking(functools.partial(_delete_stored_secrets, request, provider))
+    except ProblemError, UnreadableOrgError:
+        # A provider of this name made meanwhile holds these paths now.
+        if registry.get(body.name) is None:
+            await run_blocking(functools.partial(_delete_stored_secrets, request, provider))
         raise
     try:
         registry.create(body.name, provider)

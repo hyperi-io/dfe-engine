@@ -13,6 +13,7 @@ lifespan over a local-only deploy repo, with a broker address nothing listens on
 """
 
 import asyncio
+import contextlib
 import secrets
 import socket
 import time
@@ -22,7 +23,7 @@ import pytest
 from confluent_kafka.admin import AdminClient
 from fastapi.testclient import TestClient
 
-from dfe_engine.api.app import _ensure_startup_topics, create_app
+from dfe_engine.api.app import _ensure_startup_topics, _sweep_stranded_topics, create_app
 from dfe_engine.api.deps import _registries
 from dfe_engine.kafka.topics import TopicEnsureResult
 from dfe_engine.orgs.ingest_credentials import IngestCredential
@@ -194,6 +195,49 @@ def test_a_fault_in_one_half_keeps_what_the_other_did(monkeypatch, fault, create
     for name, answer in (done | {fault: broken}).items():
         monkeypatch.setattr(f"dfe_engine.kafka.topics.{name}", answer)
 
-    result = asyncio.run(_ensure_startup_topics([], DFESettings(env="dev"), []))
+    result = asyncio.run(
+        _ensure_startup_topics(list, DFESettings(env="dev"), [], turn=contextlib.nullcontext)
+    )
 
     assert result.created == created
+
+
+@pytest.mark.parametrize("startup_pass", ["ensure", "sweep"])
+def test_a_startup_pass_reads_the_sources_once_a_write_has_finished(
+    startup_pass: str, monkeypatch
+) -> None:
+    sources = ["syslog_land"]
+    monkeypatch.setattr(
+        "dfe_engine.kafka.topics.ensure_all_source_topics",
+        lambda carried, _: TopicEnsureResult(created=list(carried)),
+    )
+    monkeypatch.setattr(
+        "dfe_engine.kafka.topics.ensure_wec_bookmarks",
+        lambda *_: TopicEnsureResult(),
+    )
+    monkeypatch.setattr(
+        "dfe_engine.api.v1.sources.sweep_stranded_topics",
+        lambda registry, *_, **__: (list(registry), []),
+    )
+    settings = DFESettings(env="dev")
+
+    async def run() -> list[str]:
+        write = asyncio.Lock()
+
+        async def ensured() -> list[str]:
+            done = await _ensure_startup_topics(
+                lambda: list(sources), settings, [], turn=lambda: write
+            )
+            return done.created
+
+        async def swept() -> list[str]:
+            removed, _ = await _sweep_stranded_topics(sources, settings, None, turn=lambda: write)
+            return removed
+
+        async with write:
+            task = asyncio.create_task(ensured() if startup_pass == "ensure" else swept())
+            await asyncio.sleep(0.2)
+            sources.clear()
+        return await task
+
+    assert asyncio.run(run()) == []

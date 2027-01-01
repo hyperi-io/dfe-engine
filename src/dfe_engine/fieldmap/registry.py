@@ -280,6 +280,32 @@ class FieldMapRegistry:
             return None
         return self._store.get(self._table_name(standard, source))
 
+    def operator_map(self, standard: str, source: str | None = None) -> FieldMap | None:
+        """The operator's own map, or None where they hold none.
+
+        Raises:
+            FieldMapFileError: Their file can't be read, or can't be held as a map.
+        """
+        own = self.operator_document(standard, source)
+        if own is None and self._has_own_file(standard, source):
+            # A write the store has yet to read, else a file it can't.
+            cast("DirectoryConfigStore", self._store).refresh()
+            own = self.operator_document(standard, source)
+            if own is None and self._has_own_file(standard, source):
+                raise FieldMapFileError(
+                    f"field map {self._table_name(standard, source)}.yaml can't be read as a "
+                    "YAML mapping"
+                )
+        if own is None:
+            return None
+        return self._parsed(own, self._table_name(standard, source))
+
+    def _has_own_file(self, standard: str, source: str | None) -> bool:
+        if self._directory is None:
+            return False
+        name = source if source else DEFAULT_MAP_NAME
+        return any((self._directory / standard / f"{name}{s}").is_file() for s in (".yaml", ".yml"))
+
     def get_map(self, standard: str, source: str | None = None) -> FieldMap:
         """Get a field map.
 
@@ -298,9 +324,9 @@ class FieldMapRegistry:
 
     def _in_force(self, standard: str, source: str | None = None) -> FieldMap:
         """:meth:`get_map` without the copy, so nothing may change what it returns."""
-        table = self._table_name(standard, source)
-        own = self.operator_document(standard, source)
-        found = self._shipped_map(table) if own is None else self._parsed(own, table)
+        found = self.operator_map(standard, source) or self._shipped_map(
+            self._table_name(standard, source)
+        )
         if found is None:
             desc = f"{standard}/{source}" if source else f"{standard}/_default"
             raise FieldMapNotFoundError(f"Field map not found: '{desc}'")
@@ -437,11 +463,10 @@ class FieldMapRegistry:
             if standard and parsed_std != standard:
                 continue
 
-            config_data = self.document(parsed_std, parsed_src)
-            if config_data is None:
-                continue
-
             try:
+                config_data = self.document(parsed_std, parsed_src)
+                if config_data is None:
+                    continue
                 fm = FieldMap.model_validate(config_data)
             except Exception:
                 logger.warning(f"Failed to parse field map '{table}', skipping")

@@ -81,7 +81,7 @@ from dfe_engine.gitcrud.commit_policy import (
     build_message,
     validate_name,
 )
-from dfe_engine.gitcrud.engine import get_path, set_path
+from dfe_engine.gitcrud.engine import UnreadableResourceError, get_path, set_path
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
@@ -112,6 +112,7 @@ from dfe_engine.source.flow import stage_instance_ceiling
 from dfe_engine.source.site_writes import SourceBoundError
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
+from dfe_engine.yaml_utils import YAMLError
 
 _POLICY_CLASS = "policies"
 
@@ -947,9 +948,11 @@ def put_hunt_schedule(
         def _write(branch: str):
             target, value = (SCHEDULE_CLASS, SCHEDULE_NAME), body.mode.value
             guard = (user.user_id, message, base, branch)
-            if stored.error:
+            try:
+                return gc.set_key(*target, SCHEDULE_KEY, value, *guard)
+            except UnreadableResourceError, YAMLError, UnicodeDecodeError:
+                # A file holding no mapping has no other key to keep.
                 return gc.put(*target, {SCHEDULE_KEY: value}, *guard)
-            return gc.set_key(*target, SCHEDULE_KEY, value, *guard)
 
         return unchanged, posture.route(
             gc=gc,

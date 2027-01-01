@@ -859,3 +859,25 @@ def test_no_code_here_names_a_field_of_a_standard():
         if (hits := dotted.findall(path.read_text(encoding="utf-8")))
     }
     assert found == {}
+
+
+def _rule_of(category: str, detection: dict) -> SigmaRule:
+    return SigmaRule.from_dict(
+        {
+            "title": "t",
+            "logsource": {"category": category, "product": "windows"},
+            "detection": {"selection": detection, "condition": "selection"},
+        }
+    )
+
+
+def test_a_field_the_standard_refuses_leaves_the_other_rules_renamed():
+    rule = _rule_of("process_creation", {"CommandLine|contains": "x"})
+    fields = _fields({"c": "String"}, "cim", own={"NoSuchField": "c"})
+
+    assert rule_condition(rule, fields.renaming(rule.logsource))
+
+
+@pytest.mark.parametrize("name", ["", "a`b"])
+def test_a_name_no_json_path_can_spell_is_a_field_the_source_lacks(name):
+    assert name not in _fields(JSON)

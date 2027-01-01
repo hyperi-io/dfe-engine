@@ -26,11 +26,11 @@ A platform admin changes it while the engine runs, with no restart, and it moves
 | API | `GET` and `PUT /api/v1/governance/hunt-schedule`, `{"mode": "simple"}` or `{"mode": "auto_level"}`. `PUT` takes the `ETag` of the `GET` in `If-Match` |
 | CLI | `dfe governance hunt-schedule get`, then `dfe governance hunt-schedule apply --mode auto_level --if-match '*'` |
 
-`--if-match '*'` writes over whatever is stored, so read it first. The CLI doesn't print the `ETag`: use the API where another admin's change has to refuse yours.
+`--if-match '*'` writes over whatever is stored, so read it first. The CLI doesn't print the `ETag`: use the API where another admin's change has to refuse yours. The `ETag` stands for the stored mode alone. It doesn't refuse a `PUT` over a change that waits on review, or over one made and then undone.
 
 The choice is one audited commit to `governance/settings/hunts.yaml` in the deploy repo. In production with `DFE_ENGINE_GITOPS_MODE=team` it goes to a review branch, and nothing changes until that merges. A deployment with no deploy repo stays on the simple schedule.
 
-The hunt runner reads the file from the checkout its hunts come from, so that checkout has to include `governance/settings/`. A runner that can't see the file keeps the simple schedule. So does every reader of a file that can't be read or names no known mode: it logs an error, the `GET` says why in `mode_error` and a `PUT` rewrites the file.
+The hunt runner reads the file from the checkout its hunts come from, so that checkout has to include `governance/settings/`. A runner that can't see the file keeps the simple schedule. Where the whole checkout is missing for a moment, as while it is swapped, the runner keeps the mode it last read. So does every reader of a file that can't be read or names no known mode: it logs an error, the `GET` says why in `mode_error` and a `PUT` rewrites the file.
 
 A switch loses no rows and stores no detection twice, though in the interval of the switch a hunt may run once more or once less. A change merged through review while no runner is up takes effect when KEDA next starts one on the old offsets, which publishes the new schedule.
 

@@ -207,6 +207,20 @@ class TestAStoredGroupFileThatDoesNotLoad:
 
 
 class TestGroupStoreCreate:
+    def test_create_leaves_a_group_made_while_it_was_under_way(self, tmp_path):
+        store = GroupStore(tmp_path / "groups")
+        other = GroupStore(tmp_path / "groups")
+
+        def made_meanwhile(name: str) -> None:
+            other.create(name, roles=["admin"])
+
+        store.finish_delete = made_meanwhile
+
+        with pytest.raises(GroupExistsError):
+            store.create("ops", roles=["viewer"])
+
+        assert present(other.get("ops")).roles == ["admin"]
+
     def test_create_success(self, tmp_path):
         store = GroupStore(tmp_path / "groups")
         group = store.create("admins", roles=["admin"], description="Admin group")

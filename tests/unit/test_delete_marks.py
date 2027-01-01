@@ -88,3 +88,62 @@ def test_a_mark_the_disk_will_not_sync_stops_the_delete(tmp_path: Path, monkeypa
 
     with pytest.raises(MarkNotStoredError), DeleteMarks(tmp_path).marking("acme"):
         pass
+
+
+@pytest.mark.parametrize(
+    ("stored", "added", "noted"),
+    [
+        ("t-one", "t-two", ["t-one", "t-two"]),
+        ("t-one\n", "t-two", ["t-one", "t-two"]),
+        ("", "a\u2028b", ["a\u2028b"]),
+        ("a\u2029b\n", "a\x85b", ["a\u2029b", "a\x85b"]),
+    ],
+    ids=["no trailing newline", "terminated", "line separator", "next line"],
+)
+def test_each_noted_id_stays_one_line(tmp_path: Path, stored, added, noted):
+    marks = DeleteMarks(tmp_path)
+    (tmp_path / ".deleting").mkdir()
+    (tmp_path / ".deleting" / "acme").write_text(stored, encoding="utf-8")
+
+    with marks.marking("acme", [added]):
+        pass
+
+    with marks.held("acme") as lines:
+        assert lines == noted
+    assert marks.claimed({noted[-1]}) == ["acme"]
+
+
+def test_a_mark_that_cannot_be_read_is_not_added_to(tmp_path: Path):
+    marks = DeleteMarks(tmp_path)
+    path = tmp_path / ".deleting" / "acme"
+    path.parent.mkdir()
+    path.write_bytes(b"t-\xff\n")
+
+    with pytest.raises(SavedObjectsLeftError), marks.marking("acme", ["t-two"]):
+        pass
+
+    assert path.read_bytes() == b"t-\xff\n"
+
+
+def test_a_broken_link_holds_its_name(tmp_path: Path):
+    marks = DeleteMarks(tmp_path)
+    (tmp_path / ".deleting").mkdir()
+    (tmp_path / ".deleting" / "acme").symlink_to(tmp_path / "nowhere")
+
+    assert marks.holds("acme")
+
+
+def test_a_mark_broken_again_is_logged_again(tmp_path: Path, monkeypatch):
+    errors: list[str] = []
+    monkeypatch.setattr(
+        delete_marks_module.logger, "error", lambda _message, **fields: errors.append("")
+    )
+    marks = DeleteMarks(tmp_path)
+    path = tmp_path / ".deleting" / "acme"
+    path.parent.mkdir()
+
+    for content in (b"\xff", b"t-one\n", b"\xff"):
+        path.write_bytes(content)
+        marks.names()
+
+    assert len(errors) == 2

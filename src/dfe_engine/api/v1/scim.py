@@ -108,6 +108,7 @@ from dfe_engine.auth.membership import (
     groups_held,
     groups_held_by,
     linked_providers,
+    restore_members,
 )
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
@@ -130,6 +131,7 @@ from dfe_engine.auth.scim_mapping import (
     take_emails,
     usable_email,
 )
+from dfe_engine.delete_marks import MarkNotStoredError
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
 from dfe_engine.names import (
     MAX_NAME_LENGTH,
@@ -935,9 +937,12 @@ async def delete_user(user_id: str, user: CurrentUser, request: Request) -> Resp
                 "other than break-glass with the system admin role"
             ),
         )
-    store.delete(user_id)
+    store.delete(
+        user_id,
+        before_unlink=functools.partial(forget_member, group_store, user_id),
+    )
     delete_link_records(store, existing)
-    forget_member(group_store, user_id)
+    request.app.state.account_sensitive_attributes.delete(user_id)
     audit_account_change(user.user_id, user_id, "deleted", _audit_details(groups=held))
     return Response(status_code=204)
 
@@ -1236,7 +1241,12 @@ async def delete_group(group_id: str, user: CurrentUser, request: Request) -> Re
     for username in members:
         store.remove_member(group_id, username)
     sync_account_groups_for_membership_change(account_store, group_id, removed=members)
-    store.delete(group_id)
+    try:
+        store.delete(group_id)
+    except MarkNotStoredError:
+        restore_members(store, account_store, group_id, members)
+        raise
+    request.app.state.group_sensitive_attributes.delete(group_id)
     await run_blocking(functools.partial(clear_deleted_group, request.app.state, group_id))
     request_ch_rbac_reconcile(request.app.state)
     details = _audit_details(

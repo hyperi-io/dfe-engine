@@ -10,6 +10,7 @@
 import itertools
 from collections.abc import Generator
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -19,8 +20,10 @@ from scalo.logger import logger
 from dfe_engine.hunts.ch_coordinator import Lease, LeaseLostError
 from dfe_engine.hunts.rule_batches import HuntFaultError, HuntPausedError
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
+from dfe_engine.hunts.runner_cli import _ReloadingRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import next_due, phase_offset
+from dfe_engine.hunts.spec_loader import checkout_of
 from dfe_engine.hunts.worker import HuntWorker
 from tests.support.recording_metrics import Observation
 from tests.unit.test_hunts.test_rule_batches import RULE, _groups
@@ -1136,6 +1139,55 @@ def test_an_unreadable_hunt_state_keeps_this_runners_own_stops():
     coord._raises = True
     runner.tick(fire + 1)
     assert worker.runs == 1
+
+
+class _ReadOnlyState(_StoppingCoordinator):
+    """A hunt_state that refuses writes until *writable*."""
+
+    writable = False
+
+    def record_auto_disable(self, hunt_id: str, reason: str, now: int) -> None:
+        if not self.writable:
+            raise DatabaseError("read only")
+        super().record_auto_disable(hunt_id, reason, now)
+
+
+def test_an_auto_disable_hunt_state_refused_holds_and_is_written_again():
+    coord, worker = _ReadOnlyState(), _LimitWorker()
+    failures = HuntFailures(initial_seconds=0, jitter=lambda _w: 0.0, autodisable_failures=1)
+    runner, now = _due_runner(coord, worker, failures=failures)
+    runner.tick(now)
+
+    # A reload builds a new runner on the same failure record.
+    reloaded, _ = _due_runner(coord, worker, failures=failures)
+    reloaded.tick(now + 1)
+    coord.writable = True
+    reloaded.tick(now + 2)
+
+    assert worker.runs == 1
+    assert coord.recorded == [("h", "resource_limit:241", now)]
+
+
+def test_a_moved_checkout_is_reloaded_before_the_next_tick(tmp_path):
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+    link = tmp_path / "hunts"
+    link.symlink_to(tmp_path / "one")
+    loaded: list[str] = []
+
+    def build() -> SimpleNamespace:
+        name = link.resolve().name
+        loaded.append(name)
+        return SimpleNamespace(next_hunt="", tick=lambda _now: name)
+
+    runners = _ReloadingRunner(build, lambda: None, partial(checkout_of, link))  # ty: ignore[invalid-argument-type]  # a stand-in carrying only what a tick and a reload use
+    assert runners.tick(0) == "one"
+    (tmp_path / "next").symlink_to(tmp_path / "two")
+    (tmp_path / "next").replace(link)
+
+    assert runners.tick(1) == "two"
+    assert runners.tick(2) == "two"
+    assert loaded == ["one", "two"]
 
 
 class _RunRecordingCoordinator(_RecordingCoordinator):

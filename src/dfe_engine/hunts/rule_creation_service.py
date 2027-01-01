@@ -901,11 +901,15 @@ class RuleCreationService:
         if client is None:
             return None
         try:
-            engine = refused_engine(client, database, table)
             missing = missing_columns(client, database, table)
         except SchemaApplyError as exc:
             logger.warning(f"columns of {database}.{table} unavailable, target not checked: {exc}")
             return None
+        try:
+            engine = refused_engine(client, database, table)
+        except SchemaApplyError as exc:
+            logger.warning(f"engine of {database}.{table} unavailable, engine not checked: {exc}")
+            engine = None
         if missing is None:
             return (
                 f"{database}.{table} does not exist, so the runner has nowhere to write detections"
@@ -913,7 +917,7 @@ class RuleCreationService:
         if engine is not None:
             return (
                 f"{database}.{table} has the {engine} engine, and the runner writes detections "
-                "only to a MergeTree table"
+                "only to a MergeTree table or a materialized view"
             )
         if missing:
             return f"{database}.{table} lacks the columns the runner writes: {', '.join(missing)}"

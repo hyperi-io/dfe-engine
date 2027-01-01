@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from dfe_engine.api.deps import _registries
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.orgs import credential_lock
 from dfe_engine.orgs import lifecycle as lifecycle_module
 from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
 from dfe_engine.orgs.ingest_credentials import IngestCredential
@@ -51,10 +52,14 @@ class _Beside:
 
     def __init__(self, call: Callable[[], object]) -> None:
         self.result: object = None
+        self._raised: BaseException | None = None
         self._thread = threading.Thread(target=self._run, args=(call,))
 
     def _run(self, call: Callable[[], object]) -> None:
-        self.result = call()
+        try:
+            self.result = call()
+        except BaseException as exc:  # raised again by finish, on the test's thread
+            self._raised = exc
 
     def start(self) -> None:
         """Start it, and wait for it for at most ``_BESIDE_SECONDS``."""
@@ -64,6 +69,8 @@ class _Beside:
     def finish(self):
         self._thread.join(timeout=_JOIN_SECONDS)
         assert not self._thread.is_alive()
+        if self._raised is not None:
+            raise self._raised
         return self.result
 
 
@@ -325,6 +332,7 @@ def test_a_write_is_503_while_another_engine_holds_the_lock_and_lands_once_it_di
         stdout=subprocess.PIPE,
         encoding="utf-8",
         errors="replace",
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
     ) as holder:
         try:
             assert holder.stdout is not None
@@ -622,7 +630,7 @@ def test_a_create_whose_put_back_times_out_leaves_no_live_token(
 
 
 @pytest.mark.parametrize("gone", ["removed", "moved aside"])
-def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path, gone):
+def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path, monkeypatch, gone):
     path = tmp_path / ".lock"
     first = _Held(path)
     first.take()
@@ -634,9 +642,19 @@ def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path, gone):
             inside.set()
             leave.wait(timeout=_JOIN_SECONDS)
 
+    refused, real = threading.Event(), credential_lock._locked
+
+    def locked(fd: int) -> bool:
+        got = real(fd)
+        if not got:
+            refused.set()
+        return got
+
+    monkeypatch.setattr(credential_lock, "_locked", locked)
     waiter = threading.Thread(target=hold)
     waiter.start()
-    time.sleep(0.3)
+    # The waiter has the old file open once it has been refused its lock.
+    assert refused.wait(timeout=_JOIN_SECONDS)
     if gone == "removed":
         path.unlink()
     else:
@@ -656,7 +674,8 @@ def test_one_deadline_covers_the_wait_for_this_engine_and_the_other(tmp_path):
     path = tmp_path / ".lock"
     held = _Held(path)
     held.take()
-    ours = CredentialLock(path, timeout_seconds=1)
+    # A second deadline for the other engine's lock would take up to twice this.
+    ours = CredentialLock(path, timeout_seconds=2)
     refused: list[float] = []
 
     def wait() -> None:

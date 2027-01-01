@@ -43,6 +43,17 @@ def _docker_usable() -> bool:
     return probe.returncode == 0
 
 
+@functools.cache
+def _takes_tmp(binary: str) -> bool:
+    probe = subprocess.run(
+        [binary, "--tmp", "--query", "SELECT 1"],
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+    return probe.returncode == 0
+
+
 def clickhouse_local() -> list[str]:
     """The command prefix that runs clickhouse-local at the pinned version.
 
@@ -57,7 +68,8 @@ def clickhouse_local() -> list[str]:
         return ["docker", "run", "--rm", "-i", "--entrypoint", "clickhouse-local", image]
     on_path = shutil.which("clickhouse-local")
     if on_path is not None:
-        return [on_path]
+        # A recent release locks one default folder, so a second run beside it fails.
+        return [on_path, "--tmp"] if _takes_tmp(on_path) else [on_path]
     reason = f"neither Docker nor clickhouse-local is available to run {IMAGE}"
     if in_ci():
         pytest.fail(reason)

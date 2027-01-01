@@ -321,7 +321,8 @@ class HuntValidator:
         for field_name, entry in entries:
             if isinstance(entry, (str, int)) and str(entry).strip():
                 try:
-                    parse_interval(entry)
+                    if parse_interval(entry) <= 0:
+                        raise ValueError("the interval must be more than 0 seconds")
                 except ValueError as exc:
                     raise ValueError(f"Invalid '{field_name}' {entry!r}: {exc}") from exc
 

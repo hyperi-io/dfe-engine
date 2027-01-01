@@ -170,7 +170,8 @@ class TestWhatASaveRefuses:
 class _Clickhouse:
     """Answers the plan, the column read and the JSON path read."""
 
-    def __init__(self, *, paths=None, columns=None, plan_error=None) -> None:
+    def __init__(self, *, paths=None, columns=None, plan_error=None, engine_error=None) -> None:
+        self.engine_error = engine_error
         self.paths = paths if paths is not None else []
         self.columns = columns or {}
         self.plan_error = plan_error
@@ -188,6 +189,8 @@ class _Clickhouse:
             names = self.columns.get((named["db"], named["tbl"]), [])
             return types.SimpleNamespace(result_rows=[(n, "String") for n in names])
         if "system.tables" in sql:
+            if self.engine_error is not None:
+                raise self.engine_error
             return types.SimpleNamespace(result_rows=[("MergeTree",)])
         if "distinctJSONPaths" in sql:
             return types.SimpleNamespace(result_rows=[(self.paths,)])
@@ -403,6 +406,16 @@ class TestTheTargetCheck:
         assert (
             error == f"dfe.detection lacks the columns the runner writes: {', '.join(columns[-2:])}"
         )
+
+    def test_a_failed_engine_read_still_names_the_missing_columns(self):
+        columns = HuntResultSchema().insert_columns()
+        client = _Clickhouse(
+            columns={("dfe", "detection"): columns[:-1]}, engine_error=ConnectionError("gone")
+        )
+
+        error = _service(ch_client=client).target_error("dfe", "detection")
+
+        assert error == f"dfe.detection lacks the columns the runner writes: {columns[-1]}"
 
     def test_an_absent_table_is_named(self):
         error = _service(ch_client=_Clickhouse()).target_error("dfe", "gone")

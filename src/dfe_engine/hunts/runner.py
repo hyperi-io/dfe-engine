@@ -174,6 +174,8 @@ class HuntFailures:
         # Resource-limit failure times per hunt, inside the window.
         self._limit_hits: dict[str, deque[int]] = {}
         self._rests: dict[tuple[str, ...], Rest] = {}
+        # Auto-disables hunt_state has not taken, by hunt: (reason, when).
+        self.unrecorded_stops: dict[str, tuple[str, int]] = {}
 
     @classmethod
     def from_settings(
@@ -223,6 +225,8 @@ class HuntFailures:
             del self._failing[hunt_id]
         for hunt_id in [h for h in self._limit_hits if h not in keep]:
             del self._limit_hits[hunt_id]
+        for hunt_id in set(self.unrecorded_stops) - keep:
+            del self.unrecorded_stops[hunt_id]
         self._rests = {
             key: rest
             for key, rest in self._rests.items()
@@ -451,7 +455,16 @@ class HuntRunner:
             logger.warning(
                 "auto-disabled hunts unreadable; using this runner's record", error=str(exc)
             )
-        return self._stopped
+        unrecorded = self._failures.unrecorded_stops
+        for hunt_id, (reason, at) in list(unrecorded.items()):
+            try:
+                self._coord.record_auto_disable(hunt_id, reason, at)
+            except Exception:
+                logger.debug("auto-disable still not recorded", hunt_id=hunt_id)
+                continue
+            del unrecorded[hunt_id]
+            self._stopped[hunt_id] = reason
+        return self._stopped | {hunt_id: reason for hunt_id, (reason, _) in unrecorded.items()}
 
     def _record_failure(
         self,
@@ -516,6 +529,7 @@ class HuntRunner:
         try:
             self._coord.record_auto_disable(spec.hunt_id, reason, now)
         except Exception as exc:
+            self._failures.unrecorded_stops[spec.hunt_id] = (reason, now)
             logger.error(
                 "auto-disable not recorded; this runner skips the hunt anyway",
                 hunt_id=spec.hunt_id,

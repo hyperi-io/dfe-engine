@@ -122,6 +122,31 @@ def test_a_type_the_registry_lacks_fails_only_that_source(broken_profile, tmp_pa
     assert server.commands == []
 
 
+@pytest.mark.parametrize("content", ["versions: [", "source: someone_else\n"])
+def test_an_unreadable_deploy_record_is_skipped_and_the_rest_are_reached(tmp_path, content):
+    settings = _settings(tmp_path)
+    store = SourceDeploymentStore.from_settings(settings)
+    store.deploys_dir.mkdir(parents=True, exist_ok=True)
+    (store.deploys_dir / "odd.yaml").write_text(content, encoding="utf-8")
+    store.save_deploy(
+        SchemaDeployResult(
+            source_name="absent",
+            version="1.0.0",
+            dry_run=False,
+            applied=True,
+            create_table="",
+        ),
+        _deployed("absent"),
+    )
+
+    outcome = reconcile_source_ttls(
+        _Server([]), settings=settings, sources=[_deployed("odd"), _deployed("absent")]
+    )
+
+    assert outcome.sources_skipped == 2
+    assert outcome.failed == ["dfe.odd"]
+
+
 def test_the_source_pass_counts_it_skipped_and_carries_on(broken_profile, tmp_path):
     settings = _settings(tmp_path)
     store = SourceDeploymentStore.from_settings(settings)

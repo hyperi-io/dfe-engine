@@ -16,6 +16,7 @@ policies on _org_id), so the lifecycle manager no longer touches ClickHouse.
 
 import asyncio
 import errno
+import fcntl
 import json
 import threading
 
@@ -24,9 +25,11 @@ import pytest
 from scalo.secrets import SecretsError
 
 from dfe_engine.auth.groups import GroupStore
+from dfe_engine.orgs import credential_lock
 from dfe_engine.orgs.bound_records import OrgStores
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.token_listeners import TokenListenerStore
 from tests.support.present import present
 from tests.unit.test_auth.factories import make_group_store
 
@@ -279,3 +282,63 @@ async def test_create_org_waits_for_a_secret_sync_off_the_event_loop(registry, m
     holder.join(5)
 
     assert (waiting, org.name) == (True, "acme")
+
+
+@pytest.mark.asyncio
+async def test_a_delete_clears_an_id_added_while_it_ran(tmp_path, registry, monkeypatch):
+    cleared: list[tuple[str, str]] = []
+    stores = OrgStores(
+        groups=make_group_store(directory=tmp_path / "groups"),
+        registry=registry,
+        clear_saved=lambda scope, scope_id: cleared.append((scope, scope_id)),
+    )
+    manager = OrgLifecycleManager(registry, hyperdx_client=None, stores=stores)
+    registry.create("acme")
+    real = registry.delete
+
+    def delete(name, **kwargs):
+        if registry.get(name).org_ids == ["acme"]:
+            registry.update(name, org_ids=["acme", "acme-eu"])
+        real(name, **kwargs)
+
+    monkeypatch.setattr(registry, "delete", delete)
+
+    await manager.delete_org("acme", admin_id="admin")
+
+    assert registry.get("acme") is None
+    assert ("org", "acme-eu") in cleared
+    assert registry.deletes.names() == []
+
+
+def _unseen(_fd, _path):
+    raise OSError(errno.ESTALE, "stale file handle")
+
+
+def _replaced(_fd, _path):
+    return False
+
+
+@pytest.mark.parametrize("named", [_unseen, _replaced])
+def test_a_lock_file_that_cannot_be_kept_ends_as_a_lock_error(tmp_path, monkeypatch, named):
+    monkeypatch.setattr(credential_lock, "still_named", named)
+    lock = credential_lock.CredentialLock(tmp_path / ".lock", timeout_seconds=0.2)
+
+    with pytest.raises(credential_lock.CredentialLockError), lock:
+        pass
+
+
+def test_a_listener_change_waits_for_the_one_writing_the_plain_list(tmp_path):
+    store = TokenListenerStore(config_dir=tmp_path, crud=None)
+    store.require({"http"})
+    [lock] = tmp_path.rglob(".*.lock")
+    adding = threading.Thread(target=store.require, args=({"grpc"},))
+
+    with lock.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        adding.start()
+        adding.join(0.2)
+        waited = adding.is_alive()
+    adding.join(5)
+
+    assert waited
+    assert store.get() == {"http", "grpc"}

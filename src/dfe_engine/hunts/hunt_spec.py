@@ -15,6 +15,19 @@ from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.rule_batches import RuleGroup
 
 
+class LoadedSpecs(dict[str, "HuntSpec"]):
+    """The hunts one load built, by id.
+
+    Attributes:
+        unread: Hunts whose file is there but couldn't be read, so nothing is known of them.
+    """
+
+    def __init__(self) -> None:
+        """Start with no hunt loaded."""
+        super().__init__()
+        self.unread: set[str] = set()
+
+
 class HuntStatement(BaseModel):
     """One statement a hunt runs, and what the worker does when it hits its cap.
 

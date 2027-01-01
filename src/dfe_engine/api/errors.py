@@ -571,6 +571,10 @@ def install_exception_handlers(app: FastAPI) -> None:
             event="saved objects of a delete not cleared",
             route=route_template(request.scope),
         )
+        if is_scim(request):
+            response = scim_error(503, str(error.problem.detail))
+            response.headers.update(error.headers or {})
+            return response
         return problem_response(error.problem, error.headers)
 
     @app.exception_handler(UnreadableOrgError)

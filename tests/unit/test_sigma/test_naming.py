@@ -13,6 +13,7 @@ from dfe_engine.sigma.condition import (
     Missing,
     Not,
     Number,
+    SameAs,
     Text,
     rule_condition,
 )
@@ -21,6 +22,7 @@ from dfe_engine.sigma.naming import (
     UnknownMappingError,
     UnknownValueError,
     log_sources_for,
+    marked,
     renaming_for,
     unmarked,
 )
@@ -416,3 +418,23 @@ def test_a_log_source_entry_takes_field_values_alone(bad):
         LogSource.model_validate(bad)
     with pytest.raises(ValidationError):
         LogSources.model_validate({"log_sources": [bad]})
+
+
+def test_a_cased_value_stays_cased_once_written_as_the_events_hold_it():
+    rule = _rule("linux", {"Initiated|cased": "true"}, category="any")
+    pipeline = renaming_for(DIRECTION, "linux", standard="ours")
+    assert rule_condition(rule, pipeline) == Text("way", ("egress",), cased=True)
+
+
+def test_a_comparison_with_a_field_of_rewritten_values_is_refused():
+    rule = _rule("linux", {"Other|fieldref": "Initiated"}, category="any")
+    with pytest.raises(UnknownValueError, match="in other words than Other"):
+        rule_condition(rule, renaming_for(DIRECTION, "linux", standard="ours"))
+
+
+def test_a_field_mapped_by_the_source_still_has_its_reference_renamed():
+    rule = _rule("linux", {"act|fieldref": "User"}, category="any")
+    steps = {"linux": LINUX}
+    pipeline = renaming_for(steps, "linux", standard="ours", own=["act"])
+    found = rule_condition(rule, pipeline)
+    assert found == SameAs(marked("act"), "user.name", "whole", cased=False)

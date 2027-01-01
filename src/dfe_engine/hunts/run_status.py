@@ -30,8 +30,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.hunts.ch_coordinator import RULE_MARK, STOP_MARK, pending_runs_sql
+from dfe_engine.hunts.ch_coordinator import RULE_MARK
 from dfe_engine.hunts.run_alert import AlertStatus
+from dfe_engine.hunts.schedule import STOP_MARK, pending_runs_sql
 
 
 @dataclass(frozen=True, slots=True)

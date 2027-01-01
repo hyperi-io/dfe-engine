@@ -28,6 +28,7 @@ class HoldingProxy:
         self.arrived = threading.Event()
         self._go_on = threading.Event()
         self._path: str | None = None
+        self._lock = threading.Lock()
         self._upstream = upstream
 
     def hold(self, path: str) -> None:
@@ -42,8 +43,12 @@ class HoldingProxy:
 
     def forward(self, method: str, path: str, headers: dict[str, str], body: bytes):
         """Send one request on, once it is not held."""
-        if method == "GET" and self._path is not None and path.endswith(self._path):
-            self._path = None
+        # One of two reads arriving together is held.
+        with self._lock:
+            held = method == "GET" and self._path is not None and path.endswith(self._path)
+            if held:
+                self._path = None
+        if held:
             self.arrived.set()
             self._go_on.wait(timeout=_HOLD_SECONDS)
         return httpx2.request(

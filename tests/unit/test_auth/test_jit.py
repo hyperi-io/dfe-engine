@@ -301,6 +301,31 @@ def _linked_jane(*, accounts: AccountStore, groups: GroupStore) -> JitProvisione
 
 
 class TestEnsureAccountLinks:
+    def test_a_group_revoked_during_an_unanswered_sign_in_stays_revoked(self, stores, monkeypatch):
+        accounts, groups = stores
+        jit = _linked_jane(accounts=accounts, groups=groups)
+        real = jit._holds_a_role
+
+        def revoke_meanwhile(*args, **kwargs):
+            held = real(*args, **kwargs)
+            accounts.change_identities(
+                "jane-okta",
+                lambda fresh: [i.model_copy(update={"groups": []}) for i in fresh.identities],
+            )
+            return held
+
+        monkeypatch.setattr(jit, "_holds_a_role", revoke_meanwhile)
+        jit.ensure_account(
+            ENTRA_SUBJECT,
+            [],
+            "entra",
+            email=JANE,
+            email_verified=True,
+            keep_stored_groups=True,
+        )
+
+        assert accounts.get("jane-okta").identities[0].groups == []
+
     @pytest.mark.parametrize(
         "case", ENSURE_ACCOUNT_LINK_CASES, ids=[case["id"] for case in ENSURE_ACCOUNT_LINK_CASES]
     )
@@ -1739,9 +1764,16 @@ def _change_before_the_next_write(monkeypatch, accounts: AccountStore, username:
 
 class TestALinkedSignInKeepsWhatAnotherRequestWrote:
     @pytest.mark.parametrize(
-        "asserted", [["dfe-analysts"], ["unlinked-team"]], ids=["admitted", "no role"]
+        ("asserted", "decision"),
+        [
+            (["dfe-analysts"], contextlib.nullcontext()),
+            (["unlinked-team"], pytest.raises(JitNoRoleError)),
+        ],
+        ids=["admitted", "no role"],
     )
-    def test_a_login_keeps_a_sign_in_added_while_it_wrote(self, stores, monkeypatch, asserted):
+    def test_a_login_keeps_a_sign_in_added_while_it_wrote(
+        self, stores, monkeypatch, asserted, decision
+    ):
         accounts, groups = stores
         jit = _linked_jane(accounts=accounts, groups=groups)
         added = make_linked_identity(key="g-1", provider="google", subject="g-1")
@@ -1751,7 +1783,7 @@ class TestALinkedSignInKeepsWhatAnotherRequestWrote:
             accounts.update("jane-okta", identities=[*held, added])
 
         _change_before_the_next_write(monkeypatch, accounts, "jane-okta", add)
-        with contextlib.suppress(JitNoRoleError):
+        with decision:
             jit.ensure_account(ENTRA_SUBJECT, asserted, "entra", email=JANE)
 
         kept = [i.key for i in present(accounts.get("jane-okta")).identities]

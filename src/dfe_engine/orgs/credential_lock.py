@@ -82,11 +82,17 @@ class CredentialLock:
             named = False
             try:
                 named = still_named(fd, self._path)
+            except OSError as exc:
+                raise CredentialLockError(f"credential lock file not checked: {exc}") from exc
             finally:
                 if not named:  # removed or replaced while this waited
                     os.close(fd)
             if named:
                 return fd
+            if time.monotonic() >= deadline:
+                raise CredentialLockError(
+                    f"the credential lock file kept being replaced for {self._timeout:g}s"
+                )
 
     def _take_open(self, deadline: float) -> int:
         """The descriptor of the lock file as opened, locked."""

@@ -6,6 +6,7 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -45,6 +46,30 @@ def store(tmp_path):
 
 
 class TestCreate:
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+    def test_create_leaves_a_file_it_cannot_read(self, store, tmp_path):
+        store.create("alice", "A-long-enough-passphrase-1")
+        path = tmp_path / "accounts" / "alice.yaml"
+        before = path.read_text()
+        path.chmod(0o200)
+        try:
+            with pytest.raises(AccountExistsError):
+                store.create("alice", "Another-long-passphrase-2")
+        finally:
+            path.chmod(0o600)
+        assert path.read_text() == before
+
+    def test_a_delete_keeps_what_an_unloadable_account_is_signed_in_as(self, store, tmp_path):
+        cleared: list[str] = []
+        store.create("bob", "A-long-enough-passphrase-1")
+        (tmp_path / "accounts" / "broken.yaml").write_text("subject: bob\nenabled: [1]\n")
+        store.clear_saved = lambda _scope, scope_id: cleared.append(scope_id)
+
+        store.delete("bob")
+        store.finish_delete("bob")
+
+        assert cleared == []
+
     def test_create_returns_account(self, store):
         account = store.create("alice", "password123")
         assert isinstance(account, Account)
@@ -836,10 +861,11 @@ class TestDeleteAndUnlinkTakeTheAccountLock:
         monkeypatch.setattr(AccountStore, "_write", write)
         writer = threading.Thread(target=store.end_sessions, args=("kim",))
         writer.start()
-        inside.wait(10)
+        assert inside.wait(10)
         deleter = threading.Thread(target=store.delete, args=("kim",))
         deleter.start()
         deleter.join(0.3)
+        assert deleter.is_alive()
         go.set()
         writer.join(10)
         deleter.join(10)

@@ -217,6 +217,18 @@ def forget_member(group_store: GroupStore, username: str) -> None:
             group_store.remove_member(group.name, username)
 
 
+def restore_members(
+    group_store: GroupStore,
+    account_store: AccountStore,
+    group_name: str,
+    members: list[str],
+) -> None:
+    """Give a group its members back after its delete is refused."""
+    if members:
+        group_store.update(group_name, members=members)
+        sync_account_groups_for_membership_change(account_store, group_name, added=members)
+
+
 def sync_account_groups_for_membership_change(
     account_store: AccountStore,
     group_name: str,

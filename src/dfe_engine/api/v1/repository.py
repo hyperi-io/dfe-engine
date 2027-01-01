@@ -51,6 +51,7 @@ from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext, Scope
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.names import VALID_NAME
+from dfe_engine.orgs.tenant_scope import org_tenant_ids
 from dfe_engine.repository.store import ConflictError, RepositoryStore, json_merge_patch
 from dfe_engine.schema.require import SchemaNotAppliedError
 
@@ -210,6 +211,19 @@ def _require_write(request: Request, user: AuthContext, scope: str, scope_id: st
         return stored_id
     check_action(request, user, scopes_dict["repository_write"], scope=mapped)
     return stored_id
+
+
+def _owner_there(request: Request, scope: str, scope_id: str) -> bool:
+    """Whether a group, or an org not being deleted, holds an org or group layer."""
+    if scope == "group":
+        return request.app.state.group_store.holds(scope_id)
+    if scope != "org":
+        return False
+    registry = request.app.state.org_registry
+    return any(
+        scope_id in (org.name, *org_tenant_ids(org)) and not registry.being_deleted(org.name)
+        for org in registry.list()
+    )
 
 
 def _decode_json(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -409,6 +423,8 @@ async def put_object(
 ):
     """Store raw bytes (body) under a scope-aligned key."""
     _validate_names(namespace, key)
+    # Looked for ahead of the body read, which a delete of the owner can outrun.
+    owned = await run_blocking(functools.partial(_owner_there, request, scope, scope_id))
     stored_id = _require_write(request, user, scope, scope_id)
 
     body = await request.body()
@@ -431,6 +447,10 @@ async def put_object(
         )
     except ConflictError as exc:
         return _precondition_failed(exc.current_etag)
+    if owned and not await run_blocking(functools.partial(_owner_there, request, scope, scope_id)):
+        # The delete may have cleared the layer already, and a later owner of the name reads it.
+        await run_blocking(functools.partial(store.delete, scope, stored_id, namespace, key))
+        raise _not_found()
     audit_resource_change(
         user.user_id, "repository_object", f"{scope}/{scope_id}/{namespace}/{key}", "updated"
     )

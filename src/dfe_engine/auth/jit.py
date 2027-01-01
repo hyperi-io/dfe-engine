@@ -835,9 +835,14 @@ class JitProvisioner:
             audit_jit_groups_updated(user_id, added, removed)
 
         def stamp(fresh: Account) -> list[LinkedIdentity]:
-            if linked_identity(account=fresh, key=record.username) is None:
+            stored = linked_identity(account=fresh, key=record.username)
+            if stored is None:
                 self._refuse_stale_link(source_provider=source_provider, user_id=user_id)
-            return with_identity(entry=current, identities=fresh.identities)
+            entry_now = current
+            if keep_stored_groups:
+                # No answer from the directory, so the groups stored now stand.
+                entry_now = current.model_copy(update={"groups": stored.groups})
+            return with_identity(entry=entry_now, identities=fresh.identities)
 
         try:
             return self._accounts.change_identities(person.username, stamp, last_login_at=now)

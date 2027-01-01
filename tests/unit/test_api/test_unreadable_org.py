@@ -126,6 +126,7 @@ def test_the_engine_starts_without_the_org_and_serves_the_others(
         "org file does not load, so its org is skipped until it is fixed"
     ]
     # No seed writes over the file, and none is created while its tenant ids can't be checked.
+    assert path.exists()
     assert not (path.parent / "gamma.yaml").exists()
     if before:
         assert _files(path.parent) == before

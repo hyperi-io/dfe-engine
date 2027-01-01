@@ -32,6 +32,7 @@ from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_missing,
 from dfe_engine.sigma.log_source import log_source_test
 from dfe_engine.sigma.naming import (
     Steps,
+    UnknownMappingError,
     domain_fields,
     log_sources_for,
     marked,
@@ -174,12 +175,19 @@ class RuleFields:
         key = _facets(logsource)
         if key not in self._names:
             fields = sorted({*self._own, *values_fields(self._steps, logsource.product)})
-            self._names[key] = (
-                renamed_to(self._steps, logsource, fields, standard=self._standard)
-                if fields
-                else {}
-            )
+            self._names[key] = self._names_of(logsource, fields) if fields else {}
         return self._names[key]
+
+    def _names_of(self, logsource: SigmaLogSource, fields: list[str]) -> dict[str, list[str]]:
+        """Rename *fields* together, or one at a time where the standard refuses one of them."""
+        try:
+            return renamed_to(self._steps, logsource, fields, standard=self._standard)
+        except UnknownMappingError:
+            raise
+        except SigmaError:
+            if len(fields) == 1:
+                return {fields[0]: fields}
+            return {name: self._names_of(logsource, [name])[name] for name in fields}
 
     def _domains(self, logsource: SigmaLogSource) -> dict[str, str | None]:
         """Return the fields split into a domain and a name, each with its domain's, if any."""
@@ -249,7 +257,8 @@ class RuleFields:
         for column in (plain, plain.replace(".", "_")):
             if column in self._table:
                 return self._column(column, position)
-        return self._inside(name)
+        # A rule may write a name no JSON path can spell.
+        return None if not name or "`" in name else self._inside(name)
 
     def _at(self, target: str | FieldTarget, position: int | None = None) -> Column | None:
         if isinstance(target, str):

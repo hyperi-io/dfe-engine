@@ -25,6 +25,8 @@ _GRANT = "SELECT ON system.one"
 def tree(tmp_path, monkeypatch):
     """The shipped tree copied to where a deployment keeps its own."""
     root = tmp_path / "schemas"
+    monkeypatch.delenv("DFE_ENGINE_SCHEMAS_DIR", raising=False)
+    clear_schema_caches()
     shutil.copytree(core_schemas_root(), root)
     monkeypatch.setenv("DFE_ENGINE_SCHEMAS_DIR", str(root))
     clear_schema_caches()

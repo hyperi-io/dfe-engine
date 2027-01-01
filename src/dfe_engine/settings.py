@@ -18,6 +18,7 @@ import json
 import os
 import re
 import string
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -2697,6 +2698,7 @@ class OrgsSettings(BaseModel):
     credential_lock_timeout_seconds: int = Field(
         default=CREDENTIAL_LOCK_TIMEOUT_SECONDS,
         gt=0,
+        le=int(threading.TIMEOUT_MAX),
         description=(
             "Seconds an ingest credential write waits for another engine's to end before it "
             "answers 503. DFE_ENGINE_ORGS_CREDENTIAL_LOCK_TIMEOUT_SECONDS."

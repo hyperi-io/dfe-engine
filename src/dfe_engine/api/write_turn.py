@@ -15,7 +15,9 @@ loop, so a queued write holds no worker thread and no read waits for it.
 
 import asyncio
 import contextlib
+import functools
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 
 import anyio
 import anyio.to_thread
@@ -61,6 +63,13 @@ async def background_write_turn(request: Request) -> AsyncGenerator[None]:
         yield
 
 
+def turn_for_app(app: FastAPI) -> Callable[[], AbstractAsyncContextManager[None]]:
+    """The background write turn, for work the app starts outside any request."""
+    # The turn reads request.app, as an API write does.
+    request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
+    return functools.partial(background_write_turn, request)
+
+
 def write_turn_from_thread(
     app: FastAPI, loop: asyncio.AbstractEventLoop
 ) -> Callable[[Callable[[], None]], None]:
@@ -69,11 +78,10 @@ def write_turn_from_thread(
     For a background thread that writes what an API write also writes. Never call it
     on the loop itself, which it would block.
     """
-    # The turn reads request.app, as an API write does.
-    request = Request({"type": "http", "method": "POST", "app": app, "headers": []})
+    turn = turn_for_app(app)
 
     async def in_turn(work: Callable[[], None]) -> None:
-        async with background_write_turn(request):
+        async with turn():
             await anyio.to_thread.run_sync(work)
 
     def run(work: Callable[[], None]) -> None:

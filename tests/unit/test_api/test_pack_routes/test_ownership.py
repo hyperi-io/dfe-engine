@@ -498,6 +498,22 @@ def test_an_org_delete_over_an_unreadable_record_changes_nothing(bench: Bench) -
     assert bench.crud.head_revision() == head
 
 
+@pytest.mark.parametrize(("orgs", "status"), [(["org_a"], 409), (["org_a", "org_b"], 200)])
+def test_an_org_comes_off_a_pack_only_while_its_hunts_can_be_read(
+    bench: Bench, orgs: list[str], status: int
+) -> None:
+    bench.install(BAKERY, orgs=["org_a", "org_b"])
+    damage(bench, f"config/{COLD}.yaml")
+    head = bench.crud.head_revision()
+
+    made = bench.act(BAKERY, "update", {"orgs": orgs})
+
+    assert made.status_code == status, made.text
+    if status == 409:
+        assert made.json()["objects"] == [COLD]
+        assert bench.crud.head_revision() == head
+
+
 def test_an_org_clean_up_goes_round_a_record_naming_another(bench: Bench) -> None:
     bench.install(BAKERY, orgs=["org_a", "org_b"])
     damage(bench, "packs/torn.yaml", "orgs: [org_a")

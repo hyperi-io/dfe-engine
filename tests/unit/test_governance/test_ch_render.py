@@ -337,6 +337,11 @@ class TestRenderPinnedUser:
         )
         assert s.count("GRANT ") == 1
 
+    def test_the_grant_waits_on_the_pin(self):
+        *_, pin, grant = render_pinned_user("dfe_org_acme", "x", tier_role="r", org_ids=["acme"])
+        assert pin.startswith("ALTER USER `dfe_org_acme` SETTINGS ")
+        assert pin in getattr(grant, "after", ())
+
     def test_multi_org_ids_join_into_one_pin(self):
         s = _joined(
             render_pinned_user("dfe_org_x", "h", tier_role="dfe_t_role", org_ids=["a", "b"])

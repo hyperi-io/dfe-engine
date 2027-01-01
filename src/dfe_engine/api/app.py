@@ -14,7 +14,7 @@ import contextlib
 import functools
 import sys
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -75,7 +75,11 @@ async def _watch_reachable(
 
 
 async def _sweep_stranded_topics(
-    registry: Any, settings: DFESettings, transforms: set[str] | None
+    registry: Any,
+    settings: DFESettings,
+    transforms: set[str] | None,
+    *,
+    turn: Callable[[], AbstractAsyncContextManager[None]],
 ) -> tuple[list[str], list[str]]:
     """Startup's pass over the stranded ``_load`` topics, off the event loop. Never raises.
 
@@ -87,16 +91,22 @@ async def _sweep_stranded_topics(
     from dfe_engine.api.v1.sources import sweep_stranded_topics
     from dfe_engine.appmgmt.derived import ENGINE_ACTOR
 
-    removed, pending = await asyncio.to_thread(
-        sweep_stranded_topics, registry, settings, transforms, actor=ENGINE_ACTOR
-    )
+    # In the turn, so no deploy takes a topic back between the judgement and the delete.
+    async with turn():
+        removed, pending = await asyncio.to_thread(
+            sweep_stranded_topics, registry, settings, transforms, actor=ENGINE_ACTOR
+        )
     if removed or pending:
         logger.info("stranded topics settled at startup", removed=removed, pending=pending)
     return removed, pending
 
 
 async def _ensure_startup_topics(
-    sources: list[Any], settings: DFESettings, credentials: Sequence[IngestCredential]
+    load_sources: Callable[[], list[Any]],
+    settings: DFESettings,
+    credentials: Sequence[IngestCredential],
+    *,
+    turn: Callable[[], AbstractAsyncContextManager[None]],
 ) -> TopicEnsureResult:
     """Startup's ensure pass over every carried source's topics, off the event loop. Never raises.
 
@@ -112,13 +122,19 @@ async def _ensure_startup_topics(
         ensure_wec_bookmarks,
     )
 
+    async def carried_topics() -> TopicEnsureResult:
+        # Listed and created in one turn, so a removed source's topics stay removed.
+        async with turn():
+            sources = await asyncio.to_thread(load_sources)
+            return await asyncio.to_thread(ensure_all_source_topics, sources, settings)
+
+    async def bookmark_topic() -> TopicEnsureResult:
+        return await asyncio.to_thread(ensure_wec_bookmarks, credentials, settings)
+
     ensured = TopicEnsureResult()
-    for ensure in (
-        functools.partial(ensure_all_source_topics, sources, settings),
-        functools.partial(ensure_wec_bookmarks, credentials, settings),
-    ):
+    for ensure in (carried_topics, bookmark_topic):
         try:
-            done = await asyncio.to_thread(ensure)
+            done = await ensure()
         except Exception as exc:  # a broker still coming up must never break startup
             logger.warning("kafka topics not ensured at startup", error=str(exc))
             continue
@@ -152,14 +168,26 @@ def _log_rules_without_sources(source_registry: Any) -> None:
 
 def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
     """Build the org registry and where your org is named."""
+    from dfe_engine.orgs.credential_lock import CredentialLock
     from dfe_engine.orgs.home import HomeOrgStore
+    from dfe_engine.orgs.ingest_tokens import drop_token
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.token_listeners import TokenListenerStore
+    from dfe_engine.secrets import build_secrets
 
     config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
     app.state.org_registry = OrgRegistry(
         config_root / "orgs", lock_timeout_seconds=settings.orgs.credential_lock_timeout_seconds
+    )
+    app.state.org_update_lock = CredentialLock(
+        config_root / "orgs" / ".update.lock",
+        timeout_seconds=settings.orgs.credential_lock_timeout_seconds,
+    )
+    # Ahead of the org seed, whose clean-up of an earlier org removes credentials.
+    app.state.dfe_secrets = build_secrets(settings.secrets)
+    app.state.org_registry.on_credential_removed(
+        functools.partial(drop_token, app.state.dfe_secrets)
     )
     # Imported here: at module level the repository package imports this one.
     from dfe_engine.repository.clearer import SavedObjects
@@ -626,11 +654,11 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
     """Rewrite the receiver's bearer secrets now, and after every org or credential write.
 
     Every writer goes through the org registry, so a credential removed by any of
-    them stops working and its token secret is dropped. A secrets backend or mirror
+    them stops working. A secrets backend or mirror
     Secret that is down never breaks startup or a write: the next change, or the next
     boot, rewrites the bearer secrets.
     """
-    from dfe_engine.orgs.ingest_tokens import drop_token, sync_bearer_tokens
+    from dfe_engine.orgs.ingest_tokens import sync_bearer_tokens
 
     registry = app.state.org_registry
     secrets = app.state.dfe_secrets
@@ -650,7 +678,6 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
 
     registry.on_change(sync)
     registry.on_revoke(revoke)
-    registry.on_credential_removed(functools.partial(drop_token, secrets))
 
 
 @asynccontextmanager
@@ -789,7 +816,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         request_converge(app.state)
 
     from dfe_engine.api.deps import get_field_map_registry_optional
-    from dfe_engine.api.write_turn import write_turn_from_thread
+    from dfe_engine.api.write_turn import turn_for_app, write_turn_from_thread
     from dfe_engine.source.view_converge import (
         CONVERGE_ATTRIBUTE as VIEW_CONVERGE,
     )
@@ -888,7 +915,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             return
         # Not awaited: nothing is served until startup returns, and each broker call can stall.
         app.state.startup_topic_ensure = asyncio.create_task(
-            _ensure_startup_topics(carried, settings, credentials), name="startup-topic-ensure"
+            _ensure_startup_topics(
+                source_registry.get_all_sources if carried else list,
+                settings,
+                credentials,
+                turn=turn_for_app(app),
+            ),
+            name="startup-topic-ensure",
         )
 
     _build_org_registry(app, settings)
@@ -905,7 +938,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     def sweep_topics(transforms: set[str] | None) -> None:
         # Not awaited: nothing is served until startup returns, and each broker call can stall.
         app.state.stranded_topic_sweep = asyncio.create_task(
-            _sweep_stranded_topics(source_registry, settings, transforms),
+            _sweep_stranded_topics(source_registry, settings, transforms, turn=turn_for_app(app)),
             name="stranded-topic-sweep",
         )
 
@@ -979,7 +1012,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     )
     app.state.group_sensitive_attributes = AttributeStore(auth_dir / "sensitive-group-attributes")
 
-    from dfe_engine.secrets import build_secret_mirror, build_secrets, warn_on_aws_managed_key
+    from dfe_engine.secrets import build_secret_mirror, warn_on_aws_managed_key
 
     # Ahead of the first store use, so a failed mint cannot hide which key it ran under.
     warn_on_aws_managed_key(settings.secrets)
@@ -992,7 +1025,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     # The one entry point for secrets the engine mints - OIDC provider credentials and
     # rule feed tokens resolve through it, never through a backend SDK.
-    app.state.dfe_secrets = build_secrets(settings.secrets)
     app.state.bearer_mirror = build_secret_mirror(
         settings.ingest.bearer_secret, settings.outbound_tls("kubernetes").exception
     )
@@ -1353,7 +1385,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             retry_schema_pass()
         request_converge(app.state)
         request_view_converge(app.state)
-        for name in TRIGGER_ATTRIBUTES:
+        for name in (*TRIGGER_ATTRIBUTES, "saved_objects_reconcile"):
             trigger = getattr(app.state, name, None)
             if trigger is not None:
                 trigger.request()

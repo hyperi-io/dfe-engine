@@ -71,11 +71,12 @@ from dfe_engine.auth.groups import (
     identifier_holder,
     source_id_holder,
 )
-from dfe_engine.auth.membership import groups_held_by
+from dfe_engine.auth.membership import groups_held_by, restore_members
 from dfe_engine.auth.models import ORG_ADMIN_ROLE, ungrantable_roles
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
+from dfe_engine.delete_marks import MarkNotStoredError
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
 from dfe_engine.names import StoreName
 from dfe_engine.orgs.role_groups import is_org_role_group, org_role_breach
@@ -1029,6 +1030,10 @@ async def delete_group(
         store.delete(name)
     except ValueError as exc:
         raise ProblemError(409, str(exc), code="conflict") from exc
+    except MarkNotStoredError:
+        restore_members(store, request.app.state.account_store, name, members)
+        raise
+    request.app.state.group_sensitive_attributes.delete(name)
     await run_blocking(functools.partial(clear_deleted_group, request.app.state, name))
     request_ch_rbac_reconcile(request.app.state)
     audit_group_change(

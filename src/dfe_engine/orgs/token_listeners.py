@@ -17,6 +17,7 @@ config directory.
 """
 
 import errno
+import fcntl
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -217,11 +218,14 @@ class TokenListenerStore:
     ) -> frozenset[IngestListener]:
         """Apply *add* and *remove* to the stored list, returning the listeners that changed."""
         if self._crud is None:
-            held = self.get()
-            wanted = (held | add) - remove
-            if wanted != held:
-                self._path.parent.mkdir(exist_ok=True, parents=True)
-                yaml_dump(data={KEY: sorted(wanted)}, dest=self._path)
+            self._path.parent.mkdir(exist_ok=True, parents=True)
+            # Held from the read to the write, so concurrent changes add up.
+            with self._path.with_name(f".{self._path.name}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                held = self.get()
+                wanted = (held | add) - remove
+                if wanted != held:
+                    yaml_dump(data={KEY: sorted(wanted)}, dest=self._path)
             return held ^ wanted
         return self._commit(crud=self._crud, actor=actor, add=add, remove=remove)
 

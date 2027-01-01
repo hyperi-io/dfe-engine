@@ -674,8 +674,17 @@ def test_what_the_console_did_not_take_is_named_and_tried_again(
         lambda whole: yaml_dump_string(
             {**whole, "console": [{**held, "kind": "dashboard"} for held in whole["console"]]}
         ),
+        lambda whole: yaml_dump_string(
+            {
+                **whole,
+                "console": [
+                    {**held, "doc": {**held["doc"], "marks": {1: "a", "b": 2}}}
+                    for held in whole["console"]
+                ],
+            }
+        ),
     ],
-    ids=["not-yaml", "cut-short", "another-kind"],
+    ids=["not-yaml", "cut-short", "another-kind", "keys-of-two-types"],
 )
 def test_the_console_keeps_a_pack_whose_record_broke(
     bench: Bench,
@@ -749,6 +758,26 @@ def test_the_console_keeps_a_pack_main_may_still_have(
     assert (deleted, list(console.packs)) == ([], [BAKERY])
     behind = "console: the deploy repo's remote didn't answer"
     assert (behind in outcome.waiting) is (fault == "remote-away")
+
+
+def test_a_pack_installed_again_as_the_console_drops_it_is_put_back(
+    bench: Bench, backends: Backends, console: FakeHyperDX, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.install(BAKERY)
+    bench.settle()
+    record = bench.crud.get("packs", BAKERY)
+    bench.ok(bench.act(BAKERY, "remove"))
+    delete = console.delete_pack
+
+    async def meanwhile(name: str) -> Any:
+        bench.crud.put("packs", BAKERY, record, "another engine")
+        return await delete(name)
+
+    monkeypatch.setattr(console, "delete_pack", meanwhile)
+
+    bench.settle()
+
+    assert list(console.packs) == [BAKERY]
 
 
 def test_no_change_or_pass_waits_on_the_deploy_repo_on_the_event_loop(

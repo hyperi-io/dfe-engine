@@ -16,12 +16,18 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from scalo.logger import logger
 
+from dfe_engine.auth.accounts import write_unless_held
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.store_names import case_twin, store_key
 from dfe_engine.delete_marks import ClearSaved, DeleteMarks, clear_saved_scopes
 from dfe_engine.names import VALID_NAME
 from dfe_engine.orgs.models import ORG_NAME_PATTERN
-from dfe_engine.yaml_utils import YAMLError, yaml_dump, yaml_load_cached
+from dfe_engine.yaml_utils import (
+    YAMLError,
+    yaml_dump,
+    yaml_dump_string,
+    yaml_load_cached,
+)
 
 GROUP_SCOPE_SYSTEM = "system"
 _ORG_SCOPE_PREFIX = "org:"
@@ -413,7 +419,12 @@ class GroupStore:
         )
         # Ahead of the write, so no group reads what an earlier one of its name saved.
         self.finish_delete(name)
-        self._write(group)
+        path = self._path(name)
+        text = yaml_dump_string(group.model_dump(exclude={"name"}), target=str(path))
+        try:
+            write_unless_held(path, text)
+        except FileExistsError as exc:
+            raise GroupExistsError(f"Group '{name}' already exists") from exc
         return group
 
     def get(self, name: str) -> Group | None:

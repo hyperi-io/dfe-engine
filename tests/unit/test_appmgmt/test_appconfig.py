@@ -15,6 +15,7 @@ so proving the overlay changed would prove nothing.
 import dataclasses
 import os
 import shutil
+import threading
 import uuid
 from pathlib import Path
 
@@ -1292,6 +1293,55 @@ class TestWhatTakingTheChangeCosts:
         appconfig.drop_listener_restarts(settings, read[1])
 
         assert kept == read[1]
+        assert appconfig.listener_restarts(settings) == {}
+
+    def test_a_restart_is_recorded_before_the_config_that_needs_it(
+        self, crud, tmp_path, monkeypatch
+    ):
+        settings = _settings(tmp_path)
+        app = _deploy(crud, RECEIVER, config__grpc__auth__mode="none")
+        appconfig.render(crud, settings)
+        doc = instances.read_overlay(crud, app)
+        set_path(doc, "config.grpc.auth.mode", "bearer")
+        _put(crud, app, doc)
+        real = appconfig._atomic_write
+
+        def stop_at_the_config(path, content):
+            if path.name != ".listener-restarts.yaml":
+                raise OSError("stopped")
+            real(path, content)
+
+        monkeypatch.setattr(appconfig, "_atomic_write", stop_at_the_config)
+        with pytest.raises(OSError, match="stopped"):
+            appconfig.render(crud, settings)
+
+        assert "grpc" in appconfig.listener_restarts(settings)
+
+    def test_a_drop_waits_for_a_render_holding_the_record(self, tmp_path):
+        settings = _settings(tmp_path)
+        out_root = appconfig._out_root(settings)
+        out_root.mkdir(parents=True, exist_ok=True)
+        dropping = threading.Thread(target=appconfig.drop_listener_restarts, args=(settings, {}))
+
+        with appconfig._restarts_held(out_root):
+            dropping.start()
+            dropping.join(0.2)
+            waited = dropping.is_alive()
+        dropping.join(5)
+
+        assert waited
+        assert not dropping.is_alive()
+
+    @pytest.mark.parametrize("since", ["soon", "[1]"], ids=["not-a-number", "a-list"])
+    def test_a_restart_record_with_no_time_reads_as_none(self, tmp_path, since):
+        settings = _settings(tmp_path)
+        out_root = appconfig._out_root(settings)
+        out_root.mkdir(parents=True, exist_ok=True)
+        (out_root / ".listener-restarts.yaml").write_text(
+            f"grpc: {{since: {since}, command: up, telemetry_name: r}}\n",
+            encoding="utf-8",
+        )
+
         assert appconfig.listener_restarts(settings) == {}
 
     @pytest.mark.parametrize(

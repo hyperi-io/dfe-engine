@@ -1596,9 +1596,12 @@ async def delete_account(
             code="last_admin",
         )
     # The store refuses the local admin and breakglass, the accounts the deploy repo carries.
-    store.delete(username)
+    store.delete(
+        username,
+        before_unlink=functools.partial(forget_member, group_store, username),
+    )
     delete_link_records(store, existing)
-    forget_member(group_store, username)
+    request.app.state.account_sensitive_attributes.delete(username)
     audit_account_change(user.user_id, username, "deleted")
 
 

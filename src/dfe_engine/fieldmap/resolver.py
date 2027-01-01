@@ -93,11 +93,11 @@ def resolve_registry_mappings(
     default_map: FieldMap | None = None
     source_map: FieldMap | None = None
 
-    if shipped or registry.operator_document(standard) is not None:
-        try:
-            default_map = registry.get_map(standard)
-        except FieldMapNotFoundError:
-            pass
+    try:
+        # One read of the operator's map, so a delete meanwhile can't swap in the shipped one.
+        default_map = registry.get_map(standard) if shipped else registry.operator_map(standard)
+    except FieldMapNotFoundError:
+        pass
 
     if override_name and override_name != DEFAULT_MAP_NAME:
         try:

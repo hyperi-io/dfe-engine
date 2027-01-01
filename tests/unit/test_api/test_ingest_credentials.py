@@ -34,6 +34,7 @@ from scalo.logger import logger
 from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
+from dfe_engine.api import app as engine_app
 from dfe_engine.api.deps import _registries, get_source_registry
 from dfe_engine.api.v1 import governance as governance_api
 from dfe_engine.api.v1 import ingest as ingest_api
@@ -1878,14 +1879,22 @@ class TestAChangeWaitingOnARestart:
 
         assert modes == ["bearer", "none"]
 
-    @pytest.mark.parametrize(("later", "waits"), [(0, True), (1, False)])
-    def test_a_start_in_the_second_of_the_write_has_not_taken_it(
-        self, client, app, admin_headers, orgs, tmp_path, otel, later, waits
+    @pytest.mark.parametrize(
+        ("start", "waits"),
+        [
+            (lambda since: float(int(since)), True),
+            (lambda since: float(int(since) + 1), False),
+            (lambda since: since - 0.001, True),
+        ],
+        ids=["whole second of the write", "the next second", "just before the write"],
+    )
+    def test_a_start_ahead_of_the_write_has_not_taken_it(
+        self, client, app, admin_headers, orgs, tmp_path, otel, start, waits
     ):
         _compose(app, tmp_path)
         _close(client, admin_headers, "grpc")
         since = appconfig.listener_restarts(app.state.settings)["grpc"].since
-        otel.started = float(int(since) + later)
+        otel.started = start(since)
 
         assert ("grpc" in _restarts(client, admin_headers)) is waits
 
@@ -5378,3 +5387,20 @@ class TestASettingThatCouldLoseASitesRecords:
         assert "source.acknowledgements" in slept.json()["apps_sync_error"]
         assert gc.get("helmvars", vrl.overlay_name) == doc
         assert vrl.parked_name not in gc.list("helmvars")
+
+
+def test_a_removed_credentials_token_is_dropped_from_the_org_seed_on(app, monkeypatch):
+    seed = engine_app._seed_orgs
+    listening: list[int] = []
+
+    def watched(built, *args, **kwargs):
+        listening.append(len(built.state.org_registry._removal_listeners))
+        seed(built, *args, **kwargs)
+
+    monkeypatch.setattr(engine_app, "_seed_orgs", watched)
+
+    with TestClient(app):
+        pass
+
+    assert listening == [1]
+    assert len(app.state.org_registry._removal_listeners) == 1

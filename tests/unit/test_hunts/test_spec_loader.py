@@ -88,6 +88,17 @@ def test_malformed_hunt_skipped_but_sibling_loads(tmp_path: Path):
     assert specs["good"].interval_seconds == 300
 
 
+def test_a_hunt_file_that_cannot_be_read_is_unread_not_gone(tmp_path: Path):
+    _write(tmp_path, "a", "cron: '*/5 * * * *'\nquery: SELECT 1 WHERE {window}\n")
+    _write(tmp_path, "broken", "cron: [\n")
+    (tmp_path / "locked.yaml").mkdir()  # there, and reading it raises OSError
+
+    specs = load_specs(tmp_path)
+
+    assert set(specs) == {"a"}
+    assert specs.unread == {"locked"}
+
+
 def test_zero_interval_is_skipped(tmp_path: Path):
     # A zero interval would divide-by-zero in the spread maths -> skip it.
     _write(

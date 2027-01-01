@@ -109,11 +109,8 @@ class OIDCProviderRegistry:
             return None
         if not path.exists():
             return None
-        data = yaml_load_cached(path)
-        if data is None:
-            data = {}
         # Name is the filename stem -- not stored in the YAML body
-        return OIDCProvider.model_validate(data)
+        return OIDCProvider.model_validate(yaml_load_cached(path))
 
     def _listed(self, path: Path) -> OIDCProvider | None:
         """The provider in *path*, or None when it does not load, reported once until it loads clean."""
