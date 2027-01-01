@@ -72,9 +72,9 @@ def _service(manager, **guard) -> RuleCreationService:
     return RuleCreationService(hunts=hunts, ch_client=manager.get_clickhouse_client())
 
 
-def _create(service: RuleCreationService, db: str, where: str, rule_id: str = "r1"):
-    sql = f"SELECT _timestamp, _json FROM {db}.main WHERE {where}"
-    return service.create_rule(RuleCreateRequest(name=rule_id, user_sql=sql), rule_id)
+def _create(service: RuleCreationService, db: str, where: str, table: str = "main"):
+    sql = f"SELECT _timestamp, _json FROM {db}.{table} WHERE {where}"
+    return service.create_rule(RuleCreateRequest(name="r1", user_sql=sql), "r1")
 
 
 # -- a rule that matches every event --------------------------------------------
@@ -197,15 +197,13 @@ def test_a_longer_window_reaches_the_older_events(seeded, manager):
 
 
 def test_a_preview_past_its_time_limit_says_it_could_not_finish(ch_client, seeded, manager):
-    # A million rows at 4,000 hashes each is seconds of CPU, far past the limit.
-    _land(ch_client, seeded, "login", 1_000_000)
-    slow = " + ".join(
-        f"arraySum(x -> sipHash64(x, {n}), range(200 + ignore(_uuid)))" for n in range(20)
+    # A rule may not call sleep(), so the view it reads does, for 20 times the limit.
+    ch_client.command(
+        f"CREATE VIEW `{seeded}`.`slow` AS SELECT * FROM `{seeded}`.`main` WHERE sleep(1) = 0"
     )
+
     result = _create(
-        _service(manager, preview_timeout_seconds=0.05),
-        seeded,
-        f"{slow} != 1 AND _json.kind = 'login'",
+        _service(manager, preview_timeout_seconds=0.05), seeded, "_json.kind = 'login'", "slow"
     )
 
     assert result.sql_errors == []
@@ -214,7 +212,7 @@ def test_a_preview_past_its_time_limit_says_it_could_not_finish(ch_client, seede
     assert result.cost_estimate.estimated_rows is None
     assert result.volume_warnings == [
         "The alert-volume preview could not finish: it ran past its 0.05 second limit on "
-        f"{seeded}.main. This rule's alert volume is unknown until it runs."
+        f"{seeded}.slow. This rule's alert volume is unknown until it runs."
     ]
 
 
