@@ -26,6 +26,7 @@ authenticating but stays listed (``expired: true``) until it is revoked.
 
 import functools
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -195,12 +196,16 @@ async def create_api_key(
     if expires_at is None and ttl_days > 0:
         expires_at = (datetime.now(UTC) + timedelta(days=ttl_days)).isoformat()
     try:
-        key_meta, full_key = store.create(
-            body.name,
-            groups=body.groups,
-            org=body.org,
-            description=body.description,
-            expires_at=expires_at,
+        # Off the loop, since another engine may hold the store's lock.
+        key_meta, full_key = await run_blocking(
+            partial(
+                store.create,
+                body.name,
+                groups=body.groups,
+                org=body.org,
+                description=body.description,
+                expires_at=expires_at,
+            )
         )
     except ValueError as exc:
         # Bad or past expires_at: a taken name is refused before the grant is asked for.

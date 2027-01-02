@@ -884,11 +884,15 @@ def _unreadable_credential_files(
 ) -> ProblemError:
     """409 ``ingest_credentials_unreadable``, naming the files to a caller who reads every org."""
     files = ", ".join(f"ingest-credentials/{name}.yaml" for name in sorted(names))
-    told = files if shown is None else "you can't read"
+    told = (
+        f": {files}. Fix or remove the file"
+        if shown is None
+        else ". An administrator of every org has to fix the file"
+    )
     return ProblemError(
         409,
         f"Listener '{listener}' stays closed while an ingest credential file can't be read, "
-        f"since it may cover it: {told}. Fix or remove the file, then open the listener",
+        f"since it may cover it{told}, then open the listener",
         code="ingest_credentials_unreadable",
     )
 
@@ -970,6 +974,10 @@ _LISTENER_WRITE = [
     Depends(require_action(scopes_dict["org_ingest_credentials_write"])),
     Depends(require_ingest_listeners_reauth),
 ]
+_LIST_REFUSALS = (
+    "ingest_listeners_unreadable: the stored list of closed listeners cannot be read. "
+    "conflict: another write moved the list first"
+)
 
 
 async def _listener_write(
@@ -1006,6 +1014,7 @@ async def _listener_write(
     "/listeners/{listener}/close",
     response_model=IngestListenerWriteResponse,
     dependencies=_LISTENER_WRITE,
+    responses={409: {"description": _LIST_REFUSALS}},
 )
 async def close_ingest_listener(
     listener: IngestListener, user: CurrentUser, request: Request, dry_run: DryRun
@@ -1026,7 +1035,8 @@ async def close_ingest_listener(
     responses={
         409: {
             "description": "listener_in_use: an ingest credential still lists it. "
-            "ingest_credentials_unreadable: a credential file, which may list it, cannot be read"
+            "ingest_credentials_unreadable: a credential file, which may list it, cannot be read. "
+            + _LIST_REFUSALS
         }
     },
 )

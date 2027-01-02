@@ -67,16 +67,16 @@ from dfe_engine.auth.audit import audit_group_change, audit_permission_denied
 from dfe_engine.auth.groups import (
     Group,
     GroupExistsError,
+    GroupHasMembersError,
     GroupStore,
     identifier_holder,
     source_id_holder,
 )
-from dfe_engine.auth.membership import groups_held_by, restore_members
+from dfe_engine.auth.membership import delete_group_with_members, groups_held_by
 from dfe_engine.auth.models import ORG_ADMIN_ROLE, ungrantable_roles
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
-from dfe_engine.delete_marks import MarkNotStoredError
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
 from dfe_engine.names import StoreName
 from dfe_engine.orgs.role_groups import is_org_role_group, org_role_breach
@@ -1006,8 +1006,6 @@ async def delete_group(
     request: Request,
 ):
     """Delete a group and drop its members from it (checked at the group's scope)."""
-    from dfe_engine.auth.membership import sync_account_groups_for_membership_change
-
     store: GroupStore = request.app.state.group_store
     existing = _visible_group(request, user, name)
     check_action(request, user, scopes_dict["group_delete"], scope=scope_of(existing))
@@ -1021,19 +1019,16 @@ async def delete_group(
     # The whole removal is checked before any of it is applied, as a member removal is.
     store.protected.check_member_removal(name, members)
     _refuse_last_admin_group_change(request, group_name=name, after=None)
-    if members:
-        store.update(name, members=[])
-        sync_account_groups_for_membership_change(
-            request.app.state.account_store, name, removed=members
-        )
     try:
-        store.delete(name)
-    except ValueError as exc:
+        delete_group_with_members(
+            store,
+            request.app.state.account_store,
+            name,
+            members,
+            attributes=request.app.state.group_sensitive_attributes,
+        )
+    except GroupHasMembersError as exc:
         raise ProblemError(409, str(exc), code="conflict") from exc
-    except MarkNotStoredError:
-        restore_members(store, request.app.state.account_store, name, members)
-        raise
-    request.app.state.group_sensitive_attributes.delete(name)
     await run_blocking(functools.partial(clear_deleted_group, request.app.state, name))
     request_ch_rbac_reconcile(request.app.state)
     audit_group_change(

@@ -6,12 +6,14 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+import fcntl
 import inspect
 import os
 import re
 import time
 import typing
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -606,3 +608,32 @@ def test_a_directory_that_cannot_be_listed_is_not_read_as_empty(registry):
         assert registry.holds("acme")
     finally:
         registry._dir.chmod(0o700)
+
+
+def test_two_delete_probes_at_once_see_no_delete(registry, monkeypatch):
+    with registry.deleting("acme"):
+        pass
+    flock = fcntl.flock
+    seen: list[bool] = []
+    others: list[Thread] = []
+
+    def flock_then_probe_again(held, how):
+        flock(held, how)
+        if how == fcntl.LOCK_EX | fcntl.LOCK_NB and not others:
+            others.append(Thread(target=lambda: seen.append(registry.being_deleted("acme"))))
+            others[0].start()
+            others[0].join(0.5)
+
+    monkeypatch.setattr(fcntl, "flock", flock_then_probe_again)
+    first = registry.being_deleted("acme")
+    others[0].join()
+
+    assert (first, seen) == (False, [False])
+
+
+def test_a_new_org_s_own_name_is_checked_when_it_is_given_other_ids(registry):
+    with registry.deletes.marking("beta", ["gamma"]):
+        pass
+
+    with pytest.raises(SavedObjectsLeftError):
+        registry.create("gamma", ["t-gamma"])

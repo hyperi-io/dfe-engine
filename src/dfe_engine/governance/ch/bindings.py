@@ -32,6 +32,7 @@ roleless group, which every OIDC-synced group starts as, and one holding only
 """
 
 import threading
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from scalo.logger import logger
@@ -40,7 +41,7 @@ from dfe_engine.auth.models import Scope, ScopedGrant, platform_grants
 from dfe_engine.auth.roles import RoleConfig
 from dfe_engine.orgs.tenant_scope import resolve_orgs
 
-from .models import GroupChBinding
+from .models import GroupChBinding, org_user_name
 
 # Engine roles whose groups also read the otel database (every org's platform
 # telemetry), held at system scope. Analysts and org-scoped groups never do.
@@ -68,12 +69,25 @@ def _forget_resolved(problems: set[str]) -> None:
             del _reported[name]
 
 
+def _still_pinned(
+    group: str, claimed: set[str], *, broken: Collection[str], pins: Mapping[str, str]
+) -> bool:
+    """Whether the group's user is pinned as one org of ``broken``, which every claim could name."""
+    pin = pins.get(GroupChBinding(group=group).user())
+    if pin is None:
+        return False
+    ids = pin.split(",")
+    return any(pin == pins.get(org_user_name(org)) and claimed <= {org, *ids} for org in broken)
+
+
 def derive_group_bindings(
     groups: list[Any],
     orgs: list[Any],
     *,
     role_config: RoleConfig | None = None,
     unreadable: frozenset[str] = frozenset(),
+    broken: Collection[str] = (),
+    pins: Mapping[str, str] | None = None,
     held: set[str] | None = None,
 ) -> list[GroupChBinding]:
     """Map RBAC groups onto CH bindings, dropping any that cannot be expressed.
@@ -85,8 +99,10 @@ def derive_group_bindings(
     ``authorize()`` reads, so a ``scoped`` role fences here as it does in the
     API. None reads the shipped ones.
 
-    A group skipped because its org can't be told while a file of ``unreadable`` does not
-    load is added to ``held``, so its ClickHouse user is left as it is.
+    A group whose org can't be told while an org is ``unreadable`` gets no binding. It is
+    added to ``held``, so its ClickHouse user is left as it is, when ``pins`` (the tenant
+    ids each user is pinned to) shows that user still pinned to one of ``broken``, the
+    orgs whose files don't load, and nothing the group claims names another org.
 
     The tier is left empty so the reconciler resolves it to the default analyst
     tier - the least-privilege end of the tier list.
@@ -129,12 +145,16 @@ def derive_group_bindings(
         # narrowed to the others it claims.
         if unreadable and not all(resolve_orgs([marker], orgs) for marker in claimed):
             problems.add(group.name)
-            if held is not None:
+            kept = not resolve_orgs(claimed, orgs) and _still_pinned(
+                group.name, claimed, broken=broken, pins=pins or {}
+            )
+            if kept and held is not None:
                 held.add(group.name)
-            if _report_problem(group.name, ("unreadable", *sorted(claimed))):
+            outcome = "left as it is" if kept else "dropped"
+            if _report_problem(group.name, ("unreadable", outcome, *sorted(claimed))):
                 logger.error(
                     "group claims an org that can't be told while an org file does not load; "
-                    "leaving its CH user as it is",
+                    f"any CH user it has is {outcome}",
                     group=group.name,
                     claimed=sorted(claimed),
                 )

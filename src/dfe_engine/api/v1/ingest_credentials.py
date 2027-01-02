@@ -907,7 +907,7 @@ def _store(
 
     def admit() -> None:
         # Looked at again as the write lands, since an operator may have opened one.
-        if not may_close and _open_among(request, added):
+        if added and not may_close and _open_among(request, added):
             raise ProblemError(
                 409,
                 "A listener was opened while this request was writing the credential, retry",

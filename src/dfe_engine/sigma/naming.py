@@ -149,19 +149,26 @@ class _StandardValues(DetectionItemTransformation):
         return None
 
     def _refuse_reference(self, field: str, values: Iterable[SigmaType]) -> None:
-        """Refuse comparing a field with one whose values the standard writes otherwise."""
+        """Refuse comparing fields whose values the standard's events lose or reword."""
 
         def rewritten(name: str) -> bool:
             held = name in self.holds or name in self.as_written
             return name in self.values and not held
 
         for value in values:
-            if not isinstance(value, SigmaFieldReference) or not rewritten(value.field):
+            if not isinstance(value, SigmaFieldReference):
                 continue
-            if not rewritten(field):
+            for name in (field, value.field):
+                if name in self.refused and name not in self.holds:
+                    other = value.field if name == field else field
+                    raise UnknownValueError(
+                        f"{self.standard}'s events don't hold every {name} value, so it "
+                        f"can't be compared with {unmarked(other) or other}"
+                    )
+            if rewritten(value.field) and not rewritten(field):
                 raise UnknownValueError(
-                    f"{self.standard}'s events hold {value.field} in other words than {field}, "
-                    "so the two can't be compared"
+                    f"{self.standard}'s events hold {value.field} in other words than "
+                    f"{unmarked(field) or field}, so the two can't be compared"
                 )
 
     def _refuse(self, field: str, lost: Sequence[str], values: Iterable[SigmaType]) -> None:
@@ -303,13 +310,17 @@ def _spare_own(item: ProcessingItem) -> None:
     by_detection = item.match_detection_item
     by_value = item.match_field_in_value
     item.match_field_name = lambda field: not _is_marked(field) and by_name(field)
-    # A marked field's item still has the field it refers to renamed.
+    # Only these steps handle a referenced field apart from the item's own.
+    referring = isinstance(item.transformation, FieldMappingTransformationBase | _StandardValues)
     item.match_detection_item = lambda detection_item: (
         (
             not _is_marked(detection_item.field)
-            or any(
-                isinstance(value, SigmaFieldReference) and not _is_marked(value.field)
-                for value in detection_item.value
+            or (
+                referring
+                and any(
+                    isinstance(value, SigmaFieldReference) and not _is_marked(value.field)
+                    for value in detection_item.value
+                )
             )
         )
         and by_detection(detection_item)

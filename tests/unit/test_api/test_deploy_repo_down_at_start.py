@@ -469,13 +469,20 @@ def test_the_attach_reads_the_sign_in_providers_again(tmp_path: Path):
 
 def test_an_unreadable_organisation_doc_leaves_the_api_up_to_replace_it(tmp_path: Path):
     bad = "governance/settings/organisation.yaml"
-    with _engine(tmp_path) as (client, headers):
+    url = "/api/v1/system/organisation"
+    with _engine(tmp_path, seed_orgs=("acme",)) as (client, headers):
         _bring_the_forge_up(tmp_path, {bad: "name: [unclosed\n"})
         attached = _eventually(
             lambda: client.get("/api/v1/sources", headers=headers).status_code == 200
         )
+        unread = client.get(url, headers=headers)
+        replaced = client.put(url, headers={**headers, "If-None-Match": "*"}, json={"name": "acme"})
+        read = client.get(url, headers=headers)
 
     assert attached
+    assert (unread.status_code, unread.json()["code"]) == (409, "home_org_unreadable")
+    assert replaced.status_code == 200, replaced.text
+    assert (read.status_code, read.json()["name"]) == (200, "acme")
 
 
 def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path):

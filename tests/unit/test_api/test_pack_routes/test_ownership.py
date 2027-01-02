@@ -500,18 +500,29 @@ def test_an_org_delete_over_an_unreadable_record_changes_nothing(bench: Bench) -
 
 
 @pytest.mark.parametrize(("orgs", "status"), [(["org_a"], 409), (["org_a", "org_b"], 200)])
-def test_an_org_comes_off_a_pack_only_while_its_hunts_can_be_read(
-    bench: Bench, orgs: list[str], status: int
+@pytest.mark.parametrize(
+    ("ref", "dropped"),
+    [
+        pytest.param(COLD, False, id="hunt"),
+        pytest.param(COLD, True, id="hunt-the-pack-drops"),
+        pytest.param("rule_groups/ovens", False, id="rule-group"),
+    ],
+)
+def test_an_org_comes_off_a_pack_only_while_what_names_it_can_be_read(
+    bench: Bench, ref: str, dropped: bool, orgs: list[str], status: int
 ) -> None:
+    _ship_group(bench)
     bench.install(BAKERY, orgs=["org_a", "org_b"])
-    damage(bench, f"config/{COLD}.yaml")
+    damage(bench, f"config/{ref}.yaml")
+    if dropped:
+        bench.ship(BAKERY, "1.1.0", lambda folder: shutil.rmtree(folder / "hunts"))
     head = bench.crud.head_revision()
 
     made = bench.act(BAKERY, "update", {"orgs": orgs})
 
     assert made.status_code == status, made.text
     if status == 409:
-        assert made.json()["objects"] == [COLD]
+        assert made.json()["objects"] == [ref]
         assert bench.crud.head_revision() == head
 
 

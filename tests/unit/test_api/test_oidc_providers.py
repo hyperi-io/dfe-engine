@@ -672,9 +672,13 @@ class TestDeleteProvider:
             source_provider="gone-idp",
             oidc_id="gone-idp",
         )
+        app.state.group_store.add_member("dfe-viewers", "jit-user")
+        app.state.account_sensitive_attributes.put("jit-user", {"clearance": "high"})
 
         resp = client.delete("/api/v1/auth/oidc-providers/gone-idp", headers=admin_headers)
         assert resp.status_code == 200
+        assert "jit-user" not in app.state.group_store.get("dfe-viewers").members
+        assert app.state.account_sensitive_attributes.get("jit-user") == {}
         rows = resp.json()["disabled_accounts"]
         by_previous = {row["previous_username"]: row for row in rows}
         assert set(by_previous) == {"jit-user", "scim-user"}

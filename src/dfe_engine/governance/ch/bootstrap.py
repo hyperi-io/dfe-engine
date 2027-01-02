@@ -27,7 +27,12 @@ from dfe_engine.clickhouse.role_catalogue import catalogue
 
 from .bindings import derive_group_bindings
 from .models import ChServiceRole, default_service_roles
-from .reconciler import ReconcileResult, reconcile_ch_rbac, reconcile_ch_service_roles
+from .reconciler import (
+    ChRbacReconciler,
+    ReconcileResult,
+    reconcile_ch_rbac,
+    reconcile_ch_service_roles,
+)
 
 _ENABLED_VALUES = ("true", "1", "yes")
 
@@ -96,7 +101,9 @@ def reconcile_from_stores(
             orgs,
             role_config=role_config,
             unreadable=unreadable,
-            held=held_groups if broken_orgs else None,
+            broken=broken_orgs,
+            pins=ChRbacReconciler(admin_client).tenant_pins() if broken_orgs else None,
+            held=held_groups,
         )
         return reconcile_ch_rbac(
             admin_client,

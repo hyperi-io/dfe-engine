@@ -326,11 +326,14 @@ class OrgRegistry:
             lock = self._delete_lock(name).open("r+")
         except FileNotFoundError:
             return False
-        with lock:
+        # One probe at a time, since two exclusive tries read each other as a delete.
+        with lock, (self._dir / f".{name}.probe.lock").open("a+") as turn:
+            fcntl.flock(turn, fcntl.LOCK_EX)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
+            fcntl.flock(lock, fcntl.LOCK_UN)
         return False
 
     def _delete_lock(self, name: str) -> Path:
@@ -391,7 +394,8 @@ class OrgRegistry:
         """
         org = self.get(name)
         held = set(org_tenant_ids(org)) if org is not None else set()
-        taken = set(org_ids or [name]) - held
+        # A new org takes its own name whatever ids it is given.
+        taken = (set(org_ids or [name]) | ({name} if org is None else set())) - held
         if left := [mark for mark in self.deletes.claimed(taken) if mark != name]:
             raise SavedObjectsLeftError(f"org '{left[0]}'")
 

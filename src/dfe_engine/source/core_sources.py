@@ -34,19 +34,30 @@ LANDING_SOURCE_FILE = "main.yaml"
 """The landing table's definition. Its stored name comes from the manifest."""
 
 
-def _drop_stale_core_sources(registry: SourceRegistry, settings: Any, *, keep: str) -> list[str]:
-    """Remove every core source but *keep*, and the build records it leaves behind.
+def shipped_source_files(root: Path) -> dict[str, Path]:
+    """The definitions dfe-schemas ships under *root* by source name, bar the landing table's."""
+    return {
+        path.stem: path
+        for path in sorted((root / SOURCES_SUBDIR).glob("*.yaml"))
+        if path.name != LANDING_SOURCE_FILE
+    }
 
-    A core source under any other name fronts a table that is not the landing
-    table. The ClickHouse table itself is left alone: reclaiming an
-    operator's data is not this path's call.
+
+def _drop_stale_core_sources(registry: SourceRegistry, settings: Any, *, keep: str) -> list[str]:
+    """Remove every core source but *keep* and the shipped ones, and the build records it leaves.
+
+    Any other core source fronts a table that is no longer the landing table.
+    The ClickHouse table itself is left alone: reclaiming an operator's data is
+    not this path's call.
     """
+    from dfe_engine.schema.plan import core_schemas_root
     from dfe_engine.source.deployment import SourceDeploymentStore
 
+    kept = {keep, *shipped_source_files(core_schemas_root())}
     store = SourceDeploymentStore.from_settings(settings)
     dropped = []
     for name in registry.core_source_names():
-        if name == keep:
+        if name in kept:
             continue
         try:
             stale = registry.get_source(name)
@@ -160,18 +171,23 @@ def seed_core_sources(
     # Never claim a name an operator already holds: their source carries edits, a
     # transform and routing this definition does not, and adopting it would both
     # discard those and leave the result un-editable behind the core gate.
-    if registry.source_exists(definition.source) and not (registry.is_core(definition.source)):
+    try:
+        held = registry.source_exists(definition.source)
+        operators = held and not registry.is_core(definition.source)
+    except SourceUnreadableError as exc:
+        if isinstance(exc.__cause__, OSError):
+            raise
+        # A file that isn't YAML says nothing of its owner, and this name is the engine's.
+        logger.warning("landing source seeded over its file", error=str(exc))
+        held = operators = False
+    if operators:
         logger.warning(
             f"Source {definition.source!r} already exists and is not engine-owned, so the "
             "landing definition was not seeded; rename it or the deployment's landing table"
         )
         return []
 
-    stored = (
-        registry.get_source(definition.source)
-        if registry.source_exists(definition.source)
-        else None
-    )
+    stored = registry.get_source(definition.source) if held else None
     if stored is not None and stored.to_yaml_dict() == definition.to_yaml_dict():
         # The name is already right, so the sweep below can only find a rename's leftovers.
         return _drop_stale_core_sources(

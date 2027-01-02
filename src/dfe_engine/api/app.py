@@ -79,7 +79,7 @@ async def _sweep_stranded_topics(
     settings: DFESettings,
     transforms: set[str] | None,
     *,
-    turn: Callable[[], AbstractAsyncContextManager[None]],
+    in_turn: Callable[[Callable[[], None]], None],
 ) -> tuple[list[str], list[str]]:
     """Startup's pass over the stranded ``_load`` topics, off the event loop. Never raises.
 
@@ -91,11 +91,15 @@ async def _sweep_stranded_topics(
     from dfe_engine.api.v1.sources import sweep_stranded_topics
     from dfe_engine.appmgmt.derived import ENGINE_ACTOR
 
-    # In the turn, so no deploy takes a topic back between the judgement and the delete.
-    async with turn():
-        removed, pending = await asyncio.to_thread(
-            sweep_stranded_topics, registry, settings, transforms, actor=ENGINE_ACTOR
-        )
+    # The turn is taken per source, so a broker that is down holds no write.
+    removed, pending = await asyncio.to_thread(
+        sweep_stranded_topics,
+        registry,
+        settings,
+        transforms,
+        actor=ENGINE_ACTOR,
+        in_turn=in_turn,
+    )
     if removed or pending:
         logger.info("stranded topics settled at startup", removed=removed, pending=pending)
     return removed, pending
@@ -118,15 +122,60 @@ async def _ensure_startup_topics(
 
     from dfe_engine.kafka.topics import (
         TopicEnsureResult,
-        ensure_all_source_topics,
+        build_admin,
+        deployment_topic_specs,
+        ensure_topics,
         ensure_wec_bookmarks,
+        source_replication_factor,
+        topics_managed_at_startup,
     )
 
     async def carried_topics() -> TopicEnsureResult:
-        # Listed and created in one turn, so a removed source's topics stay removed.
-        async with turn():
-            sources = await asyncio.to_thread(load_sources)
-            return await asyncio.to_thread(ensure_all_source_topics, sources, settings)
+        done = TopicEnsureResult()
+        if not topics_managed_at_startup(settings):
+            return done
+        sources = await asyncio.to_thread(load_sources)
+        if not sources:
+            return done
+        # The broker is asked outside the write turn, so a dead one holds no write.
+        admin = build_admin(settings=settings)
+        factor = await asyncio.to_thread(source_replication_factor, settings, admin=admin)
+
+        def specs_of(source: Any) -> list[Any]:
+            specs = deployment_topic_specs(source, settings, replication_factor=factor)
+            return [spec for spec in specs if spec.name]
+
+        try:
+            present = set(await asyncio.to_thread(admin.list_topic_names))
+        except Exception as exc:
+            names = dict.fromkeys(spec.name for source in sources for spec in specs_of(source))
+            done.failed.extend((name, str(exc)) for name in names)
+            return done
+        for listed in sources:
+            names = [spec.name for spec in specs_of(listed)]
+            done.existing.extend(name for name in names if name in present)
+            if present.issuperset(names):
+                continue
+            # Read again in the turn, so a removed source's topics stay removed.
+            async with turn():
+                current = await asyncio.to_thread(load_sources)
+                wanted = [
+                    spec
+                    for source in current
+                    if source.source == listed.source
+                    for spec in specs_of(source)
+                    if spec.name not in present
+                ]
+                if not wanted:
+                    continue
+                made = await asyncio.to_thread(
+                    ensure_topics, wanted, admin=admin, settings=settings
+                )
+            done.created.extend(made.created)
+            done.existing.extend(made.existing)
+            done.failed.extend(made.failed)
+            present.update(made.created, made.existing)
+        return done
 
     async def bookmark_topic() -> TopicEnsureResult:
         return await asyncio.to_thread(ensure_wec_bookmarks, credentials, settings)
@@ -183,6 +232,7 @@ def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
     app.state.org_update_lock = CredentialLock(
         config_root / "orgs" / ".update.lock",
         timeout_seconds=settings.orgs.credential_lock_timeout_seconds,
+        guards="the organisations",
     )
     # Ahead of the org seed, whose clean-up of an earlier org removes credentials.
     app.state.dfe_secrets = build_secrets(settings.secrets)
@@ -942,7 +992,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     def sweep_topics(transforms: set[str] | None) -> None:
         # Not awaited: nothing is served until startup returns, and each broker call can stall.
         app.state.stranded_topic_sweep = asyncio.create_task(
-            _sweep_stranded_topics(source_registry, settings, transforms, turn=turn_for_app(app)),
+            _sweep_stranded_topics(source_registry, settings, transforms, in_turn=in_source_turn),
             name="stranded-topic-sweep",
         )
 

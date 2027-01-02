@@ -18,12 +18,13 @@ import secrets
 import socket
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from confluent_kafka.admin import AdminClient
 from fastapi.testclient import TestClient
 
-from dfe_engine.api.app import _ensure_startup_topics, _sweep_stranded_topics, create_app
+from dfe_engine.api.app import _ensure_startup_topics, create_app
 from dfe_engine.api.deps import _registries
 from dfe_engine.kafka.topics import TopicEnsureResult
 from dfe_engine.orgs.ingest_credentials import IngestCredential
@@ -116,6 +117,22 @@ def _carry_a_source(settings: DFESettings) -> None:
         _registries.clear()
 
 
+def _fake_broker(monkeypatch, *, listed=set) -> None:
+    """A broker for the ensure pass, holding one topic spec for each source."""
+    broker = SimpleNamespace(list_topic_names=listed)
+    monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **_: broker)
+    monkeypatch.setattr("dfe_engine.kafka.topics.source_replication_factor", lambda *_, **__: 1)
+    monkeypatch.setattr(
+        "dfe_engine.kafka.topics.deployment_topic_specs",
+        lambda source, *_, **__: [SimpleNamespace(name=source.source)],
+    )
+    monkeypatch.setattr(
+        "dfe_engine.kafka.topics.ensure_topics",
+        lambda specs, **_: TopicEnsureResult(created=[spec.name for spec in specs]),
+    )
+    monkeypatch.setattr("dfe_engine.kafka.topics.topics_managed_at_startup", lambda _: True)
+
+
 def test_a_dead_broker_never_holds_startup_and_the_ensure_pass_still_runs(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -182,62 +199,73 @@ def test_left_unset_the_pass_still_runs_for_a_windows_credential(tmp_path: Path)
 
 @pytest.mark.parametrize(
     ("fault", "created"),
-    [("ensure_wec_bookmarks", ["syslog_land"]), ("ensure_all_source_topics", [WEC_BOOKMARK_TOPIC])],
+    [("ensure_wec_bookmarks", ["syslog_land"]), ("ensure_topics", [WEC_BOOKMARK_TOPIC])],
 )
 def test_a_fault_in_one_half_keeps_what_the_other_did(monkeypatch, fault, created) -> None:
-    def broken(*_):
+    def broken(*_, **__):
         raise RuntimeError("the broker went away")
 
-    done = {
-        "ensure_all_source_topics": lambda *_: TopicEnsureResult(created=["syslog_land"]),
-        "ensure_wec_bookmarks": lambda *_: TopicEnsureResult(created=[WEC_BOOKMARK_TOPIC]),
-    }
-    for name, answer in (done | {fault: broken}).items():
-        monkeypatch.setattr(f"dfe_engine.kafka.topics.{name}", answer)
+    _fake_broker(monkeypatch)
+    monkeypatch.setattr(
+        "dfe_engine.kafka.topics.ensure_wec_bookmarks",
+        lambda *_: TopicEnsureResult(created=[WEC_BOOKMARK_TOPIC]),
+    )
+    monkeypatch.setattr(f"dfe_engine.kafka.topics.{fault}", broken)
 
     result = asyncio.run(
-        _ensure_startup_topics(list, DFESettings(env="dev"), [], turn=contextlib.nullcontext)
+        _ensure_startup_topics(
+            lambda: [SimpleNamespace(source="syslog_land")],
+            DFESettings(env="dev"),
+            [],
+            turn=contextlib.nullcontext,
+        )
     )
 
     assert result.created == created
 
 
-@pytest.mark.parametrize("startup_pass", ["ensure", "sweep"])
-def test_a_startup_pass_reads_the_sources_once_a_write_has_finished(
-    startup_pass: str, monkeypatch
-) -> None:
+def test_the_ensure_pass_reads_the_sources_once_a_write_has_finished(monkeypatch) -> None:
     sources = ["syslog_land"]
-    monkeypatch.setattr(
-        "dfe_engine.kafka.topics.ensure_all_source_topics",
-        lambda carried, _: TopicEnsureResult(created=list(carried)),
-    )
+    _fake_broker(monkeypatch)
     monkeypatch.setattr(
         "dfe_engine.kafka.topics.ensure_wec_bookmarks",
         lambda *_: TopicEnsureResult(),
     )
-    monkeypatch.setattr(
-        "dfe_engine.api.v1.sources.sweep_stranded_topics",
-        lambda registry, *_, **__: (list(registry), []),
-    )
-    settings = DFESettings(env="dev")
 
     async def run() -> list[str]:
         write = asyncio.Lock()
 
         async def ensured() -> list[str]:
             done = await _ensure_startup_topics(
-                lambda: list(sources), settings, [], turn=lambda: write
+                lambda: [SimpleNamespace(source=s) for s in sources],
+                DFESettings(env="dev"),
+                [],
+                turn=lambda: write,
             )
             return done.created
 
-        async def swept() -> list[str]:
-            removed, _ = await _sweep_stranded_topics(sources, settings, None, turn=lambda: write)
-            return removed
-
         async with write:
-            task = asyncio.create_task(ensured() if startup_pass == "ensure" else swept())
+            task = asyncio.create_task(ensured())
             await asyncio.sleep(0.2)
             sources.clear()
         return await task
 
     assert asyncio.run(run()) == []
+
+
+def test_a_broker_that_does_not_answer_holds_no_write(monkeypatch) -> None:
+    def unanswered() -> set[str]:
+        raise TimeoutError("no answer")
+
+    _fake_broker(monkeypatch, listed=unanswered)
+
+    def turn():
+        raise AssertionError("the pass took a write turn")
+
+    done = asyncio.run(
+        _ensure_startup_topics(
+            lambda: [SimpleNamespace(source=NAME)], DFESettings(env="dev"), [], turn=turn
+        )
+    )
+
+    assert done.failed == [(NAME, "no answer")]

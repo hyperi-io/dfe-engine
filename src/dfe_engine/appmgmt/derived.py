@@ -112,7 +112,7 @@ def plan(
     A source that *has_table* says has none yet is added to no overlay. Where a source can't
     be read, or its table can't be looked up, the overlays it could be in stay as they are.
     So does an overlay that can't be read. Each is added to *problems*, which names the
-    unreadable credential files only where *names_credentials*.
+    unreadable credential and org files only where *names_credentials*.
     """
     problems = [] if problems is None else problems
     stored = set(registry.stored_names())
@@ -161,7 +161,9 @@ def plan(
                 compiled = routing.compile_for(
                     desc, ready, settings, instance=source.source, tenancy=tenancy
                 )
-            except routing.OrgUnreadableError:
+            except routing.OrgUnreadableError as exc:
+                why = str(exc) if names_credentials else "its org file does not load"
+                problems.append(f"source {source.source}: {why}")
                 kept_as_is.add(source.source)
                 continue
             except routing.RoutingNotApplicableError:

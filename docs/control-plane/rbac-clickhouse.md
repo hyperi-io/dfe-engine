@@ -111,7 +111,7 @@ A platform identity does not hold the tenant role, so no policy targets it and i
 
 A tenant-reachable table with no `_org_id` column gets a `USING 0` policy, so a tenant reads nothing from it. A materialized view and the inner table it stores in count as tables here, and so does a plain view with `SQL SECURITY DEFINER` or `NONE`. The tables come from `system.tables`, and `system.columns` says which of them have `_org_id`. After a rename of the tenant role, each policy names both roles until every holder of the old one has the new one, and the reconcile then drops the old role.
 
-The tenant setting keeps its name while any ClickHouse user is pinned to it. With a new name in the schema tree, the reconcile and a deploy's fence only give each table without a policy a `USING 0` one, and the reconcile still drops the users of removed orgs and groups. The error gives both names. Put the old name back, or drop the pinned users and reconcile to create them again.
+The tenant setting keeps its name while any ClickHouse user is pinned to it. With a new name in the schema tree, the reconcile and a deploy's fence only give each table without a policy a `USING 0` one, and the reconcile still drops the users of removed orgs and groups. Each remaining user still gets its current ids, roles and password, with the ids under the old name. A new org or group gets no user until the rename is settled. The error gives both names. Put the old name back, or drop the pinned users and reconcile to create them again.
 
 Adding an org adds one pinned user. The policy set does not change.
 

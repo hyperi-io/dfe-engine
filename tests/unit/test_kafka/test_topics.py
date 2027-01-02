@@ -17,7 +17,6 @@ from dfe_engine.kafka.topics import (
     TopicSpec,
     admin_config,
     clear_stranded_topics,
-    ensure_all_source_topics,
     ensure_topics,
     ensure_wec_bookmarks,
     remove_topics,
@@ -463,56 +462,6 @@ class TestSpecsForSources:
         assert landing.config.items() >= expected.items()
         assert ("remote.storage.enable" in landing.config) == ("tiered_storage" in dials)
         assert (other.name, other.partitions) == ("syslog_land", dials.get("topic_partitions", 3))
-
-
-class TestEnsureAllSourceTopics:
-    """The startup pass: every source's topics, not only the ones redeployed."""
-
-    def test_it_covers_every_source(self):
-        admin = _FakeAdmin()
-
-        result = ensure_all_source_topics(
-            [_source(), _source("syslog", transform=False)],
-            _deployment(ensure_topics=True),
-            admin=admin,
-        )
-
-        assert result.created == ["filebeat_land", "filebeat_load", "syslog_land"]
-
-    def test_a_managed_broker_gets_the_replicas_it_requires(self):
-        admin = _FakeAdmin(brokers=6)
-
-        ensure_all_source_topics([_source()], _deployment(ensure_topics=True), admin=admin)
-
-        assert [(name, rf) for name, _, rf in admin.created] == [
-            ("filebeat_land", 3),
-            ("filebeat_load", 3),
-        ]
-
-    def test_an_unset_dial_reaches_no_broker(self):
-        """Boot-time, so it runs only where an operator turned it on.
-
-        Following ``transport.bus_present`` here would make every boot of a
-        deployment that was never told its broker address spend the admin
-        timeout before giving up.
-        """
-        admin = _FakeAdmin()
-
-        result = ensure_all_source_topics([_source()], _deployment(), admin=admin)
-
-        assert (result.created, admin.created) == ([], [])
-
-    def test_the_off_switch_reaches_no_broker_either(self):
-        admin = _FakeAdmin()
-
-        result = ensure_all_source_topics(
-            [_source()], _deployment(ensure_topics=False), admin=admin
-        )
-
-        assert (result.created, admin.created) == ([], [])
-
-    def test_no_sources_is_a_no_op(self):
-        assert ensure_all_source_topics([], _deployment(ensure_topics=True)).created == []
 
 
 _WINDOWS = IngestCredential.model_validate(

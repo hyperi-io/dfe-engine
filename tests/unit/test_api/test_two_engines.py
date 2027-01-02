@@ -676,25 +676,26 @@ def test_one_deadline_covers_the_wait_for_this_engine_and_the_other(tmp_path):
     path = tmp_path / ".lock"
     held = _Held(path)
     held.take()
-    # A second deadline for the other engine's lock would take up to twice this.
     ours = CredentialLock(path, timeout_seconds=2)
-    refused: list[float] = []
+    busy = threading.Event()
 
-    def wait() -> None:
-        began = time.monotonic()
-        with pytest.raises(CredentialLockError), ours:
-            pass
-        refused.append(time.monotonic() - began)
+    def hold_ours() -> None:
+        with ours._thread:
+            busy.set()
+            time.sleep(1)
 
-    threads = [threading.Thread(target=wait) for _ in range(5)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=_JOIN_SECONDS)
+    holder = threading.Thread(target=hold_ours)
+    holder.start()
+    assert busy.wait(timeout=_JOIN_SECONDS)
+    began = time.monotonic()
+    with pytest.raises(CredentialLockError, match="another engine held"), ours:
+        pass
+    waited = time.monotonic() - began
+    holder.join(timeout=_JOIN_SECONDS)
     held.release()
 
-    assert len(refused) == 5
-    assert max(refused) < 3
+    # A second deadline for the other engine's lock would make this 3 seconds.
+    assert waited < 2.7
 
 
 def test_left_work_that_raises_does_not_stop_the_rest(client):

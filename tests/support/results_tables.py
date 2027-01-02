@@ -34,9 +34,18 @@ class ResultsTables:
         """Hold ``table`` in the data database, with every column the runner writes by default."""
         self.tables[("dfe", table)] = list(columns)
 
-    def fence(self, _client, *, database: str, tables: list[str], ahead: Mapping[str, bool]) -> int:
+    def fence(
+        self,
+        _client,
+        *,
+        database: str,
+        tables: list[str],
+        ahead: Mapping[str, bool],
+        require_reads: bool = False,
+    ) -> int:
         """Stand in for the reconciler's ``fence_tables``, for tables made or still to be made."""
         assert list(ahead) == tables
+        assert require_reads
         self.fenced += [(database, table) for table in tables]
         return len(tables)
 

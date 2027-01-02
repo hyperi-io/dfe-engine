@@ -54,7 +54,7 @@ import shutil
 import stat
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -303,7 +303,8 @@ def _restarts_held(out_root: Path) -> Generator[None]:
         yield
         return
     with lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        with suppress(OSError):
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -1049,6 +1050,19 @@ def _merged_overlay(
     return merged, not_run
 
 
+def _held_instances(app: AppDescriptor, settings: Any) -> dict[str, Any]:
+    """The instance block of the shared file rendered last, empty where none reads."""
+    target = _out_root(settings) / app.service / app.config_file
+    if not target.is_file():
+        return {}
+    try:
+        held = yaml_load_string(target.read_text(encoding="utf-8"))
+    except YAMLError:
+        return {}
+    block = get_path(held or {}, _inner_path(app.shared_instance), default=None)
+    return block if isinstance(block, dict) else {}
+
+
 def _differing_keys(held: dict[str, dict], agreed: dict[str, dict]) -> list[str]:
     """Each ``<root>.<key>`` whose value differs between two instances' shared halves."""
     differs: list[str] = []
@@ -1286,9 +1300,13 @@ def _retire_instance_containers(
     ]
 
 
-def _indexed(settings: Any, service: str) -> bool:
+def _listed(settings: Any, service: str) -> set[str]:
+    """The instance names the index holds."""
     directory = custom_env_dir(settings)
-    return directory is not None and (directory / f"{service}{INSTANCE_INDEX_SUFFIX}").is_file()
+    index = directory / f"{service}{INSTANCE_INDEX_SUFFIX}" if directory else None
+    if index is None or not index.is_file():
+        return set()
+    return {line.strip() for line in index.read_text(encoding="utf-8").splitlines()} - {""}
 
 
 def render(
@@ -1303,8 +1321,8 @@ def render(
     ``into`` is filled as each app is written, so a caller still holds the apps
     written before one that raised.
 
-    ``prune`` False removes nothing an instance missing from this clone left behind, and
-    writes an app's instance index only where there is none.
+    ``prune`` False removes nothing an instance missing from this clone left behind, in
+    the shared file and the instance index too.
     """
     if not enabled(settings):
         return []
@@ -1315,6 +1333,12 @@ def render(
     for app in renderable(settings):
         if shares_one_container(app, settings):
             merged, not_run = _merged_overlay(gc, app, settings)
+            if not prune and (held := _held_instances(app, settings)):
+                if not merged:  # this clone has no instance to render over the file
+                    continue
+                merge_at = _inner_path(app.shared_instance)
+                ours = get_path(merged[CONFIG_ROOT], merge_at, default={})
+                set_path(merged[CONFIG_ROOT], merge_at, deep_merge(held, ours))
             written.append(_render_one(gc, app, None, settings, out_root, mount_root, doc=merged))
             written.extend(not_run)
             if prune:
@@ -1328,8 +1352,8 @@ def render(
             continue
         names = [i.instance for i in found if i is not None]
         if not prune:
-            if not _indexed(settings, app.service):
-                write_instance_index(settings, app.service, names)
+            listed = _listed(settings, app.service)
+            write_instance_index(settings, app.service, sorted(listed | set(names)))
             continue
         # An app-level render's file-set directories share this parent with the instances.
         dropped = _prune_instance_dirs(

@@ -68,7 +68,7 @@ from dfe_engine.clickhouse.errors import (
 )
 from dfe_engine.clickhouse.lease import is_quorum_refusal
 from dfe_engine.hunts.ch_coordinator import ChCoordinator, LeaseLostError
-from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
+from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement, unread_of
 from dfe_engine.hunts.rule_batches import (
     LONGEST_REST,
     BatchRule,
@@ -219,8 +219,9 @@ class HuntFailures:
         return now < state.retry_at
 
     def retain(self, specs: Mapping[str, HuntSpec]) -> None:
-        """Forget every hunt not in *specs*, and the rest of each rule its hunt no longer has."""
-        keep = set(specs)
+        """Forget every hunt *specs* lacks and each rule its hunt dropped, unread hunts apart."""
+        unread = unread_of(specs)
+        keep = set(specs) | unread
         for hunt_id in [h for h in self._failing if h not in keep]:
             del self._failing[hunt_id]
         for hunt_id in [h for h in self._limit_hits if h not in keep]:
@@ -230,10 +231,15 @@ class HuntFailures:
         self._rests = {
             key: rest
             for key, rest in self._rests.items()
-            if key[0] in keep
-            and (
-                rest.rule in specs[key[0]].queries
-                or any(g.rules.get(rest.rule.rule_id) == rest.rule for g in specs[key[0]].batches)
+            if key[0] in unread
+            or (
+                key[0] in specs
+                and (
+                    rest.rule in specs[key[0]].queries
+                    or any(
+                        g.rules.get(rest.rule.rule_id) == rest.rule for g in specs[key[0]].batches
+                    )
+                )
             )
         }
 
@@ -389,7 +395,7 @@ class HuntRunner:
         self._metrics = metrics or HuntRunnerMetrics()
         self._failures = failures if failures is not None else HuntFailures()
         self._failures.retain(specs)
-        worker.retain(specs)
+        worker.retain(set(specs) | unread_of(specs))
         # The hunt the next tick starts at, so those a full cap left out go first next time.
         self.next_hunt = ""
 
@@ -458,12 +464,19 @@ class HuntRunner:
         unrecorded = self._failures.unrecorded_stops
         for hunt_id, (reason, at) in list(unrecorded.items()):
             try:
-                self._coord.record_auto_disable(hunt_id, reason, at)
+                cleared = self._coord.stop_cleared_at(hunt_id)
+                # A clear newer than the stop means an operator has re-enabled the hunt since.
+                lifted = cleared is not None and cleared > at
+                if not lifted:
+                    self._coord.record_auto_disable(hunt_id, reason, at)
             except Exception:
                 logger.debug("auto-disable still not recorded", hunt_id=hunt_id)
                 continue
             del unrecorded[hunt_id]
-            self._stopped[hunt_id] = reason
+            if lifted:
+                self._stopped.pop(hunt_id, None)
+            else:
+                self._stopped[hunt_id] = reason
         return self._stopped | {hunt_id: reason for hunt_id, (reason, _) in unrecorded.items()}
 
     def _record_failure(
@@ -498,7 +511,7 @@ class HuntRunner:
                         fire,
                         0,
                         status="failed",
-                        error=text[:2000],
+                        error=text,
                         duration_ms=duration_s * 1000,
                         run_now=run_now,
                         alert=joined,

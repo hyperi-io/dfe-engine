@@ -8,8 +8,9 @@
 """YAML-backed store for groups and the roles they map to."""
 
 import builtins
+import os
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 from typing import Any, Literal, Self
 
@@ -37,7 +38,7 @@ GROUPS_SKIPPED = "auth_groups_skipped_total"
 SkipReason = Literal["unreadable", "not_a_mapping", "invalid"]
 """Why a stored group was skipped.
 
-- ``unreadable``: the file cannot be read as YAML.
+- ``unreadable``: the file cannot be read as YAML, or is empty.
 - ``not_a_mapping``: the file holds a list or a scalar, not a group's fields.
 - ``invalid``: no Group can be made from the fields, a bad scope for one.
 """
@@ -54,6 +55,10 @@ UnlinkReason = Literal["no_provider"]
 
 class GroupExistsError(ValueError):
     """A group is already stored under the name, whether or not it loads."""
+
+
+class GroupHasMembersError(ValueError):
+    """A group has members its delete was not told of."""
 
 
 class GroupMetrics:
@@ -336,7 +341,8 @@ class GroupStore:
             self._skips.skip(path.name, "unreadable", str(exc), path=str(path))
             return None
         if data is None:
-            data = {}
+            self._skips.skip(path.name, "unreadable", "the file is empty", path=str(path))
+            return None
         if not isinstance(data, dict):
             error = f"holds a {type(data).__name__}, not a mapping"
             self._skips.skip(path.name, "not_a_mapping", error, path=str(path))
@@ -448,16 +454,25 @@ class GroupStore:
         """The stored group whose name differs from *name* only in case, or None."""
         return case_twin(self._dir, name)
 
+    def _files(self) -> builtins.list[Path]:
+        """Every group file, by name.
+
+        Raises:
+            OSError: The groups directory can't be listed.
+        """
+        # Not glob, which reads a folder that can't be listed as empty.
+        return [self._dir / f for f in sorted(os.listdir(self._dir)) if f.endswith(".yaml")]
+
     def snapshot(self) -> tuple[builtins.list[Group], frozenset[str]]:
         """The groups that load, and the names of those whose files do not."""
         groups = self.list()
-        stored = {path.stem for path in self._dir.glob("*.yaml")}
+        stored = {path.stem for path in self._files()}
         return groups, frozenset(stored - {group.name for group in groups})
 
     def list(self) -> builtins.list[Group]:
         """Return all groups sorted by name."""
         groups = []
-        for path in sorted(self._dir.glob("*.yaml")):
+        for path in self._files():
             group = self._load(path)
             if group is not None:
                 groups.append(group)
@@ -540,24 +555,38 @@ class GroupStore:
         self._write(updated)
         return updated
 
-    def delete(self, name: str) -> None:
+    def delete(
+        self,
+        name: str,
+        *,
+        members: Collection[str] = (),
+        before_unlink: Callable[[], object] | None = None,
+    ) -> None:
         """Delete the named group.
 
         The delete stays marked until :meth:`finish_delete` has cleared its saved objects.
 
+        Args:
+            name: Group to delete.
+            members: The members that go with it.
+            before_unlink: Removes what is held by the name, while the group is still
+                there to delete again.
+
         Raises:
             KeyError: If the group does not exist.
-            ValueError: If the group still has members.
+            GroupHasMembersError: If the group has a member not in *members*.
             MarkNotStoredError: If the disk refused the mark, so the group is kept.
         """
         group = self._read(name)
         if group is None:
             raise KeyError(f"Group '{name}' not found")
-        if group.members:
-            raise ValueError(
-                f"Cannot delete group '{name}': remove all {len(group.members)} member(s) first"
+        if left := set(group.members).difference(members):
+            raise GroupHasMembersError(
+                f"Cannot delete group '{name}': remove all {len(left)} member(s) first"
             )
         with self.deletes.marking(name):
+            if before_unlink is not None:
+                before_unlink()
             self._path(name).unlink()
 
     def finish_delete(self, name: str) -> None:

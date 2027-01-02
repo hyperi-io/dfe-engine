@@ -139,9 +139,9 @@ def unlink_provider(
             continue
         if all(identity.provider != provider for identity in account.identities):
             continue
-        # Sessions first, so an unlink cut short is still one to run again.
-        store.end_sessions(account.username)
-        store.change_identities(account.username, partial(_without_provider, provider=provider))
+        store.change_identities(
+            account.username, partial(_without_provider, provider=provider), end_sessions=True
+        )
         changed.append(account.username)
     return changed
 

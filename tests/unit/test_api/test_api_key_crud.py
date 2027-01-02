@@ -8,9 +8,12 @@
 
 """Tests for POST/GET/DELETE /api/v1/auth/api-keys endpoints."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+
+from dfe_engine.auth.api_keys import APIKeyStore
 
 
 def _iso_in(**delta) -> str:
@@ -38,6 +41,30 @@ class TestCreateAPIKey:
         assert "short_token" in data
         # No key_hash leaked
         assert "key_hash" not in data
+
+    def test_the_key_is_written_off_the_event_loop(self, client, admin_headers, monkeypatch):
+        on_loop: list[bool] = []
+        real = APIKeyStore.create
+
+        def create(store, *args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                on_loop.append(False)
+            else:
+                on_loop.append(True)
+            return real(store, *args, **kwargs)
+
+        monkeypatch.setattr(APIKeyStore, "create", create)
+
+        resp = client.post(
+            "/api/v1/auth/api-keys",
+            json={"name": "threaded", "groups": ["dfe-viewers"]},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 201, resp.text
+        assert on_loop == [False]
 
     def test_a_key_naming_no_stored_group_is_refused(self, client, app, admin_headers):
         resp = client.post(

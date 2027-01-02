@@ -15,6 +15,7 @@ from contextlib import nullcontext
 import pytest
 from scalo.logger import logger
 
+from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     CredentialIdTakenError,
@@ -122,6 +123,27 @@ class TestStore:
         assert [c.name for c in tenancy.credentials] == ["beta-agents"]
         assert tenancy.unreadable_credentials == again.unreadable_credentials == {"acme-agents"}
         assert len([line for line in lines if "acme-agents.yaml" in line]) == 1
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory of any mode")
+    def test_a_directory_that_cannot_be_listed_is_not_read_as_empty(self, registry):
+        store = registry.ingest_credentials
+        store.put(_credential())
+        store._dir.chmod(0o300)
+        try:
+            with pytest.raises(PermissionError):
+                store.list()
+        finally:
+            store._dir.chmod(0o700)
+
+    def test_a_timeout_names_what_the_lock_guards(self, tmp_path):
+        path = tmp_path / ".lock"
+        holder = CredentialLock(path)
+        waiter = CredentialLock(path, timeout_seconds=0.1, guards="the API keys")
+
+        with holder, pytest.raises(CredentialLockError) as refused, waiter:
+            pass
+
+        assert refused.value.guards == "the API keys"
 
     def test_an_id_another_org_holds_is_refused(self, registry):
         registry.ingest_credentials.put(_credential())
@@ -334,7 +356,11 @@ class TestRelay:
             pytest.param("", True, id="empty"),
             pytest.param("relay: {forwards: [north]}", True, id="forwards-to-it"),
             pytest.param("relay: {forwards: [south]}", False, id="forwards-elsewhere"),
-            pytest.param("org: acme", False, id="no-relay"),
+            pytest.param("org: acme", True, id="no-relay"),
+            pytest.param("relay: {writes: []}", True, id="cut-before-forwards"),
+            pytest.param("relay: {forwads: [north]}", True, id="misspelt-forwards"),
+            pytest.param("orgs: [acme]", False, id="ordinary"),
+            pytest.param("wec: {names: [a]}", False, id="windows"),
         ],
     )
     def test_a_site_is_kept_only_while_a_torn_file_could_forward_to_it(self, registry, torn, kept):

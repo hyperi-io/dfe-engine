@@ -10,16 +10,18 @@
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import packs as packs_module
 from dfe_engine.api.v1 import sources as sources_module
 from dfe_engine.appmgmt import AppInstance, derived, instances
 from dfe_engine.gitcrud import GitCrud
-from dfe_engine.gitcrud.engine import ConcurrencyConflictError
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitcrud.engine import ConcurrencyConflictError, DeployRepoBusyError
+from dfe_engine.gitops.repo import GitopsRepo, GitopsUnavailableError
 from dfe_engine.governance.ch.models import org_user_name
 from dfe_engine.hunts.rule_creation_service import RuleCreationService
 from dfe_engine.source.models import landing_topic
@@ -824,3 +826,29 @@ def test_the_engine_runs_the_pass_by_itself_after_a_commit(running_bench: Bench)
             break
         trigger.wait_idle(0.1)
     assert BAKERY in console.packs
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [GitopsUnavailableError("no answer"), DeployRepoBusyError("busy")],
+    ids=["remote-down", "repo-busy"],
+)
+def test_an_install_answers_though_a_gone_org_cant_be_taken_off(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, raised: Exception
+) -> None:
+    def refuse(**_kwargs: Any) -> None:
+        raise raised
+
+    refreshed: list[Any] = []
+    asked: list[bool] = []
+    trigger = SimpleNamespace(request=lambda: asked.append(True))
+
+    # Undone before the app shuts down, which closes the real trigger.
+    with monkeypatch.context() as patch:
+        patch.setattr(packs_module, "take_gone_orgs_off_packs", refuse)
+        patch.setattr(packs_module, "refresh_pushed", lambda *args: refreshed.append(args))
+        patch.setattr(bench.app.state, "merged_deploy_converge", trigger)
+        answer = bench.install(BAKERY)
+
+    assert "may still be named on it" in answer["warnings"][-1]
+    assert (len(refreshed), asked[-1:]) == (1, [True])

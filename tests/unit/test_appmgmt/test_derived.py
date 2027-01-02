@@ -524,6 +524,29 @@ class TestAnUnreadableFile:
 
         assert derived.plan(crud, registry, settings, tenancy=self.BROKEN) == []
 
+    @pytest.mark.parametrize(
+        ("named", "why"),
+        [
+            (True, "source 'crates-audit' belongs to org 'acme', whose file does not load"),
+            (False, "its org file does not load"),
+        ],
+    )
+    def test_a_fetched_source_with_an_unreadable_org_is_a_problem_of_the_plan(
+        self, crud, settings, named, why
+    ):
+        problems: list[str] = []
+
+        derived.plan(
+            crud,
+            _Registry([self.FETCHED]),
+            settings,
+            tenancy=self.BROKEN,
+            problems=problems,
+            names_credentials=named,
+        )
+
+        assert problems == [f"source {self.FETCHED.source}: {why}"]
+
     def test_a_topic_never_rendered_is_left_out(self, crud, settings):
         loader = instances.instance_of(LOADER, "main")
         _put(crud, loader, instances.initial_overlay(loader))

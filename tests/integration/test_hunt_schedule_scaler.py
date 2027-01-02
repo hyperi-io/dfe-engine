@@ -17,8 +17,6 @@ The schedule and coordination tables are the ones the schema phase applies, from
 the ``dfe_db`` fixture.
 """
 
-from __future__ import annotations
-
 import threading
 import time
 import uuid
@@ -100,7 +98,8 @@ def test_due_count_wakes_for_a_run_now_and_not_for_a_stopped_hunt(ch_client, dfe
     coord.ensure_schema()
     server_now = int(ch_client.query("SELECT toInt64(now())").result_rows[0][0])
     specs = {h: _spec(h, interval=86400) for h in ("asked", "stopped")}
-    publish_schedule(ch_client, dfe_db, specs)
+    half_a_day_off = (server_now + 43200) % 86400
+    publish_schedule(ch_client, dfe_db, specs, offsets=dict.fromkeys(specs, half_a_day_off))
     # Both are past their scheduled fire and short of the next one.
     for h in specs:
         coord.set_watermark(h, server_now - 10)

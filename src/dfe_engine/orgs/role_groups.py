@@ -156,10 +156,7 @@ def _drop_group(*, group_store: GroupStore, name: str, org: str) -> None:
     """Delete the group *name* where it is tied to *org*."""
     group = stored_group(group_store=group_store, name=name)
     if (group is not None) and (group.scope_org == org):
-        # A group with members cannot be deleted, so its members are let go first.
-        if group.members:
-            group_store.update(name, members=[])
-        group_store.delete(name)
+        group_store.delete(name, members=group.members)
 
 
 def drop_org_role_groups(*, group_store: GroupStore, org: str) -> None:

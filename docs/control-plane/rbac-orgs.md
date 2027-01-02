@@ -12,11 +12,11 @@ An org file that does not load leaves its org out, and the engine logs one error
 
 - The org's accounts and API keys are refused with `401 org_unreadable`.
 - Every ingest credential naming the org loses its token on the receiver, and the listeners it lists stay closed.
-- A group claiming an org that can't be told gets no ClickHouse user, unless a platform role makes it unrestricted. HyperDX gives no connection to a caller held to such an org.
+- A group claiming an org that can't be told gets no new ClickHouse user. One it has stays as it is, password included, only while that user is pinned to an unreadable org the group claims alone. Otherwise the user is dropped, unless a platform role makes it unrestricted. HyperDX gives no connection to a caller held to such an org.
 - A write or delete that needs the file answers `503` naming it, and changes nothing. That includes creating any org and changing another org's `org_ids`, because tenant ids are checked across orgs.
 - The boot seed creates no org.
 
-Org files declaring one tenant id are treated the same way, every one of them, because their rows can't be told apart. One error names them, and the fix is in the files.
+Org files declaring one tenant id are treated the same way, every one of them, because their rows can't be told apart, except that their ClickHouse users and those of their groups are dropped with their passwords, bar an org's own password. One error names them, and the fix is in the files.
 
 ### 6.2 Org Creation Flow
 

@@ -547,15 +547,16 @@ def test_a_new_change_does_not_wait_out_the_back_off(asked_by) -> None:
     assert recorder.calls == 2
 
 
-@pytest.mark.parametrize(("now", "waited"), [(True, 0.0), (False, 0.3)])
-def test_a_timed_pass_runs_again_with_no_change_asking_for_it(now: bool, waited: float) -> None:
+@pytest.mark.parametrize("now", [True, False])
+def test_a_timed_pass_runs_again_with_no_change_asking_for_it(now: bool) -> None:
+    interval = 1.0
     reconcile = _Recorder()
     trigger = ReconcileTrigger(reconcile, settle_seconds=0.0)
     began = time.monotonic()
     first: list[float] = []
 
     async def watch() -> None:
-        ticker = asyncio.create_task(request_every(trigger, 0.3, now=now))
+        ticker = asyncio.create_task(request_every(trigger, interval, now=now))
         async with asyncio.timeout(_WAIT):
             while reconcile.calls < 2:
                 if reconcile.calls and not first:
@@ -565,4 +566,4 @@ def test_a_timed_pass_runs_again_with_no_change_asking_for_it(now: bool, waited:
 
     asyncio.run(watch())
     trigger.close(_WAIT)
-    assert first[0] >= waited
+    assert (first[0] < interval) is now

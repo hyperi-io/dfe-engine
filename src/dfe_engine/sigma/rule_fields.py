@@ -117,6 +117,7 @@ class RuleFields:
         self._log_sources = log_sources
         self._places = mapped if places is None else places
         self._names: dict[tuple[str | None, ...], dict[str, list[str]]] = {}
+        self._unplaced: set[tuple[tuple[str | None, ...], str]] = set()
         self._split: dict[tuple[str | None, ...], dict[str, str | None]] = {}
 
     def columns_behind(self, texts: Iterable[str]) -> frozenset[str]:
@@ -186,6 +187,7 @@ class RuleFields:
             raise
         except SigmaError:
             if len(fields) == 1:
+                self._unplaced.add((_facets(logsource), fields[0]))
                 return {fields[0]: fields}
             return {name: self._names_of(logsource, [name])[name] for name in fields}
 
@@ -213,10 +215,13 @@ class RuleFields:
     def _moved(self, logsource: SigmaLogSource) -> list[str]:
         """Return the fields the source keeps where the standard doesn't put them."""
         names = self._renamed(logsource)
+        key = _facets(logsource)
+        # A field the standard refused is moved whatever column the source gives it.
         return [
             field
             for field, target in self._own.items()
-            if self._at(target) not in [self._read(name, self._places) for name in names[field]]
+            if (key, field) in self._unplaced
+            or self._at(target) not in [self._read(name, self._places) for name in names[field]]
         ]
 
     def _holds(self, logsource: SigmaLogSource) -> set[str]:

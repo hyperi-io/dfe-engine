@@ -883,7 +883,12 @@ def _check_source_conf(conf: dict[str, Any]) -> None:
     """
     if not conf:
         return
-    size = len(json.dumps(conf, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    try:
+        text = json.dumps(conf, separators=(",", ":"), ensure_ascii=False)
+    except TypeError as exc:
+        # Pydantic reports a ValueError as a validation error and lets a TypeError through.
+        raise ValueError(f"conf holds a value JSON can't write: {exc}") from exc
+    size = len(text.encode("utf-8"))
     if size > SOURCE_CONF_MAX_BYTES:
         raise ValueError(f"conf is {size} bytes, over the {SOURCE_CONF_MAX_BYTES} byte limit")
     _check_conf_value(conf, "conf", 1)

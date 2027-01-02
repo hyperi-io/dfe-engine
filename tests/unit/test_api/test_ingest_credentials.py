@@ -1436,6 +1436,7 @@ class TestAListenerStaysClosed:
             assert resp.status_code == 409, resp.text
             assert resp.json()["code"] == "ingest_credentials_unreadable"
         assert "ingest-credentials/beta-torn.yaml" in mine.json()["detail"]
+        assert "An administrator of every org has to fix the file" in theirs.json()["detail"]
         assert "beta-torn" not in theirs.text
         assert _listeners(client, admin_headers)["grpc"] == (True, 0)
 
@@ -3624,6 +3625,20 @@ def test_a_closed_list_that_cannot_be_read_stops_the_write(
     assert (resp.status_code, resp.json()["code"]) == (503, "service_unavailable")
     assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
     assert "http" not in app.state.org_registry.token_listeners.get()
+
+
+def test_a_rotate_adds_no_listener_so_it_needs_no_closed_list(
+    client, app, admin_headers, acme_admin, monkeypatch
+):
+    assert _create(client, admin_headers).status_code == 201
+
+    def get(self):
+        raise UnreadableListenersError("read failed")
+
+    monkeypatch.setattr(TokenListenerStore, "get", get)
+    resp = client.post(f"{BASE}/agents/rotate", headers=acme_admin)
+
+    assert resp.status_code == 200, resp.text
 
 
 BETA = "/api/v1/orgs/beta/ingest-credentials"

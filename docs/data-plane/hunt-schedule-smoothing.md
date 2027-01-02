@@ -30,7 +30,7 @@ A platform admin changes it while the engine runs, with no restart, and it moves
 
 The choice is one audited commit to `governance/settings/hunts.yaml` in the deploy repo. In production with `DFE_ENGINE_GITOPS_MODE=team` it goes to a review branch, and nothing changes until that merges. A deployment with no deploy repo stays on the simple schedule.
 
-The hunt runner reads the file from the checkout its hunts come from, so that checkout has to include `governance/settings/`. A runner that can't see the file keeps the simple schedule. Where the whole checkout is missing for a moment, as while it is swapped, the runner keeps the mode it last read. So does every reader of a file that can't be read or names no known mode: it logs an error, the `GET` says why in `mode_error` and a `PUT` rewrites the file.
+The hunt runner reads the file from the checkout its hunts come from, so that checkout has to include `governance/settings/`. A runner that can't see the file keeps the simple schedule. A file that isn't YAML, holds no mapping or names no known mode gives the simple schedule too. Where the whole checkout is missing for a moment, as while it is swapped, or a read of the file is refused, the reader keeps the mode it last read. A broken file or a refused read is logged as an error, the `GET` says why in `mode_error` and a `PUT` writes the file even where the mode matches.
 
 A switch loses no rows and stores no detection twice, though in the interval of the switch a hunt may run once more or once less. A change merged through review while no runner is up takes effect when KEDA next starts one on the old offsets, which publishes the new schedule.
 

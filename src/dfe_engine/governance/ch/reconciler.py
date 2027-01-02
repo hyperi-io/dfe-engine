@@ -369,6 +369,24 @@ class ChRbacReconciler:
         ).result_rows
         return [(r[0], r[1], r[2], list(r[3]), r[4] or "") for r in rows]
 
+    def tenant_pins(self) -> dict[str, str]:
+        """The comma-joined tenant ids each user holding the tenant role is pinned to, by user."""
+        policies = self._tenant_policies()
+        settings = {name for *_, using in policies for name in _SETTING_READ.findall(using)}
+        roles = {role for _, _, _, named, _ in policies for role in named}
+        rows = self._client.query(
+            "SELECT user_name, value FROM system.settings_profile_elements "
+            "WHERE user_name IN (SELECT user_name FROM system.role_grants "
+            "WHERE granted_role_name IN {roles:Array(String)}) "
+            "AND setting_name IN {names:Array(String)}",
+            parameters={
+                "names": sorted({tenant_setting(), *settings}),
+                "roles": sorted({tenant_role(), *roles}),
+            },
+        ).result_rows
+        # ClickHouse prints a custom setting's value as a quoted literal.
+        return {user: (value or "").strip("'") for user, value in rows}
+
     def _existing_row_policies(self) -> list[tuple[str, str, str]]:
         return [(name, db, table) for name, db, table, _, _ in self._tenant_policies()]
 

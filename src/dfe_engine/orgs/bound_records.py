@@ -14,6 +14,7 @@ An org's name is all these records hold of it, so a later org of the name would 
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,7 +27,7 @@ from dfe_engine.auth.audit import (
     audit_resource_change,
 )
 from dfe_engine.auth.identity_links import unlink_provider
-from dfe_engine.auth.membership import forget_member
+from dfe_engine.auth.membership import forget_account
 from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
 from dfe_engine.delete_marks import ClearSaved, SavedObjectsLeftError, clear_saved_scopes
 from dfe_engine.feeds.orgs import remove_org_from_feeds
@@ -232,12 +233,13 @@ def remove_org_accounts(
         and (not (account.is_soft_deleted))
     ]
     for account in doomed:
-        # Ahead of the account, so a delete cut short here still finds it to run again.
-        if attributes is not None:
-            attributes.delete(account.username)
-        account_store.delete(account.username)
+        account_store.delete(
+            account.username,
+            before_unlink=partial(
+                forget_account, group_store, account.username, attributes=attributes
+            ),
+        )
         delete_link_records(account_store, account)
-        forget_member(group_store, account.username)
         audit_account_change(actor, account.username, "deleted")
     return [account.username for account in doomed]
 

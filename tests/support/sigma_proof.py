@@ -92,7 +92,7 @@ class Score:
     Attributes:
         missed: Cases the rule matches and the SQL doesn't.
         false: Cases the SQL matches and the rule doesn't.
-        error: Why the rule has no SQL result, if it has none.
+        error: Why the rule has no SQL result, or why its result can't be right.
         exercised: Whether any case matches the rule at all.
     """
 

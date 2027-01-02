@@ -17,12 +17,11 @@ now, watermark, lease). No ClickHouse needed - it is the arithmetic that must ma
 the CH integration test then proves the SQL string implements this same predicate.
 """
 
-from __future__ import annotations
-
 import pytest
 
-from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.hunt_spec import HuntSpec, LoadedSpecs
 from dfe_engine.hunts.schedule import (
+    ScheduleRow,
     current_fire,
     due_query,
     latest_fire,
@@ -30,6 +29,8 @@ from dfe_engine.hunts.schedule import (
     next_due,
     phase_offset,
 )
+from dfe_engine.hunts.smoothing import PhaseSmoother
+from dfe_engine.settings import PHASE_SPREAD_FRACTION, HuntSmoothingSettings
 
 
 def _sql_predicate(now: int, interval: int, offset: int, wm: int | None, lu: int | None) -> bool:
@@ -126,3 +127,20 @@ def test_due_query_is_stable_sql_for_a_database():
     # it has arrived, else the previous interval's
     current = "(intDiv(toInt64(now()), s.interval_seconds) * s.interval_seconds + s.phase_offset)"
     assert f"if(toInt64(now()) >= {current}, {current}, {current} - s.interval_seconds)" in sql
+
+
+def test_the_smoother_counts_a_hunt_it_could_not_read_as_still_there():
+    specs = LoadedSpecs()
+    specs.unread.add("h")
+    schedule = {"h": ScheduleRow(interval_seconds=600, phase_offset=5, updated=0)}
+    # No client, so a publish would raise.
+    smoother = PhaseSmoother(
+        None,
+        "dfe",
+        lock_table="schema_lock",
+        settings=HuntSmoothingSettings(),
+        fraction=PHASE_SPREAD_FRACTION,
+        holder="pod",
+    )
+
+    assert smoother._ensure_published(specs, schedule) == schedule

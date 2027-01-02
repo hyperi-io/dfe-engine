@@ -9,10 +9,15 @@ broker did not create fails the deploy of a source on the bus and is reported
 everywhere else, and the result lands on the response.
 """
 
+import asyncio
+import contextlib
+import threading
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from dfe_engine.api.app import _sweep_stranded_topics
 from dfe_engine.api.v1 import sources as sources_api
 from dfe_engine.api.v1.sources import (
     _ensure_source_topics,
@@ -39,6 +44,7 @@ from dfe_engine.source.models import (
     SourceTransform,
     _topic_policy,
 )
+from dfe_engine.source.registry import SourceNotFoundError
 from dfe_engine.transport import SourceTransport
 from tests.support.meta_schemas import write_meta_schema
 
@@ -312,6 +318,8 @@ class _Sources:
         return name in self.by_name
 
     def get_source(self, name: str) -> Source:
+        if name not in self.by_name:
+            raise SourceNotFoundError(name)
         return self.by_name[name]
 
 
@@ -534,6 +542,82 @@ class TestTheLaterPass:
         assert sweep_stranded_topics(registry, _settings(), set(), actor="admin") == ([], [])
         assert asked == []
 
+    def test_a_broker_that_does_not_answer_ends_the_pass_outside_the_turn(self, monkeypatch):
+        bus = _StrandedBus("syslog_load", unread=0)
+        asked: list[str] = []
+
+        def unanswered(**_kwargs) -> set[str]:
+            asked.append("list")
+            raise TimeoutError("no answer")
+
+        def turn(_work) -> None:
+            asked.append("turn")
+
+        bus.list_topic_names = unanswered
+        monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **_kw: bus)
+        registry = _Sources(_dropped(), _dropped("auditd"))
+
+        swept = sweep_stranded_topics(registry, _settings(), set(), actor="admin", in_turn=turn)
+
+        assert (swept, asked) == (([], []), ["list"])
+
+    def test_a_write_answers_while_the_startup_sweep_waits_on_a_dead_broker(self, monkeypatch):
+        bus = _StrandedBus("syslog_load", unread=0)
+        asked, given_up = threading.Event(), threading.Event()
+
+        def unanswered(**_kwargs) -> set[str]:
+            asked.set()
+            given_up.wait(10)
+            raise TimeoutError("no answer")
+
+        bus.list_topic_names = unanswered
+        monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **_kw: bus)
+
+        async def run() -> bool:
+            write, loop = asyncio.Lock(), asyncio.get_running_loop()
+
+            async def held(work) -> None:
+                async with write:
+                    await asyncio.to_thread(work)
+
+            def in_turn(work) -> None:
+                asyncio.run_coroutine_threadsafe(held(work), loop).result()
+
+            settings: Any = _settings()
+            sweep = asyncio.create_task(
+                _sweep_stranded_topics(_Sources(_dropped()), settings, set(), in_turn=in_turn)
+            )
+            assert await asyncio.to_thread(asked.wait, 5)
+            answered = not write.locked()
+            given_up.set()
+            await sweep
+            return answered
+
+        assert asyncio.run(run())
+
+    @pytest.mark.parametrize("change", ["removed", "undeployed", "transform_back"])
+    def test_a_source_changed_before_its_turn_keeps_the_topic(self, monkeypatch, change):
+        bus = _StrandedBus("syslog_load", unread=0)
+        registry = _Sources(_dropped())
+
+        def after_a_write(work) -> None:
+            source = registry.by_name["syslog"]
+            if change == "removed":
+                del registry.by_name["syslog"]
+            elif change == "undeployed":
+                source.deployed_version = None
+            else:
+                source.versions["2.0.0"].transform = SourceTransform(engine="vector")
+            work()
+
+        monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **_kw: bus)
+
+        swept = sweep_stranded_topics(
+            registry, _settings(), set(), actor="admin", in_turn=after_a_write
+        )
+
+        assert (swept, bus.deleted) == (([], []), [])
+
     def test_an_unreachable_broker_never_fails_the_reconcile(self, monkeypatch):
         def _unreachable(**_kwargs):
             raise RuntimeError("no broker")
@@ -646,6 +730,42 @@ class TestTheDeployRoute:
             deployed_before,
             resp.json()["detail"],
         )
+
+    @pytest.mark.parametrize("passes", [0, 1], ids=["before-the-ddl", "after-the-ddl"])
+    def test_a_refusal_the_record_cant_take_is_still_the_answer(
+        self, client, api_settings, admin_headers, sample_source, monkeypatch, passes: int
+    ):
+        name = sample_source["source"]
+        meta = write_meta_schema(schemas_dir=api_settings.schemas.schemas_dir, name="syslog")
+        body = {**sample_source, "schema": {"meta_schema": meta}}
+        created = client.post("/api/v1/sources", json=body, headers=admin_headers)
+        assert created.status_code == 201, created.text
+        store = SourceDeploymentStore.from_settings(api_settings)
+        record = store.deploys_dir / f"{name}.yaml"
+        fenced: list[object] = []
+
+        def _fence(*_args, **_kwargs):
+            if len(fenced) < passes:
+                fenced.append(None)
+                return
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text("source: [", encoding="utf-8")
+            raise TenantFenceError("ClickHouse refused a policy")
+
+        server = SimpleNamespace(get_clickhouse_client=lambda: SimpleNamespace(_client=None))
+        monkeypatch.setenv(TENANT_ISOLATION_ENV, "true")
+        monkeypatch.setattr(ClickHouseManager, "get_instance", lambda _config: server)
+        monkeypatch.setattr(sources_api, "_require_replication", lambda *_: None)
+        monkeypatch.setattr(sources_api, "ddl_lease", lambda *_, **__: contextlib.nullcontext())
+        planned = SimpleNamespace(views={"ocsf": "CREATE VIEW v"})
+        monkeypatch.setattr(sources_api, "_plan_and_apply_ddl", lambda *_, **__: (planned, 1))
+        monkeypatch.setattr(reconciler, "fence_tables", _fence)
+
+        resp = client.post(f"/api/v1/sources/{name}/deploy", headers=admin_headers)
+
+        assert resp.status_code == 502, resp.text
+        assert resp.json()["code"] == "access_rules_not_applied"
+        assert record.read_text(encoding="utf-8") == "source: ["
 
     def _stranded_deploy(
         self, client, admin_headers, sample_source, monkeypatch, *, unread: int, transforms

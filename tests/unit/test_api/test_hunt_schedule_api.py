@@ -7,6 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """GET/PUT /api/v1/governance/hunt-schedule over a real deploy repo."""
 
+import errno
+
 import pytest
 from dulwich.objects import Commit
 from dulwich.refs import local_branch_name
@@ -14,7 +16,7 @@ from dulwich.repo import Repo
 
 from dfe_engine.api import deps
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
-from dfe_engine.hunts import schedule_publish
+from dfe_engine.hunts import schedule_mode, schedule_publish
 from tests.support.accounts import session_token
 from tests.support.org_groups import seed_org_group
 from tests.unit.test_api.test_auto_merge_api import (
@@ -277,6 +279,30 @@ def test_a_bad_settings_file_reads_simple_says_so_and_a_put_rewrites_it(
     assert (put.json()["mode"], put.json()["mode_error"]) == (mode, None)
     kept = {"owner": "ops"} if "owner" in content else {}
     assert gc.get("gov_settings", "hunts") == {"schedule_mode": mode, **kept}
+
+
+def test_a_settings_file_that_cant_be_read_says_so_and_a_put_rewrites_it(
+    client, app, admin_headers, tmp_path, monkeypatch
+):
+    gc = _solo(app, tmp_path)
+    gc.repo.publish(
+        {"governance/settings/hunts.yaml": "schedule_mode: auto_level\n"}, "a hand edit"
+    )
+    monkeypatch.setattr(schedule_mode, "_last", schedule_mode.StoredMode())
+
+    def refuse(_text):
+        raise OSError(errno.EIO, "Input/output error")
+
+    # The engine's read alone fails, so the write that repairs the file still lands.
+    monkeypatch.setattr(schedule_mode, "yaml_load_string", refuse)
+
+    seen = client.get(URL, headers=admin_headers).json()
+    put = _choose(client, admin_headers, "simple")
+
+    assert seen["mode"] == "simple"
+    assert seen["mode_error"] == "governance/settings/hunts.yaml can't be read: Input/output error"
+    assert put.status_code == 200, put.text
+    assert gc.get("gov_settings", "hunts") == {"schedule_mode": "simple"}
 
 
 def test_a_change_landing_between_the_read_and_the_write_is_not_written_over(

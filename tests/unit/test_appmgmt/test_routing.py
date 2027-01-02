@@ -455,6 +455,104 @@ class TestUnknownCompiler:
         assert "http_auth" in blocks or "server_auth" in blocks
 
 
+UNASSIGNED = {"default_org": "unassigned", "orgs": ["unassigned"]}
+SOUTH = {"writes": [{"org": "acme-prod", "sources": ["filebeat"]}], "forwards": []}
+
+
+BOTH = {"default_org": "beta", "orgs": ["beta", "acme-prod"]}
+
+
+def _sites_writing(*orgs):
+    return {"relay": {"writes": [{"org": o, "sources": ["x"]} for o in orgs], "forwards": []}}
+
+
+@pytest.mark.parametrize(
+    ("stored", "forwarder", "expected", "off"),
+    [
+        pytest.param({"south": BOTH}, False, {"south": BOTH}, {}, id="the-stored-entry"),
+        pytest.param(
+            {"south": BOTH},
+            False,
+            {"south": {"default_org": "acme-prod", "orgs": ["acme-prod"]}},
+            {"beta": "disabled"},
+            id="a-disabled-org",
+        ),
+        pytest.param(
+            {"south": {"default_org": "beta", "orgs": ["beta"]}},
+            False,
+            {"south": UNASSIGNED},
+            {"beta": "deleted"},
+            id="the-last-org-deleted",
+        ),
+        pytest.param(
+            {"south": _sites_writing("acme-prod", "beta")},
+            False,
+            {"south": _sites_writing("acme-prod")},
+            {"beta": "disabled"},
+            id="a-disabled-org-a-site-writes",
+        ),
+        pytest.param(
+            {"south": _sites_writing("beta")},
+            False,
+            {"south": UNASSIGNED},
+            {"beta": "deleted"},
+            id="a-deleted-org-a-site-writes",
+        ),
+        pytest.param({}, False, {"south": UNASSIGNED}, {}, id="none-stored"),
+        pytest.param({"south": "by hand"}, False, {"south": UNASSIGNED}, {}, id="not-a-mapping"),
+        pytest.param({"south": {"orgs": 7}}, False, {"south": UNASSIGNED}, {}, id="no-org-list"),
+        pytest.param(
+            {"south": {"relay": SOUTH}},
+            True,
+            {
+                "north": {"relay": {"writes": [], "forwards": ["south"]}},
+                "south": {"relay": SOUTH},
+            },
+            {},
+            id="a-site-forwarding-to-it",
+        ),
+        pytest.param(
+            {"south": {"relay": {"writes": [], "forwards": ["gone"]}}},
+            True,
+            {"south": UNASSIGNED},
+            {},
+            id="a-stored-site-with-nothing-left",
+        ),
+        pytest.param({}, True, {"south": UNASSIGNED}, {}, id="a-forward-to-no-site"),
+    ],
+)
+def test_an_unreadable_credential_holds_what_the_overlay_binds_it_to(
+    overlay, source_registry, settings, stored, forwarder, expected, off
+):
+    north = IngestCredential.model_validate(
+        {
+            "name": "north",
+            "org": "acme",
+            "listeners": ["http"],
+            "relay": {"writes": [], "forwards": ["south"]},
+        }
+    )
+    orgs = tuple(
+        org.model_copy(update={"enabled": off.get(org.name) != "disabled"})
+        for org in TENANCY.orgs
+        if off.get(org.name) != "deleted"
+    )
+    tenancy = replace(
+        TENANCY,
+        orgs=orgs,
+        credentials=(north,) if forwarder else (),
+        unreadable_credentials=frozenset({"south"}),
+    )
+    path = "config.ingest_bindings.credentials"
+    set_path(overlay, path, stored)
+    app = catalogue.descriptor(RECEIVER)
+
+    routing.sync(app, overlay, source_registry, settings, tenancy=tenancy)
+
+    assert get_path(overlay, path) == expected
+    assert not routing.status(app, overlay, source_registry, settings, tenancy=tenancy).drift
+
+
 def _receiver(registry, settings, tenancy=NO_TENANCY):
     return routing.compile_for(catalogue.descriptor(RECEIVER), registry, settings, tenancy=tenancy)
 
@@ -1561,3 +1659,17 @@ class TestTransformInstance:
 
         with pytest.raises(routing.RoutingNotApplicableError, match="dfe-transform-vector"):
             routing.compile_for(catalogue.descriptor(VRL), registry, settings, instance="auth")
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [["auth"], {"source": "auth"}, "auth", 3, [{"source": ["auth"]}]],
+    ids=["names", "mapping", "text", "number", "list-for-a-name"],
+)
+def test_an_external_topics_value_of_another_form_counts_as_none(stored):
+    doc = {"config": {"routing": {"external_topics": stored}}}
+    compiled = {"routing": {"external_topics": [{"source": "auth", "org_id": ""}]}}
+
+    found = routing.compare(catalogue.descriptor(LOADER), doc, compiled)
+
+    assert found.compiled == {"routing": {}}

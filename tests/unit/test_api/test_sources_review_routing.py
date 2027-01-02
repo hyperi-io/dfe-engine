@@ -53,6 +53,8 @@ def deploy_repo(client, tmp_path):
     repo = GitopsRepo(local_path=str(tmp_path / "deploy"), push=False)
     crud = GitCrud(repo, default_registry())
     crud.put("sources", "seed", {"source": "seed"}, "seed")
+    # An engine with a deploy repo has no delete-only pass, which would read these registries.
+    client.app.state.source_delete_retry.close(10)
     return crud
 
 

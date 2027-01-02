@@ -98,17 +98,18 @@ from dfe_engine.auth.audit import audit_account_change, audit_group_change
 from dfe_engine.auth.groups import (
     Group,
     GroupExistsError,
+    GroupHasMembersError,
     identifier_holder,
     source_id_holder,
 )
 from dfe_engine.auth.identity_links import link_candidates
 from dfe_engine.auth.jit import JitProvisioner
 from dfe_engine.auth.membership import (
-    forget_member,
+    delete_group_with_members,
+    forget_account,
     groups_held,
     groups_held_by,
     linked_providers,
-    restore_members,
 )
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
@@ -131,7 +132,6 @@ from dfe_engine.auth.scim_mapping import (
     take_emails,
     usable_email,
 )
-from dfe_engine.delete_marks import MarkNotStoredError
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
 from dfe_engine.names import (
     MAX_NAME_LENGTH,
@@ -939,10 +939,14 @@ async def delete_user(user_id: str, user: CurrentUser, request: Request) -> Resp
         )
     store.delete(
         user_id,
-        before_unlink=functools.partial(forget_member, group_store, user_id),
+        before_unlink=functools.partial(
+            forget_account,
+            group_store,
+            user_id,
+            attributes=request.app.state.account_sensitive_attributes,
+        ),
     )
     delete_link_records(store, existing)
-    request.app.state.account_sensitive_attributes.delete(user_id)
     audit_account_change(user.user_id, user_id, "deleted", _audit_details(groups=held))
     return Response(status_code=204)
 
@@ -1218,35 +1222,32 @@ async def patch_group(group_id: str, user: CurrentUser, request: Request) -> Res
     ],
 )
 async def delete_group(group_id: str, user: CurrentUser, request: Request) -> Response:
-    """Delete a group. Members are detached first so the store permits removal."""
-    from dfe_engine.auth.membership import sync_account_groups_for_membership_change
-
+    """Delete a group and take its name off its members' accounts."""
     store = request.app.state.group_store
     account_store = request.app.state.account_store
     group = store.get(group_id)
     if group is None:
         return scim_error(404, f"Group '{group_id}' not found")
-    # GroupStore.delete refuses a non-empty group. Detach members first and mirror
-    # the removal onto each Account.groups.
     members = list(group.members)
     if (members) or (group.source_id):
         # Its members and every login its source ID answers lose the roles it carries.
         check_role_assignment(request, user, group.roles, scope_of(group))
-    # Checked before the first detach, so deleting the admin group with a recovery
+    # Checked before any change, so deleting the admin group with a recovery
     # credential in it refuses whole rather than part-way through.
     store.protected.check_member_removal(group_id, members)
     last_admin = _scim_last_admin_group_change(request, group_name=group_id, after=None)
     if last_admin is not None:
         return last_admin
-    for username in members:
-        store.remove_member(group_id, username)
-    sync_account_groups_for_membership_change(account_store, group_id, removed=members)
     try:
-        store.delete(group_id)
-    except MarkNotStoredError:
-        restore_members(store, account_store, group_id, members)
-        raise
-    request.app.state.group_sensitive_attributes.delete(group_id)
+        delete_group_with_members(
+            store,
+            account_store,
+            group_id,
+            members,
+            attributes=request.app.state.group_sensitive_attributes,
+        )
+    except GroupHasMembersError as exc:
+        return scim_error(409, str(exc))
     await run_blocking(functools.partial(clear_deleted_group, request.app.state, group_id))
     request_ch_rbac_reconcile(request.app.state)
     details = _audit_details(

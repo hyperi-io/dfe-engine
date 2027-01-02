@@ -159,6 +159,14 @@ class TestSeeding:
         assert registry.source_exists("main")
         assert not (registry.source_exists("default"))
 
+    def test_a_shipped_source_adopted_by_an_operator_is_kept(self, registry, tmp_path):
+        assert registry.seed_builtin_sources() >= 1
+
+        assert seed_core_sources(registry=registry, settings=_settings(root=tmp_path)) == ["main"]
+
+        assert registry.is_core("dfe-alerts")
+        assert registry.source_exists("dfe-alerts")
+
     def test_it_records_the_source_as_built_and_deployed(self, registry, tmp_path):
         # The table exists once the bootstrap has run, so reporting the source as never
         # built and never deployed would be false.
@@ -279,6 +287,18 @@ class TestSeeding:
 
         assert changed == ["main"]
         assert registry.get_source("main").description == "Reworded upstream"
+
+    @pytest.mark.parametrize("text", ["source: [", "- a"])
+    def test_a_landing_file_that_is_not_a_yaml_mapping_is_seeded_again(
+        self, registry, tmp_path, text: str
+    ):
+        (tmp_path / "sources" / "main.yaml").write_text(text, encoding="utf-8")
+        registry._require_store()._refresh_all()
+
+        changed = seed_core_sources(registry=registry, settings=_settings(root=tmp_path))
+
+        assert changed == ["main"]
+        assert registry.get_source("main").resource_type == "core"
 
     def test_it_leaves_an_operator_source_alone(self, registry, tmp_path):
         registry.create_source_from_write(

@@ -30,20 +30,30 @@ _POLL_SECONDS = 0.02
 class CredentialLockError(SecretsError):
     """The lock was not taken, so the write it guards did not start."""
 
+    guards = "the ingest credentials"
+
 
 class CredentialLock:
     """Held by one thread of one engine at a time. The holding thread may take it again."""
 
-    def __init__(self, path: Path, *, timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        guards: str = CredentialLockError.guards,
+    ) -> None:
         """Lock on *path*, which is made on the first use and never removed.
 
         Args:
             path: The lock file, on the filesystem that holds the records.
             timeout_seconds: How long one enter waits, for this engine's threads and every
                 other engine together.
+            guards: What the lock guards, named in a timeout.
         """
         self._path = path
         self._timeout = timeout_seconds
+        self._guards = guards
         self._thread = threading.RLock()
         self._depth = 0
         self._fd = -1
@@ -55,6 +65,13 @@ class CredentialLock:
             CredentialLockError: Another holder kept it past the timeout, or the file
                 cannot be locked.
         """
+        try:
+            self._enter()
+        except CredentialLockError as exc:
+            exc.guards = self._guards
+            raise
+
+    def _enter(self) -> None:
         deadline = time.monotonic() + self._timeout
         if not self._thread.acquire(timeout=self._timeout):
             raise CredentialLockError(f"the credential lock was not free in {self._timeout:g}s")

@@ -695,24 +695,6 @@ def specs_for_sources(
     return specs, owners
 
 
-def ensure_all_source_topics(
-    sources: list[Source],
-    settings: DFESettings,
-    *,
-    admin: TopicAdmin | None = None,
-) -> TopicEnsureResult:
-    """One ensure pass over every source this deployment carries.
-
-    Runs at startup so a fresh broker holds the topics before anything produces
-    into them. Without it a deployment restored from its config repo has topics
-    only for the sources somebody happens to redeploy.
-    """
-    if not topics_managed_at_startup(settings):
-        return TopicEnsureResult()
-    specs, _ = specs_for_sources(sources, settings, admin=admin)
-    return ensure_topics(specs, admin=admin, settings=settings)
-
-
 def source_topic_names(source: Source) -> list[str]:
     """Every topic the engine ensured for this source, over all its versions.
 

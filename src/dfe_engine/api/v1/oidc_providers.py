@@ -63,6 +63,7 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.identity_links import unlink_provider
+from dfe_engine.auth.membership import forget_account
 from dfe_engine.auth.oidc.credential_env import (
     delete_secrets,
     delete_stored_secrets,
@@ -1311,7 +1312,16 @@ async def delete_provider(
     for account in owned:
         previous = account.username
         try:
-            updated = soft_delete_account(account_store, previous)
+            updated = soft_delete_account(
+                account_store,
+                previous,
+                before_unlink=functools.partial(
+                    forget_account,
+                    group_store,
+                    previous,
+                    attributes=request.app.state.account_sensitive_attributes,
+                ),
+            )
         except ProtectedAccountError:
             # Recovery credentials stay usable. The detached IdP can no longer mint them.
             continue

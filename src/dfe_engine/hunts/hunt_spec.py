@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Hunt definition, as loaded from the gitops config."""
 
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, InstanceOf, field_validator
@@ -26,6 +27,11 @@ class LoadedSpecs(dict[str, "HuntSpec"]):
         """Start with no hunt loaded."""
         super().__init__()
         self.unread: set[str] = set()
+
+
+def unread_of(specs: Mapping[str, HuntSpec]) -> set[str]:
+    """The hunts the load behind *specs* couldn't read, none for a plain mapping."""
+    return specs.unread if isinstance(specs, LoadedSpecs) else set()
 
 
 class HuntStatement(BaseModel):

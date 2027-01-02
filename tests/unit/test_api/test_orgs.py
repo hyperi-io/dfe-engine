@@ -464,7 +464,7 @@ class TestDeleteOrg:
         assert client.get("/api/v1/auth/accounts", headers=kim).status_code == 200
 
         with monkeypatch.context() as patched:
-            _group_writes_fail(patched, "acme-admins")
+            _group_deletes_fail(patched, "acme-admins")
             gone = client.delete("/api/v1/orgs/acme", headers=admin_headers)
             stuck = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
             absent = client.get("/api/v1/orgs/acme", headers=admin_headers)
@@ -584,16 +584,16 @@ def test_an_org_name_a_stored_group_is_in_the_way_of_is_a_conflict(
     assert app.state.api_key_store.get("theirs").groups == ["acme-admins"]
 
 
-def _group_writes_fail(monkeypatch, name: str) -> None:
-    """Fail every update of group *name*, as a full disk would."""
-    real = GroupStore.update
+def _group_deletes_fail(monkeypatch, name: str) -> None:
+    """Fail every delete of group *name*, as a full disk would."""
+    real = GroupStore.delete
 
-    def update(self, group, **fields):
+    def delete(self, group, **fields):
         if group == name:
             raise OSError(errno.ENOSPC, "No space left on device")
         return real(self, group, **fields)
 
-    monkeypatch.setattr(GroupStore, "update", update)
+    monkeypatch.setattr(GroupStore, "delete", delete)
 
 
 # ---------------------------------------------------------------------------

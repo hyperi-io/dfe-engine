@@ -94,9 +94,7 @@ SERVICE_UNAVAILABLE_MESSAGE = "Backing service is unreachable, retry shortly"
 SECRETS_UNAVAILABLE_MESSAGE = (
     "The secrets backend refused the request, and the engine log has the reason"
 )
-CREDENTIALS_BUSY_MESSAGE = (
-    "Another change to the ingest credentials is still running, so send the request again"
-)
+CREDENTIALS_BUSY_MESSAGE = "Another change to {guards} is still running, so send the request again"
 GITOPS_UNAVAILABLE_MESSAGE = "The deploy repo is unreachable, retry in {seconds}s"
 GITOPS_HELD_MESSAGE = (
     "The deploy repo is cloned and the engine hasn't started from it yet, retry in {seconds}s. "
@@ -302,7 +300,7 @@ def credentials_busy(exc: CredentialLockError) -> ProblemError | None:
     return backend_failure(
         503,
         ErrorCode.CREDENTIALS_BUSY,
-        CREDENTIALS_BUSY_MESSAGE,
+        CREDENTIALS_BUSY_MESSAGE.format(guards=exc.guards),
         exc,
         event="ingest credentials busy",
         headers={"Retry-After": "1"},

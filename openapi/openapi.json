@@ -7264,7 +7264,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account or sign-in provider file, or a file of the org's admin or viewer\ngroup, that does not load answers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds or\nwrites to, one owning a site another org's site forwards to, or one a fetched source\nnames: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nWhile it runs, an ingest credential write that depends on the org answers 409.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account, sign-in provider or pack record file, or a file of the org's\nadmin or viewer group, that does not load answers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds or\nwrites to, one owning a site another org's site forwards to, or one a fetched source\nnames: each answers 409. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nWhile it runs, an ingest credential write that depends on the org answers 409.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -12179,6 +12179,16 @@
               }
             }
           },
+          "409": {
+            "description": "ingest_listeners_unreadable: the stored list of closed listeners cannot be read. conflict: another write moved the list first",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "Validation Error",
             "content": {
@@ -12305,7 +12315,7 @@
             }
           },
           "409": {
-            "description": "listener_in_use: an ingest credential still lists it. ingest_credentials_unreadable: a credential file, which may list it, cannot be read",
+            "description": "listener_in_use: an ingest credential still lists it. ingest_credentials_unreadable: a credential file, which may list it, cannot be read. ingest_listeners_unreadable: the stored list of closed listeners cannot be read. conflict: another write moved the list first",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -26177,7 +26187,7 @@
           "SCIM"
         ],
         "summary": "Delete Group",
-        "description": "Delete a group. Members are detached first so the store permits removal.",
+        "description": "Delete a group and take its name off its members' accounts.",
         "operationId": "scim.v2.groups.delete",
         "parameters": [
           {
@@ -48667,7 +48677,7 @@
               }
             ],
             "title": "Mode Error",
-            "description": "Why the stored settings file was not used, which makes the mode simple until a PUT rewrites it. Null when it reads cleanly or there is none"
+            "description": "Why the stored settings file was not used. A file that can't be read keeps the mode last read and any other fault makes it simple. A PUT rewrites the file. Null when it reads cleanly or there is none"
           },
           "pending_mode": {
             "anyOf": [

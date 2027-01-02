@@ -727,6 +727,16 @@ class ChCoordinator:
         ).result_rows
         return {str(r[0])[: -len(STOP_MARK)]: str(r[1]) for r in rows}
 
+    def stop_cleared_at(self, hunt_id: str) -> int | None:
+        """Epoch seconds of the newest clear of the hunt's stop, None where there is none."""
+        rows = self._ch.query(
+            f"SELECT toUnixTimestamp(max(updated)) FROM {self._qdb}.hunt_state "  # noqa: S608 - quoted configured database, values bound
+            "WHERE hunt_id = {h:String} AND auto_disabled_at IS NULL",
+            parameters={"h": f"{hunt_id}{STOP_MARK}"},
+        ).result_rows
+        # max() over no rows is the epoch, not NULL.
+        return int(rows[0][0]) or None
+
     def _write_state(self, row: HuntStateRow) -> None:
         """Write the hunt's counter row. The stop lives in its own row, so this never carries it."""
         self._ch.insert(

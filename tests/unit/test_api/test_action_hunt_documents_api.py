@@ -371,6 +371,6 @@ def test_an_action_does_not_bring_back_a_hunt_removed_while_it_ran(
 
     resp = client.post("/api/v1/governance/actions/repoint/invoke", headers=admin_headers)
 
-    assert resp.status_code >= 400, resp.text
+    assert (resp.status_code, resp.json()["code"]) == (422, "invalid_document"), resp.text
     with pytest.raises(ResourceNotFoundError):
         crud.get("hunts", "windows_hunt")

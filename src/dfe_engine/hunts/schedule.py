@@ -28,8 +28,10 @@ counts due-and-unclaimed hunts with the SAME arithmetic the worker uses
 (``latest_fire``): for interval I and offset P, boundary = now // I * I, fire =
 boundary + P once now >= boundary + P, else boundary + P - I, and the hunt is due iff
 
-    watermark < fire       # that fire is not already completed
+    (watermark < fire      # that fire is not already completed
+     OR a pending run-now) # an operator asked and the watermark has not passed it
     AND no active lease    # it is not currently running
+    AND not auto-disabled  # the runner has not stopped it
 
 That parity with the worker's own skip conditions (``runner.tick``) is what makes
 scale-to-zero safe: KEDA wakes a worker precisely when one would find work, and scales
@@ -47,7 +49,7 @@ from scalo.logger import logger
 
 from dfe_engine.clickhouse.inserts import keep_identical_rows
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.hunts.hunt_spec import HuntSpec, LoadedSpecs
+from dfe_engine.hunts.hunt_spec import HuntSpec, unread_of
 from dfe_engine.schema.require import require_objects
 from dfe_engine.settings import PHASE_SPREAD_FRACTION
 
@@ -366,9 +368,7 @@ def publish_schedule(
         )
         if current.get(spec.hunt_id) != (spec.interval_seconds, offset):
             rows.append([spec.hunt_id, spec.interval_seconds, offset, 1])
-    gone = set(current) - live_ids
-    if isinstance(specs, LoadedSpecs):
-        gone -= specs.unread
+    gone = set(current) - live_ids - unread_of(specs)
     for hunt_id in gone:
         rows.append([hunt_id, 0, 0, 0])  # tombstone: enabled=0, filtered before any intDiv
     if rows:

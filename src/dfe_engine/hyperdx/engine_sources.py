@@ -46,6 +46,7 @@ __all__ = [
     "MAX_RETRY_SECONDS",
     "DeployedSource",
     "EngineSourcesRegistration",
+    "LoadedSources",
     "load_deployed_sources",
     "register_all_sources",
     "register_dlq_source",
@@ -100,7 +101,20 @@ class DeployedSource:
     columns: tuple[str, ...]
 
 
-def load_deployed_sources(*, registry: Any, settings: Any) -> list[DeployedSource]:
+class LoadedSources(list[DeployedSource]):
+    """The deployed sources one load read.
+
+    Attributes:
+        unread: Sources left out because their deploy record didn't load.
+    """
+
+    def __init__(self) -> None:
+        """Start with no source loaded."""
+        super().__init__()
+        self.unread: list[str] = []
+
+
+def load_deployed_sources(*, registry: Any, settings: Any) -> LoadedSources:
     """Every deployed, non-core source in *registry* with the columns its deploy sent to HyperDX.
 
     The columns are the ones the deploy recorded, never a fresh build: the table was made under the defaults of that day, and a build under today's could name a column the table lacks. A source with no record, deployed before the columns were kept, is skipped with a warning until it is deployed again. Blocking, so a caller on the event loop hands it to a thread.
@@ -108,7 +122,7 @@ def load_deployed_sources(*, registry: Any, settings: Any) -> list[DeployedSourc
     from dfe_engine.source.deployment import SourceDeploymentStore
 
     store = SourceDeploymentStore.from_settings(settings)
-    loaded: list[DeployedSource] = []
+    loaded = LoadedSources()
     for source in registry.get_all_sources():
         if not source.deployed_version or registry.is_core(source.source):
             continue
@@ -120,6 +134,7 @@ def load_deployed_sources(*, registry: Any, settings: Any) -> list[DeployedSourc
                 source=source.source,
                 error=str(exc),
             )
+            loaded.unread.append(source.source)
             continue
         if deploy is None or deploy.hyperdx_source_columns is None:
             logger.warning(
@@ -138,6 +153,8 @@ def _no_deployed_sources() -> Sequence[DeployedSource]:
 
 class EngineSourcesRegistration:
     """Register the engine's HyperDX sources and every deployed DFE source, trying again until HyperDX takes every one.
+
+    An attempt that couldn't load a source's deploy record sends the others and counts as unfinished.
 
     The wait starts at *first_retry_seconds* and doubles after each failed attempt up to *max_retry_seconds*, so a HyperDX that is down, or refuses a source for good, costs one attempt every few minutes rather than one a minute. *deployed_sources* is a blocking callable returning the DFE sources to send each attempt, read afresh so a source deployed or removed between attempts is judged as it stands. *stored_names* is a blocking callable returning the name of every source main stores, readable or not.
     """
@@ -202,8 +219,9 @@ class EngineSourcesRegistration:
         except Exception as exc:  # the retry outlives any one failure
             self._failed(fields=describe_http_error(exc=exc))
             return False
-        if None in teams:
-            self._failed(fields={})
+        unread = sent.unread if isinstance(sent, LoadedSources) else []
+        if None in teams or unread:
+            self._failed(fields={"unread_sources": unread} if unread else {})
             return False
         logger.info("HyperDX engine sources registered", teams=min(len(t or []) for t in teams))
         self._failing = False

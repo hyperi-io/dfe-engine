@@ -43,8 +43,6 @@ class StoredMode:
 
     mode: ScheduleMode = ScheduleMode.SIMPLE
     error: str | None = None
-    unread: str | None = None
-    """Why the filesystem refused the latest read, which left the rest as last read."""
 
 
 _last = StoredMode()
@@ -91,14 +89,15 @@ def read_settings(root: Path) -> StoredMode:
     except FileNotFoundError:
         if not root.is_dir():  # a checkout swapped away is not a missing file
             return _last
-    except OSError as exc:  # says nothing of the content, so it must not read as broken
-        if str(exc) != _last.unread:
+    except OSError as exc:  # says nothing of the content, so the mode last read stands
+        reason = f"{name} can't be read: {exc.strerror or type(exc).__name__}"
+        if reason != _last.error:
             logger.error(
                 "hunt schedule settings file not readable; the settings last read are kept",
-                file=name,
+                reason=reason,
                 cause=str(exc),
             )
-        _last = replace(_last, unread=str(exc))
+        _last = replace(_last, error=reason)
         return _last
     except Exception as exc:  # a decode error, or ruamel's parser errors
         found, cause = StoredMode(error=f"{name} can't be read as YAML"), str(exc)

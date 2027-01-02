@@ -8,8 +8,10 @@
 
 """Tests for POST/GET/PUT/DELETE /api/v1/auth/groups endpoints."""
 
+import contextlib
 import secrets
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -2015,6 +2017,80 @@ class TestDeleteGroup:
         assert resp.status_code == 204, resp.text
         assert app.state.group_store.get("busy-group") is None
         assert "busy-group" not in app.state.account_store.get("admin").groups
+
+
+def _undecodable_mark(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    marks = app.state.group_store._dir / ".deleting"
+    marks.mkdir(exist_ok=True)
+    (marks / "ops").write_bytes(b"\xff")
+
+
+def _failing_unlink(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    unlink = Path.unlink
+    group_file = app.state.group_store._dir / "ops.yaml"
+
+    def refuse(path: Path, missing_ok: bool = False) -> None:
+        if path == group_file:
+            raise OSError("read-only")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse)
+
+
+def _member_added_meanwhile(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = app.state.group_store
+    delete = store.delete
+
+    def join_then_delete(name: str, **kwargs: Any) -> None:
+        store.add_member(name, "finn")
+        delete(name, **kwargs)
+
+    monkeypatch.setattr(store, "delete", join_then_delete)
+
+
+@pytest.mark.parametrize(
+    ("reject", "members"),
+    [
+        (_undecodable_mark, ["erin"]),
+        (_failing_unlink, ["erin"]),
+        (_member_added_meanwhile, ["erin", "finn"]),
+    ],
+    ids=["undecodable_mark", "failed_unlink", "member_added_meanwhile"],
+)
+@pytest.mark.parametrize(
+    "case", GROUP_DELETE_ROUTE_CASES, ids=[case["id"] for case in GROUP_DELETE_ROUTE_CASES]
+)
+def test_a_rejected_delete_leaves_the_group_as_it_was(
+    app: FastAPI,
+    client: TestClient,
+    admin_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    case: GroupDeleteRouteCase,
+    reject,
+    members: list[str],
+):
+    groups = "/api/v1/auth/groups"
+    erin = {
+        "username": "erin",
+        "password": secrets.token_urlsafe(24),
+        "name": "erin",
+        "groups": ["dfe-viewers"],
+    }
+    assert client.post("/api/v1/auth/accounts", json=erin, headers=admin_headers).is_success
+    assert client.post(groups, json={"name": "ops", "roles": []}, headers=admin_headers).is_success
+    joined = client.post(f"{groups}/ops/members", json={"username": "erin"}, headers=admin_headers)
+    assert joined.is_success, joined.text
+    app.state.group_sensitive_attributes.put("ops", {"key": "value"})
+    reject(app, monkeypatch)
+
+    status = None
+    with contextlib.suppress(OSError):
+        status = client.delete(f"{case['route']}/ops", headers=admin_headers).status_code
+
+    assert status is None or status >= 400
+    assert app.state.group_store.get("ops").members == members
+    assert "ops" in app.state.account_store.get("erin").groups
+    assert app.state.group_sensitive_attributes.get("ops") == {"key": "value"}
 
 
 # -- The protected-name floor (issue #505) --------------------

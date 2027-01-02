@@ -655,6 +655,8 @@ def _update_org(
             before, org = _write_org(registry, existing, tenant_ids, held, update_fields)
     except OrgChangedError as exc:
         raise _org_moved(name, told=f"{unwritten} {_DISABLE_AGAIN}") from exc
+    except KeyError as exc:  # another engine deleted it since the read above
+        raise ProblemError(404, f"Org '{name}' not found", code="not_found") from exc
     except (SecretsError, RecordNotChangedError, MarkNotStoredError) as exc:
         raise _stopped(exc, f"{unwritten} {_DISABLE_AGAIN}") from exc
     except ListenersNotStoredError as exc:
@@ -699,8 +701,8 @@ async def delete_org(
     rather than reading the rows the org left behind. A production+team posture
     routes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.
 
-    An API key, account or sign-in provider file, or a file of the org's admin or viewer
-    group, that does not load answers 503, changing nothing.
+    An API key, account, sign-in provider or pack record file, or a file of the org's
+    admin or viewer group, that does not load answers 503, changing nothing.
 
     Your org cannot be deleted, nor can an org another org's ingest credential binds or
     writes to, one owning a site another org's site forwards to, or one a fetched source
@@ -754,6 +756,8 @@ async def delete_org(
             await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
         except OrgRecordsLeftError as exc:
             left = exc  # The org is gone, so the apps still have to follow.
+        except KeyError as exc:  # another engine deleted it first
+            raise ProblemError(404, f"Org '{name}' not found", code="not_found") from exc
         except OrgBoundError as exc:
             raise _org_bound(exc, name, request, user, told=f"{_NOT_DELETED} ") from exc
         except (SecretsError, RecordNotChangedError) as exc:

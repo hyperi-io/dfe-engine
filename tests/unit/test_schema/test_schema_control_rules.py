@@ -304,8 +304,9 @@ def test_the_default_ttl_followers_are_the_tables_that_declare_none(monkeypatch)
     from dfe_engine.schema.schema_loader import SchemaLoader
     from dfe_engine.settings import load_settings
 
-    # A deployment's own schema tree may set days the shipped one doesn't.
+    # A deployment's own schema trees may set days the shipped one doesn't.
     monkeypatch.delenv("DFE_ENGINE_SCHEMAS_DIR", raising=False)
+    monkeypatch.delenv("DFE_ENGINE_SCHEMAS_OVERLAY_DIR", raising=False)
     root = core_schemas_root()
     declares_none, declares_days = set(), set()
     for obj in _manifest(root).by_kind(kind="table"):

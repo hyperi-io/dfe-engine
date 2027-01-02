@@ -29,6 +29,11 @@ from dfe_engine.orgs import credential_lock
 from dfe_engine.orgs.bound_records import OrgStores
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.role_groups import (
+    OrgRecordsLeftError,
+    drop_org_role_groups,
+    ensure_org_role_groups,
+)
 from dfe_engine.orgs.token_listeners import TokenListenerStore
 from tests.support.present import present
 from tests.unit.test_auth.factories import make_group_store
@@ -342,3 +347,17 @@ def test_a_listener_change_waits_for_the_one_writing_the_plain_list(tmp_path):
 
     assert waited
     assert store.get() == {"http", "grpc"}
+
+
+def test_a_rejected_delete_of_an_org_role_group_keeps_its_members(tmp_path):
+    groups = GroupStore(tmp_path / "groups")
+    ensure_org_role_groups(group_store=groups, org="acme")
+    groups.add_member("acme-admins", "kim")
+    marks = tmp_path / "groups" / ".deleting"
+    marks.mkdir(exist_ok=True)
+    (marks / "acme-admins").write_bytes(b"\xff")
+
+    with pytest.raises(OrgRecordsLeftError):
+        drop_org_role_groups(group_store=groups, org="acme")
+
+    assert present(groups.get("acme-admins")).members == ["kim"]

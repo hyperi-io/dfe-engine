@@ -15,6 +15,7 @@ the server's own ``system.row_policies`` and on what a pinned tenant user reads.
 """
 
 import hashlib
+import os
 import shutil
 import uuid
 from collections.abc import Sequence
@@ -408,8 +409,11 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
 def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client, tmp_path, monkeypatch):
     """A plain view that names no org reads through to tables that hold their own policy."""
     db = f"dfe_test_shipped_{uuid.uuid4().hex[:10]}"
-    # Away from the checkout, so the plan takes no settings from its .env.
+    # Neither the checkout's .env nor what conftest loaded from it may reach the plan.
     monkeypatch.chdir(tmp_path)
+    for name in [key for key in os.environ if key.startswith("DFE_ENGINE_")]:
+        if name not in ("DFE_ENGINE_ENV", "DFE_ENGINE_AUTH_ENABLED"):
+            monkeypatch.delenv(name)
     settings = load_settings().model_copy(deep=True)
     settings.clickhouse.data_database = db
     tier = ChTier(name="shipped", kind="analyst", grants=[f"SELECT ON {db}.*"])

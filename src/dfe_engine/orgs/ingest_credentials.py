@@ -26,6 +26,7 @@ token itself is never stored here: it lives in the secrets backend
 """
 
 import builtins
+import os
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable
@@ -291,13 +292,22 @@ class IngestCredentialRegistry:
         return self.scan()[0]
 
     def scan(self) -> tuple[builtins.list[IngestCredential], frozenset[str]]:
-        """Every credential whose file loads, sorted by id, and the ids of those that do not."""
+        """Every credential whose file loads, sorted by id, and the ids of those that do not.
+
+        Raises:
+            OSError: The directory cannot be listed.
+        """
         found, broken = [], set()
-        for path in sorted(self._dir.glob("*.yaml")):
+        # Not glob, which reads a directory that can't be listed as an empty one.
+        try:
+            files = sorted(f for f in os.listdir(self._dir) if f.endswith(".yaml"))
+        except FileNotFoundError:
+            files = []
+        for path in (self._dir / f for f in files):
             try:
                 found.append(self._read(path))
             except Exception as exc:  # a parse, a shape or a read failure all leave it unloadable
-                # Deleted since the glob, unless it is a link to nothing.
+                # Deleted since the listing, unless it is a link to nothing.
                 if isinstance(exc, FileNotFoundError) and not path.is_symlink():
                     continue
                 broken.add(path.stem)
@@ -336,8 +346,13 @@ class IngestCredentialRegistry:
     def _may_forward(self, credential: str, site: str) -> bool:
         """Whether the file of *credential*, which does not load, could forward to *site*."""
         try:
-            relay = yaml_load(self._dir / f"{credential}.yaml").get("relay")
-            return relay is not None and site in relay.get("forwards", [])
+            doc = yaml_load(self._dir / f"{credential}.yaml")
+            relay = doc.get("relay")
+            if relay is None:
+                # Cut short or misspelt unless it shows what an ordinary credential holds.
+                return not (doc.get("orgs") or doc.get("wec"))
+            forwards = relay.get("forwards")
+            return not forwards or site in forwards
         except Exception:  # a file with no such shape to look through leaves it open
             return True
 

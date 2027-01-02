@@ -356,7 +356,11 @@ def test_settings_that_cannot_be_reached_are_kept_as_last_read(tmp_path, lose):
 
     assert mode() is ScheduleMode.AUTO_LEVEL
     stored = read_settings(checkout)
-    assert (stored.mode, stored.error) == (ScheduleMode.AUTO_LEVEL, None)
+    assert stored.mode is ScheduleMode.AUTO_LEVEL
+    if lose is _refuse_the_read:
+        assert stored.error == "governance/settings/hunts.yaml can't be read: Is a directory"
+    else:
+        assert stored.error is None
 
 
 def test_a_switch_publishes_the_mode_the_leveller_acts_on(monkeypatch):

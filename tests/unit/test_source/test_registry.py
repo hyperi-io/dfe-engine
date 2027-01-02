@@ -234,21 +234,26 @@ class TestList:
             registry.close()
 
     @pytest.mark.parametrize(
-        "text",
+        ("text", "named"),
         [
-            "source: broken\nmatch: {field: a, value: b}\nversions: [1]\n",
-            "source: broken\ntransform: {}\nversions: 5\n",
+            ("source: broken\nmatch: {field: a, value: b}\nversions: [1]\n", "versions"),
+            ("source: broken\ntransform: {}\nversions: 5\n", "versions"),
+            (
+                "source: broken\nmatch: {field: a, value: b}\n"
+                "transform: {engine: elastic, conf: {since: 2026-01-01}}\n",
+                "conf",
+            ),
         ],
     )
     def test_a_wrongly_shaped_collection_stops_only_its_own_source(
-        self, registry: SourceRegistry, sources_dir, text: str
+        self, registry: SourceRegistry, sources_dir, text: str, named: str
     ):
         registry.save_source(_make_source("filebeat", match_value="filebeat"))
         (sources_dir / "broken.yaml").write_text(text, encoding="utf-8")
         registry._require_store()._refresh_all()
 
         assert [s.source for s in registry.get_all_sources()] == ["filebeat"]
-        with pytest.raises(SourceUnreadableError, match="'broken' can't be read"):
+        with pytest.raises(SourceUnreadableError, match=f"'broken' can't be read: .*{named}"):
             registry.get_source("broken")
 
     def test_a_file_that_declares_another_source_is_not_read_as_either(

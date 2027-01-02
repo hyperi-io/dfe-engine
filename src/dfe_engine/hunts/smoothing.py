@@ -33,7 +33,7 @@ from scalo.logger import logger
 from dfe_engine.clickhouse.attribution import DfeQueryTags
 from dfe_engine.clickhouse.query_log_archive import archive_table
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.hunt_spec import HuntSpec, unread_of
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import (
     ScheduleRow,
@@ -393,7 +393,7 @@ class PhaseSmoother:
             if s.hunt_id not in schedule
             or schedule[s.hunt_id].interval_seconds != s.interval_seconds
         ]
-        orphaned = [hunt_id for hunt_id in schedule if hunt_id not in specs]
+        orphaned = schedule.keys() - specs.keys() - unread_of(specs)
         if not stale and not orphaned:
             return dict(schedule)
         kept = {

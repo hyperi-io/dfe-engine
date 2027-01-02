@@ -905,7 +905,8 @@ def _clear_auto_disable(
 ) -> None:
     """Lift the runner's stop on a hunt when a direct save names ``enabled: true``.
 
-    An edit that omits ``enabled`` leaves the stop where it is, and so does a save
+    The clear is written whatever the table holds, since the runner may have a stop
+    it has not yet recorded. An edit that omits ``enabled`` leaves the stop where it is, and so does a save
     routed to a review branch, since nothing has changed on the branch the runner
     reads. The YAML is saved by now, so a failure is told to the caller as 503
     rather than answering 200 over a hunt that is still stopped.
@@ -917,9 +918,6 @@ def _clear_auto_disable(
         return
     try:
         client, db = _data_database_client(settings)
-        run = read_run_status(client, db, [name], int(time.time())).get(name)
-        if run is None or run.auto_disabled_at is None:
-            return
         clear_auto_disable(client, db, name)
     except Exception as exc:
         raise backend_failure(

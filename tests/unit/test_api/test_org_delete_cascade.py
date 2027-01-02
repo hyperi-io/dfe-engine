@@ -8,6 +8,7 @@
 
 import errno
 import threading
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -439,15 +440,35 @@ def _attribute(*, app: FastAPI, org: str) -> None:
 
 
 class TestSensitiveAttributes:
+    @pytest.mark.parametrize("cut", [False, True], ids=["whole", "cut_after_the_unlink"])
     def test_an_org_delete_takes_them(
-        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        two_orgs: None,
+        monkeypatch: pytest.MonkeyPatch,
+        cut: bool,
     ):
         for org in ("globex", "initech"):
             _attribute(app=app, org=org)
+        app.state.group_store.add_member("dfe-viewers", "globex-user")
+        remove = app.state.account_store.delete
 
-        assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
+        def remove_then_stop(username: str, **kwargs: Any) -> None:
+            remove(username, **kwargs)
+            raise OSError("interrupted")
 
-        assert _attributed(app=app, org="globex") == [False, False, False]
+        if cut:
+            monkeypatch.setattr(app.state.account_store, "delete", remove_then_stop)
+
+        resp = client.delete(f"{ORGS}/globex", headers=admin_headers)
+
+        assert (resp.status_code == 204) is not cut, resp.text
+        assert app.state.account_store.get("globex-user") is None
+        assert "globex-user" not in app.state.group_store.get("dfe-viewers").members
+        # The cut delete stops at the account, before the org's groups go.
+        assert _attributed(app=app, org="globex") == [cut, cut, False]
         assert _attributed(app=app, org="initech") == [True, True, True]
 
     def test_a_new_org_takes_none_left_under_its_name(
@@ -523,7 +544,7 @@ class TestSeedAfterADeadDelete:
         _attribute(app=app, org="acme")
         api_settings.orgs.seed_orgs = [SeedOrg(name="acme")]
         if disk == "still full":
-            monkeypatch.setattr(GroupStore, "update", _disk_full)
+            monkeypatch.setattr(GroupStore, "delete", _disk_full)
 
         _registries.clear()
         again = create_app_without_reauth(settings=api_settings)

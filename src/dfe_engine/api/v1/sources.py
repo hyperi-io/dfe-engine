@@ -129,6 +129,7 @@ from dfe_engine.governance.ch.bootstrap import ch_admin_client
 from dfe_engine.manifest import ManifestError
 from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
 from dfe_engine.schema.applier import SchemaApplyError, live_tables, table_exists
+from dfe_engine.schema.core_schema import landing_table_name
 from dfe_engine.schema.derived_registry import derived_reference_root
 from dfe_engine.schema.lock import SchemaLockBusyError, SchemaLockError, ddl_lease
 from dfe_engine.schema.plan import data_table_names
@@ -304,7 +305,7 @@ def _failure_code(exc: Exception) -> str:
     """
     if isinstance(exc, SourceBoundError):
         return "source_bound"
-    if isinstance(exc, _CONFLICTS):
+    if isinstance(exc, (*_CONFLICTS, SourceUnreadableError)):
         return "conflict"
     if isinstance(exc, SourceMatchConflictError):
         return "match_conflict"
@@ -2419,23 +2420,74 @@ def _settle_stranded(
     return cleared.removed, [topic.name for topic in cleared.held]
 
 
+def _run_now(work: Callable[[], None]) -> None:
+    work()
+
+
 def sweep_stranded_topics(
-    registry: Any, settings: Any, transforms: set[str] | None, *, actor: str
+    registry: Any,
+    settings: Any,
+    transforms: set[str] | None,
+    *,
+    actor: str,
+    in_turn: Callable[[Callable[[], None]], None] = _run_now,
 ) -> tuple[list[str], list[str]]:
     """Settle the stranded ``_load`` topic of every live source on the bus. Never raises.
 
     Only a source whose ``_load`` topic the engine ever created is looked up, so a
-    deployment that never dropped a transform makes no broker call here.
-    ``transforms`` is as :func:`_settle_stranded` takes it, and ``actor`` is who
-    each deletion is audited as.
+    deployment that never dropped a transform makes no broker call here. The
+    first lookup the broker doesn't answer ends the pass.
+    ``transforms`` is as :func:`_settle_stranded` takes it, ``actor`` is who
+    each deletion is audited as, and ``in_turn`` runs the settling of one source
+    where no source write can land during it.
 
     Returns:
         The topics removed and the ones still pending removal.
     """
-    from dfe_engine.kafka.topics import build_admin, stranded_source_topics, topics_managed
+    from dfe_engine.kafka.topics import (
+        build_admin,
+        stranded_source_topics,
+        topics_managed,
+        transformed_topic,
+    )
 
     removed: list[str] = []
     pending: list[str] = []
+
+    def settle(name: str, topics: list[str]) -> None:
+        # Read again, since a write may have landed after the broker was asked.
+        try:
+            source = registry.get_source(name)
+        except SourceNotFoundError, SourceUnreadableError:
+            return
+        if (
+            source.state != "active"
+            or not source.deployed_version
+            or source.transform
+            or not _rides_bus(source, settings, None)
+            or topics != [transformed_topic(source.landing_label())]
+            or _another_transform_writes(source, registry)
+        ):
+            return
+        gone, kept = _settle_stranded(
+            source,
+            topics,
+            transforms=transforms,
+            admin=admin,
+            settings=settings,
+            registry=registry,
+        )
+        if gone:
+            audit_resource_change(
+                actor,
+                "schema",
+                source.source,
+                "topics_removed",
+                details={"topics_removed": gone},
+            )
+        removed.extend(gone)
+        pending.extend(kept)
+
     try:
         if not topics_managed(settings):
             return removed, pending
@@ -2448,29 +2500,13 @@ def sweep_stranded_topics(
         ]
         admin = build_admin(settings=settings) if live else None
         for source in live:
-            found = stranded_source_topics(source, settings=settings, admin=admin) or []
+            found = stranded_source_topics(source, settings=settings, admin=admin)
+            if found is None:
+                break
             # Sources landing under one label share its topic, so it is settled once.
             topics = [topic for topic in found if topic not in removed + pending]
-            if not topics or _another_transform_writes(source, registry):
-                continue
-            gone, kept = _settle_stranded(
-                source,
-                topics,
-                transforms=transforms,
-                admin=admin,
-                settings=settings,
-                registry=registry,
-            )
-            if gone:
-                audit_resource_change(
-                    actor,
-                    "schema",
-                    source.source,
-                    "topics_removed",
-                    details={"topics_removed": gone},
-                )
-            removed += gone
-            pending += kept
+            if topics:
+                in_turn(functools.partial(settle, source.source, topics))
     except Exception as exc:  # the apps are reconciled whatever the broker answers
         logger.warning("stranded topics not settled", error=str(exc))
     return removed, pending
@@ -2916,7 +2952,8 @@ class SourceWork:
 
     Attributes:
         deploys: ``(source, version)`` for each version main records deployed.
-        deletes: Each source with a record here that main no longer carries.
+        deletes: Each source with a record here that main no longer carries, bar the
+            landing source.
         damaged: Each deploy record that can't be read, which the rest carry on without.
     """
 
@@ -2944,7 +2981,8 @@ def source_work(registry: Any, store: SourceDeploymentStore) -> SourceWork:
             work.deploys.append((source.source, source.deployed_version or ""))
     # Main always stores the core sources, so an empty listing is a main not read.
     if on_main:
-        work.deletes = sorted({*docs, *work.damaged} - on_main)
+        # The next start seeds the landing source again, so its records stay.
+        work.deletes = sorted({*docs, *work.damaged} - on_main - {landing_table_name()})
     return work
 
 
@@ -3010,9 +3048,12 @@ async def converge_merged_deploys(app: Any, *, deploys: bool = True) -> MergedDe
     never runs. The overlays are compiled from the merged sources, so they commit to main
     naming the review in a ``DFE-Follows-Review`` trailer, and no second review opens.
 
-    ``deploys`` False finishes the deletes alone, for an engine with no deploy repo.
+    ``deploys`` False finishes the deletes alone, for an engine with no deploy repo,
+    and does nothing once ``app.state.gitcrud`` is set.
     """
     outcome = MergedDeploysPass()
+    if not deploys and getattr(app.state, "gitcrud", None) is not None:
+        return outcome
     registry = get_source_registry_optional()
     if registry is None:
         return outcome
@@ -3429,23 +3470,37 @@ def _fence_source_table(
 
 
 def _record_refused_deploy(
-    store: SourceDeploymentStore, source: Source, version: str, ddl: str, reason: str
+    store: SourceDeploymentStore,
+    source: Source,
+    version: str,
+    ddl: str,
+    reason: str,
+    *,
+    unfenced: Collection[str] = (),
 ) -> None:
-    """Say on the deploy record of *version* why it was refused, keeping what was applied."""
-    held = store.load_deploy(source.source, version)
-    record = (
-        held.model_copy(update={"refused": reason})
-        if held is not None
-        else SchemaDeployResult(
-            source_name=source.source,
-            version=version,
-            dry_run=False,
-            applied=False,
-            create_table=ddl,
-            refused=reason,
+    """Say on the deploy record of *version* why it was refused, keeping what was applied.
+
+    A record that can't be written is logged, so the refusal is what the caller gets.
+    """
+    try:
+        if unfenced:
+            store.mark_views_unfenced(source, unfenced)
+        held = store.load_deploy(source.source, version)
+        record = (
+            held.model_copy(update={"refused": reason})
+            if held is not None
+            else SchemaDeployResult(
+                source_name=source.source,
+                version=version,
+                dry_run=False,
+                applied=False,
+                create_table=ddl,
+                refused=reason,
+            )
         )
-    )
-    store.save_deploy(record, source, deployed=False)
+        store.save_deploy(record, source, deployed=False)
+    except (OSError, *STORED_YAML_ERRORS) as exc:
+        logger.warning("refused deploy not recorded", source=source.source, error=str(exc))
 
 
 def _apply_source_schema(
@@ -3572,13 +3627,13 @@ def _apply_source_schema(
             try:
                 _fence_source_table(ch, db, source, views=planned.views, with_unfenced=True)
             except ProblemError as exc:
-                store.mark_views_unfenced(source, planned.views)
                 _record_refused_deploy(
                     store,
                     source,
                     version_id,
                     result.create_table_ddl,
                     exc.problem.detail or exc.problem.title,
+                    unfenced=planned.views,
                 )
                 raise
             # Under the DDL's lease: a view converge must not read the views as they were.
@@ -4194,27 +4249,29 @@ def _submit_bulk_deploys(
                 }
             )
             continue
-        if item.version is not None:
-            try:
-                source = registry.get_source(item.source)
-            except SourceNotFoundError:
-                failed.append(
-                    {
-                        "source": item.source,
-                        "code": "not_found",
-                        "error": f"Source '{item.source}' not found",
-                    }
-                )
-                continue
-            if item.version not in source.versions:
-                failed.append(
-                    {
-                        "source": item.source,
-                        "code": "not_found",
-                        "error": (f"Version '{item.version}' not found for source '{item.source}'"),
-                    }
-                )
-                continue
+        try:
+            source = registry.get_source(item.source)
+        except SourceNotFoundError:
+            failed.append(
+                {
+                    "source": item.source,
+                    "code": "not_found",
+                    "error": f"Source '{item.source}' not found",
+                }
+            )
+            continue
+        except SourceUnreadableError as exc:
+            failed.append({"source": item.source, "code": _failure_code(exc), "error": str(exc)})
+            continue
+        if item.version is not None and item.version not in source.versions:
+            failed.append(
+                {
+                    "source": item.source,
+                    "code": "not_found",
+                    "error": f"Version '{item.version}' not found for source '{item.source}'",
+                }
+            )
+            continue
 
         if refused := bound.get((item.source, item.version)):
             failed.append(_bound_failure(request, user, item.source, refused))

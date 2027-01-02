@@ -352,6 +352,36 @@ class TestLoadDeployedSources:
             [e["source"] for e in audit_events if e["event"] == NOT_LOADED],
         ) == (["fortinet"], ["cisco-asa"])
 
+    async def test_a_source_whose_record_is_repaired_arrives_on_the_next_attempt(
+        self, settings: DFESettings
+    ):
+        for name in ("cisco-asa", "fortinet"):
+            self._deploy(
+                columns=["_timestamp_load", "_json"],
+                deployed_version="1.0.0",
+                name=name,
+                settings=settings,
+            )
+        record = SourceDeploymentStore.from_settings(settings).deploys_dir / "cisco-asa.yaml"
+        whole = record.read_text(encoding="utf-8")
+        record.write_text("versions: [", encoding="utf-8")
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+        client = make_fake_hyperdx()
+        registration = make_engine_sources_registration(
+            client=client,
+            deployed_sources=functools.partial(
+                load_deployed_sources, registry=registry, settings=settings
+            ),
+        )
+
+        broken = await registration.attempt()
+        sent = {"cisco-asa", "fortinet"} & set(client.sources)
+        record.write_text(whole, encoding="utf-8")
+        repaired = await registration.attempt()
+
+        assert (broken, sent, repaired) == (False, {"fortinet"}, True)
+        assert "cisco-asa" in client.sources
+
     @pytest.mark.parametrize(
         "columns",
         [

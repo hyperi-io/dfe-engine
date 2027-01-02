@@ -813,8 +813,9 @@ class HuntScheduleState(ReviewFields):
     mode_error: str | None = Field(
         default=None,
         description=(
-            "Why the stored settings file was not used, which makes the mode simple until a "
-            "PUT rewrites it. Null when it reads cleanly or there is none"
+            "Why the stored settings file was not used. A file that can't be read keeps the mode "
+            "last read and any other fault makes it simple. A PUT rewrites the file. Null when "
+            "it reads cleanly or there is none"
         ),
     )
     pending_mode: ScheduleMode | None = Field(

@@ -70,12 +70,14 @@ from dfe_engine.clickhouse.clickhouse_manager import console_read
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import (
     ConcurrencyConflictError,
+    DeployRepoBusyError,
     GitCrud,
     ResourceExistsError,
     printable_name,
 )
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
 from dfe_engine.gitops.branch_history import BranchHeads
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.governance.ch.models import org_user_name
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.ingest.store import ORDER_SETTING, SETTINGS_CLASS
@@ -760,10 +762,18 @@ async def _make(
             registry=orgs,
             held=planned.orgs,
         )
-        result.warnings += [
-            f"Org '{gone}' was deleted while the pack was being written, so it is not on the pack"
-            for gone in await run_blocking(take_off)
-        ]
+        try:
+            result.warnings += [
+                f"Org '{gone}' was deleted while the pack was being written, "
+                "so it is not on the pack"
+                for gone in await run_blocking(take_off)
+            ]
+        except (DeployRepoBusyError, GitopsRemoteError) as exc:
+            logger.warning("a deleted org may still be on a pack", error=str(exc))
+            result.warnings.append(
+                "An org deleted while the pack was being written may still be named on it, "
+                "since it couldn't be taken off"
+            )
     refresh_pushed(request.app.state.settings, change.touched(HELMVARS_CLASS, Action.CREATE))
     # One pass does all that follows, so what an engine that stops leaves undone is found again.
     trigger = getattr(request.app.state, "merged_deploy_converge", None)

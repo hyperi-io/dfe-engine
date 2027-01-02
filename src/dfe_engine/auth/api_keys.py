@@ -174,7 +174,9 @@ class APIKeyStore:
         self._keys_dir = Path(keys_dir)
         self._keys_dir.mkdir(parents=True, exist_ok=True)
         folder = self._keys_dir.resolve()
-        self._lock = self._locks.setdefault(folder, CredentialLock(folder / ".lock"))
+        self._lock = self._locks.setdefault(
+            folder, CredentialLock(folder / ".lock", guards="the API keys")
+        )
 
     # ------------------------------------------------------------------
     # Public API

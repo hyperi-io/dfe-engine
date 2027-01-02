@@ -18,11 +18,13 @@ from dfe_engine.auth import accounts as accounts_module
 from dfe_engine.auth.accounts import (
     Account,
     AccountExistsError,
+    AccountFileError,
     AccountStore,
     LinkedIdentity,
     discard_created,
 )
 from dfe_engine.auth.identity_links import unlink_provider
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.yaml_utils import YAMLError
 from tests.support.present import present
 
@@ -55,6 +57,8 @@ class TestCreate:
         try:
             with pytest.raises(AccountExistsError):
                 store.create("alice", "Another-long-passphrase-2")
+            with pytest.raises(AccountFileError):
+                store.get("alice")
         finally:
             path.chmod(0o600)
         assert path.read_text() == before
@@ -69,6 +73,24 @@ class TestCreate:
         store.finish_delete("bob")
 
         assert cleared == []
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+    def test_a_delete_stays_marked_while_an_account_file_cannot_be_read(self, store, tmp_path):
+        cleared: list[str] = []
+        store.create("bob", "A-long-enough-passphrase-1")
+        broken = tmp_path / "accounts" / "broken.yaml"
+        broken.write_text("subject: bob\n")
+        broken.chmod(0o000)
+        store.clear_saved = lambda _scope, scope_id: cleared.append(scope_id)
+        try:
+            store.delete("bob")
+            with pytest.raises(SavedObjectsLeftError):
+                store.finish_delete("bob")
+        finally:
+            broken.chmod(0o600)
+
+        assert cleared == []
+        assert (tmp_path / "accounts" / ".deleting" / "bob").exists()
 
     def test_create_returns_account(self, store):
         account = store.create("alice", "password123")
@@ -891,6 +913,26 @@ class TestDeleteAndUnlinkTakeTheAccountLock:
 
         assert unlink_provider(provider="old", store=store) == ["kim"]
         assert present(store.get("kim")).identities == [added]
+
+    def test_an_unlink_ends_sessions_in_the_write_that_removes_the_sign_in(
+        self, tmp_path, monkeypatch
+    ):
+        store = AccountStore(tmp_path / "accounts")
+        store.create("kim", "Correct-Horse-Battery-9")
+        store.update("kim", identities=[LinkedIdentity(key="old-kim", provider="old", subject="1")])
+        generation = present(store.get("kim")).session_generation
+        written: list[Account] = []
+        real = AccountStore._write
+
+        def write(self, path, account):
+            written.append(account)
+            real(self, path, account)
+
+        monkeypatch.setattr(AccountStore, "_write", write)
+
+        unlink_provider(provider="old", store=store)
+
+        assert [(a.identities, a.session_generation) for a in written] == [([], generation + 1)]
 
 
 @pytest.mark.parametrize(

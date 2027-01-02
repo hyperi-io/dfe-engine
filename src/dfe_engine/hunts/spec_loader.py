@@ -312,6 +312,7 @@ def load_specs(
 
     Raises:
         CheckoutMovingError: The link moved during every load.
+        OSError: The hunts directory is there and can't be listed.
     """
     for _ in range(_MOST_LOADS):
         revision = _one_revision(hunt_dir, rules_dir)
@@ -339,12 +340,15 @@ def _load_revision(
     lookup_databases: Collection[str],
     columns_of: ColumnLookup | None,
 ) -> LoadedSpecs:
-    if not directory.is_dir():
+    try:
+        # Listed by hand, as glob reads a directory it can't list as an empty one.
+        paths = sorted(p for p in directory.iterdir() if p.name.endswith(".yaml"))
+    except FileNotFoundError, NotADirectoryError:
         logger.debug(f"hunt dir {directory} does not exist; no specs loaded")
         return LoadedSpecs()
 
     specs = LoadedSpecs()
-    for path in sorted(directory.glob("*.yaml")):
+    for path in paths:
         stem = path.stem
         try:
             validate_name(stem)
