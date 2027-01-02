@@ -48499,6 +48499,30 @@
             "type": "string",
             "title": "Rule Name"
           },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name",
+            "description": "The stored rule's title. Absent when the rule file is missing or unreadable"
+          },
+          "severity": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Severity",
+            "description": "The stored rule's severity. Absent when the rule file is missing or unreadable"
+          },
           "description": {
             "anyOf": [
               {
@@ -48583,7 +48607,7 @@
           "rule_name"
         ],
         "title": "HuntRuleEntry",
-        "description": "One rule a hunt runs, as the hunt YAML names it.\n\n``description`` is read from the stored rule when the detail is built. It is\nnot written back onto the hunt."
+        "description": "One rule a hunt runs, as the hunt YAML names it.\n\n``display_name``, ``severity`` and ``description`` are read from the stored rule\nwhen the detail is built. They are not written back onto the hunt."
       },
       "HuntRunQueued": {
         "properties": {
