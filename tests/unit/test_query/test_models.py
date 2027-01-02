@@ -5,7 +5,6 @@ import pytest
 from dfe_engine.query.models import (
     ExplainPlan,
     ExplainStep,
-    ExplainStepType,
     QueryMetadata,
     QueryOptions,
 )
@@ -170,11 +169,9 @@ class TestExplainStep:
     def test_basic_step(self):
         """Test creating basic explain step."""
         step = ExplainStep(
-            step_type=ExplainStepType.READ,
             description="ReadFromMergeTree (logs)",
         )
 
-        assert step.step_type == ExplainStepType.READ
         assert step.description == "ReadFromMergeTree (logs)"
         assert step.estimated_rows is None
         assert step.details is None
@@ -182,7 +179,6 @@ class TestExplainStep:
     def test_step_with_estimates(self):
         """Test step with row estimates."""
         step = ExplainStep(
-            step_type=ExplainStepType.FILTER,
             description="Filter (level = 'ERROR')",
             estimated_rows=1000,
             estimated_cost=0.5,
@@ -194,7 +190,6 @@ class TestExplainStep:
     def test_step_with_details(self):
         """Test step with additional details."""
         step = ExplainStep(
-            step_type=ExplainStepType.READ,
             description="ReadFromMergeTree",
             details={"table": "events", "parts": 42},
         )
@@ -202,24 +197,6 @@ class TestExplainStep:
         details = present(step.details)
         assert details["table"] == "events"
         assert details["parts"] == 42
-
-    def test_all_step_types(self):
-        """Test all step type enum values."""
-        step_types = [
-            ExplainStepType.READ,
-            ExplainStepType.FILTER,
-            ExplainStepType.AGGREGATE,
-            ExplainStepType.SORT,
-            ExplainStepType.JOIN,
-            ExplainStepType.PROJECTION,
-            ExplainStepType.LIMIT,
-            ExplainStepType.UNION,
-            ExplainStepType.UNKNOWN,
-        ]
-
-        for step_type in step_types:
-            step = ExplainStep(step_type=step_type, description="test")
-            assert step.step_type == step_type
 
 
 class TestExplainPlan:
@@ -229,14 +206,13 @@ class TestExplainPlan:
         """Test creating basic explain plan."""
         plan = ExplainPlan(
             steps=[
-                ExplainStep(step_type=ExplainStepType.READ, description="Read"),
-                ExplainStep(step_type=ExplainStepType.FILTER, description="Filter"),
+                ExplainStep(description="Read"),
+                ExplainStep(description="Filter"),
             ],
         )
 
         assert len(plan.steps) == 2
         assert plan.warnings == []
-        assert plan.raw_plan is None
 
     def test_plan_with_warnings(self):
         """Test plan with performance warnings."""
@@ -264,14 +240,12 @@ class TestExplainPlan:
         plan = ExplainPlan(
             steps=[
                 ExplainStep(
-                    step_type=ExplainStepType.READ,
                     description="ReadFromMergeTree",
                     estimated_rows=1000,
                 ),
             ],
             warnings=["Full scan"],
             total_estimated_cost=2.5,
-            raw_plan="EXPLAIN output...",
         )
 
         data = plan.model_dump(mode="json")
@@ -280,4 +254,3 @@ class TestExplainPlan:
         assert len(data["steps"]) == 1
         assert data["warnings"] == ["Full scan"]
         assert data["total_estimated_cost"] == 2.5
-        assert data["raw_plan"] == "EXPLAIN output..."

@@ -127,7 +127,9 @@ A role write grants what its caller holds and nothing more. Creating a role, or 
 
 `source:write` reaches every credential the fetcher can. A fetcher source names its credential as a reference (`env:`, `file:`, `vault:`), and the fetcher resolves it with its own privileges and sends it to the host the source names. So grant `source:write` (`data_analyst`, `ingest_admin`) only to people trusted with the fetcher's credentials. dfe-infra's [threat model](https://github.com/hyperi-io/dfe-infra/blob/main/docs/threat-model.md) records this as an accepted risk.
 
-A `scoped` role grants `...:read` patterns and `query:execute` and nothing else, as at system scope it passes every org-scope check. Anything else fails the roles file's load, and the roles API answers 422.
+`query:direct` is matched only by its own name or a bare `*`, never by `query:*`, so `admin` alone among the built-in roles holds it.
+
+A `scoped` role grants `...:read` patterns, `query:direct` and `query:execute` and nothing else, as at system scope it passes every org-scope check. Anything else fails the roles file's load, and the roles API answers 422.
 
 ## 2.2.1 Org administrators
 
@@ -146,7 +148,7 @@ The routes enforce more domains than this table lists (accounts, groups, API key
 | Domain | Actions |
 |---|---|
 | `hunt` | `read`, `write`, `delete`, `execute`, `*` |
-| `query` | `read`, `execute`, `write`, `*` |
+| `query` | `read`, `execute`, `write`, `direct`, `*` |
 | `source` | `read`, `write`, `delete`, `deploy`, `*` |
 | `fieldmap` | `read`, `write`, `delete`, `*` |
 | `alert` | `read`, `write`, `delete`, `*` |

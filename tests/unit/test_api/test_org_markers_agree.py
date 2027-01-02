@@ -14,6 +14,7 @@ same ids. A marker no org declares gets nothing on all three, and is refused
 where a read would otherwise follow.
 """
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -95,13 +96,8 @@ def _pins(app, api_settings) -> dict[str, str]:
         group_store=app.state.group_store,
         role_config=app.state.role_config,
     )
-    pins: dict[str, str] = {}
-    for stmt in client.executed:
-        if tenant_setting() not in stmt or not stmt.startswith("ALTER USER"):
-            continue
-        user = stmt.split(" ")[2].strip("`")
-        pins[user] = stmt.rsplit(" = ", 1)[1].removesuffix(" READONLY").strip("'")
-    return pins
+    pin = re.compile(rf"ALTER USER `([^`]+)` SETTINGS {tenant_setting()} = '([^']*)' READONLY")
+    return {found[1]: found[2] for stmt in client.executed if (found := pin.match(stmt))}
 
 
 def _sample(caller):

@@ -113,7 +113,7 @@ Simple pagination using `limit` and `offset`. Best for small datasets.
 The response has:
 
 - `has_more: true` when the page holds `limit` rows so the next page may be empty
-- `next_offset: 100` for next page
+- `next_offset: 100` for next page, or null for a view with its own `limit` parameter, which takes no offset
 
 ## Keyset paging
 

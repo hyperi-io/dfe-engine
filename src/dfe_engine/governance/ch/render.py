@@ -46,6 +46,18 @@ def _settings_kv(settings: dict[str, int]) -> str:
 # reconciler write the same constraints to the same profile.
 _profile_settings = Renderer.profile_settings
 
+# Held at the server's values, so no SETTINGS clause takes a statement out of the query log.
+_QUERY_LOG_HELD = ", ".join(
+    f"{name} CONST"
+    for name in (
+        "log_queries",
+        "log_queries_cut_to_length",
+        "log_queries_min_query_duration_ms",
+        "log_queries_min_type",
+        "log_queries_probability",
+    )
+)
+
 
 class FencedGrant(str):
     """A statement run only when every statement in ``after`` went through.
@@ -96,6 +108,19 @@ class ReplacingGrant(str):
         ]
 
 
+# Counted per client key a request names, else per user.
+_KEYED_BY_CLIENT = "client_key, user_name"
+
+
+def _quota(tier: ChTier, name: str, keyed_by: str, *, to: str) -> list[str]:
+    """Create the quota *name* with the tier's maxima, then re-assert all of it."""
+    body = (
+        f"{quote_identifier(name)} KEYED BY {keyed_by} FOR INTERVAL {tier.quota_interval()} "
+        f"MAX {_settings_kv(tier.quota_maxima())} TO {to}"
+    )
+    return [f"CREATE QUOTA IF NOT EXISTS {body}", f"ALTER QUOTA {body}"]
+
+
 def render_tier(tier: ChTier) -> list[str]:
     """DDL for a quota tier: role -> settings profile -> quota -> grants -> attach.
 
@@ -105,6 +130,9 @@ def render_tier(tier: ChTier) -> list[str]:
     role was not already present. The profile and quota in turn precede the
     ``ALTER ROLE`` that attaches them. Every statement is idempotent, and the
     grant replaces the role's privileges, so one dropped from the tier is revoked.
+
+    An analyst tier has two quotas with the same maxima. A user counts by its own name,
+    whatever client key it sends, unless it holds the tier's client key role.
     """
     role = quote_identifier(tier.role())
     stmts: list[str] = [f"CREATE ROLE IF NOT EXISTS {role}"]
@@ -117,13 +145,14 @@ def render_tier(tier: ChTier) -> list[str]:
         stmts.append(f"CREATE SETTINGS PROFILE IF NOT EXISTS {prof}")
         stmts.append(f"ALTER SETTINGS PROFILE {prof} SETTINGS {kv}")
 
-    if tier.quota:
-        qn = quote_identifier(tier.quota_name())
-        maxima = _settings_kv(tier.quota_maxima())
-        stmts.append(f"CREATE QUOTA IF NOT EXISTS {qn} TO {role}")
-        stmts.append(
-            f"ALTER QUOTA {qn} FOR INTERVAL {tier.quota_interval()} MAX {maxima} TO {role}"
-        )
+    if tier.has_client_key_quota():
+        # ClickHouse holds a user to one quota, so a holder of the client key role is on that one alone.
+        keyed = quote_identifier(tier.client_key_role())
+        stmts.append(f"CREATE ROLE IF NOT EXISTS {keyed}")
+        stmts += _quota(tier, tier.client_key_quota_name(), _KEYED_BY_CLIENT, to=keyed)
+        stmts += _quota(tier, tier.quota_name(), "user_name", to=f"{role} EXCEPT {keyed}")
+    elif tier.quota:
+        stmts += _quota(tier, tier.quota_name(), _KEYED_BY_CLIENT, to=role)
 
     stmts.append(ReplacingGrant(role, list(tier.grants)))
     if tier.settings:
@@ -374,7 +403,7 @@ def render_pinned_user(
     the tier alone.
 
     Two ALTERs re-run every reconcile, because ``CREATE USER IF NOT EXISTS``
-    never touches an existing user: the pin ALTER tracks org_ids changes, and
+    never touches an existing user: the settings ALTER tracks org_ids changes, and
     the IDENTIFIED ALTER re-asserts the password. The served secret
     (``ch/orgs/<org>`` for the pinned org user) is the single source of truth,
     so a user that was created in a different epoch than its stored secret keeps
@@ -404,10 +433,14 @@ def render_pinned_user(
     if pin:
         value = f"{quote_literal(pin)} READONLY"
         settings = ", ".join(f"{name} = {value}" for name in pin_names or [tenant_setting()])
-        pinned = f"ALTER USER {qu} SETTINGS {settings}"
+        pinned = f"ALTER USER {qu} SETTINGS {settings}, {_QUERY_LOG_HELD}"
         stmts.append(pinned)
         after = [*after, pinned]
-    stmts.append(FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after))
+    grant = FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after)
+    stmts.append(grant)
+    if not pin:
+        # It lifts a former pin, so it waits until the grant has taken the tenant role away.
+        stmts.append(FencedGrant(f"ALTER USER {qu} SETTINGS {_QUERY_LOG_HELD}", after=[grant]))
     return stmts
 
 

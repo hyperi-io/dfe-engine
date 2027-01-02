@@ -211,6 +211,45 @@ def audit_permission_denied(
     )
 
 
+def audit_direct_sql(
+    user_id: str,
+    *,
+    group: str,
+    org: str,
+    clickhouse_user: str,
+    query_id: str,
+    duration_ms: int,
+    row_count: int,
+    outcome: str,
+    clickhouse_code: int | None,
+) -> None:
+    """Emit an audit event for SQL a caller ran as its group's ClickHouse user.
+
+    Args:
+        user_id: Authenticated identity that sent the SQL.
+        group: The group whose ClickHouse user ran it.
+        org: The org that user reads, or ``""`` for the whole platform.
+        clickhouse_user: The ClickHouse user that ran it.
+        query_id: The id ClickHouse logs the statement and its text under.
+        duration_ms: How long the caller waited.
+        row_count: Rows returned.
+        outcome: ``ok``, the code of the problem answered, or ``cancelled`` for a caller that left.
+        clickhouse_code: ClickHouse's error code where it stopped the statement.
+    """
+    logger.info(
+        "query.direct_sql",
+        user_id=user_id,
+        group=group,
+        org=org,
+        clickhouse_user=clickhouse_user,
+        query_id=query_id,
+        duration_ms=duration_ms,
+        row_count=row_count,
+        outcome=outcome,
+        clickhouse_code=clickhouse_code,
+    )
+
+
 def audit_account_change(
     admin_id: str,
     target_user: str,

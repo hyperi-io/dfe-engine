@@ -8,7 +8,167 @@
 
 """Case tables for the group CRUD REST endpoint tests."""
 
-from typing import TypedDict
+from typing import Any, TypedDict
+
+GROUPS = "/api/v1/auth/groups"
+
+
+class TierAndOrgsCase(TypedDict):
+    id: str
+    ch_tier: str
+    org_ids: list[str]
+    roles: list[str]
+
+
+TIER_AND_ORGS_CASES: list[TierAndOrgsCase] = [
+    {
+        "id": "a_read_only_tier_on_a_direct_sql_group",
+        "ch_tier": "analyst_tier_3",
+        "org_ids": [],
+        "roles": ["admin"],
+    },
+    {
+        "id": "a_hunt_tier_on_a_group_without_direct_sql",
+        "ch_tier": "hunt_tier_1",
+        "org_ids": [],
+        "roles": ["data_analyst"],
+    },
+    {"id": "an_org_by_name", "ch_tier": "", "org_ids": ["acme"], "roles": ["org_viewer"]},
+    {"id": "an_org_by_tenant_id", "ch_tier": "", "org_ids": ["acme-au"], "roles": ["org_viewer"]},
+]
+
+
+class BadTierOrOrgsCase(TypedDict):
+    """A write to sql-team, created by the request where *stored* is None."""
+
+    id: str
+    body: dict[str, Any]
+    expected_code: str
+    expected_field: str
+    stored: dict[str, Any] | None
+
+
+BAD_TIER_OR_ORGS_CASES: list[BadTierOrOrgsCase] = [
+    {
+        "id": "create_with_an_unknown_tier",
+        "body": {"ch_tier": "analyst_tier_99", "roles": []},
+        "expected_code": "invalid_ch_tier",
+        "expected_field": "ch_tier",
+        "stored": None,
+    },
+    {
+        "id": "update_to_an_unknown_tier",
+        "body": {"ch_tier": "analyst_tier_99"},
+        "expected_code": "invalid_ch_tier",
+        "expected_field": "ch_tier",
+        "stored": {"roles": []},
+    },
+    {
+        "id": "create_a_direct_sql_group_with_a_hunt_tier",
+        "body": {"ch_tier": "hunt_tier_1", "roles": ["admin"]},
+        "expected_code": "invalid_ch_tier",
+        "expected_field": "ch_tier",
+        "stored": None,
+    },
+    {
+        "id": "update_a_direct_sql_group_to_a_hunt_tier",
+        "body": {"ch_tier": "hunt_tier_1"},
+        "expected_code": "invalid_ch_tier",
+        "expected_field": "ch_tier",
+        "stored": {"roles": ["admin"]},
+    },
+    {
+        "id": "give_a_hunt_tier_group_a_direct_sql_role",
+        "body": {"roles": ["admin"]},
+        "expected_code": "invalid_ch_tier",
+        "expected_field": "ch_tier",
+        "stored": {"ch_tier": "hunt_tier_1", "roles": ["data_viewer"]},
+    },
+    {
+        "id": "create_naming_an_unknown_org",
+        "body": {"org_ids": ["globex"], "roles": []},
+        "expected_code": "unknown_org",
+        "expected_field": "org_ids",
+        "stored": None,
+    },
+    {
+        "id": "update_adding_an_unknown_org_beside_a_known_one",
+        "body": {"org_ids": ["acme", "globex"]},
+        "expected_code": "unknown_org",
+        "expected_field": "org_ids",
+        "stored": {"org_ids": ["acme"], "roles": []},
+    },
+]
+
+
+class TierAndOrgsWithoutSystemWriteCase(TypedDict):
+    """A request by operator, whose infra_admin holds group:write and not system:write.
+
+    plain holds neither field. sql-team holds analyst_tier_3, acme and globex, which is no registered org.
+    """
+
+    id: str
+    body: dict[str, Any]
+    expected_status: int
+    method: str
+    route: str
+
+
+TIER_AND_ORGS_WITHOUT_SYSTEM_WRITE_CASES: list[TierAndOrgsWithoutSystemWriteCase] = [
+    {
+        "id": "create_with_a_tier",
+        "body": {"ch_tier": "analyst_tier_3", "name": "new-team", "roles": []},
+        "expected_status": 403,
+        "method": "POST",
+        "route": GROUPS,
+    },
+    {
+        "id": "create_naming_an_org",
+        "body": {"name": "new-team", "org_ids": ["acme"], "roles": []},
+        "expected_status": 403,
+        "method": "POST",
+        "route": GROUPS,
+    },
+    {
+        "id": "set_a_tier",
+        "body": {"ch_tier": "analyst_tier_3"},
+        "expected_status": 403,
+        "method": "PUT",
+        "route": f"{GROUPS}/plain",
+    },
+    {
+        "id": "set_an_org",
+        "body": {"org_ids": ["acme"]},
+        "expected_status": 403,
+        "method": "PUT",
+        "route": f"{GROUPS}/plain",
+    },
+    {
+        "id": "clear_the_tier",
+        "body": {"ch_tier": ""},
+        "expected_status": 403,
+        "method": "PUT",
+        "route": f"{GROUPS}/sql-team",
+    },
+    {
+        "id": "clear_the_orgs",
+        "body": {"org_ids": []},
+        "expected_status": 403,
+        "method": "PUT",
+        "route": f"{GROUPS}/sql-team",
+    },
+    {
+        "id": "resend_both_unchanged",
+        "body": {
+            "ch_tier": "analyst_tier_3",
+            "description": "SQL",
+            "org_ids": ["globex", "acme"],
+        },
+        "expected_status": 200,
+        "method": "PUT",
+        "route": f"{GROUPS}/sql-team",
+    },
+]
 
 
 class KnownSourceProviderCase(TypedDict):

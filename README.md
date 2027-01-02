@@ -62,6 +62,7 @@ The image ships the dfe-schemas trees at `/app/schemas-seed` and copies them int
 - [docs/data-plane/](docs/data-plane/README.md): sources, schemas, DDL, the query API and hunts.
 - [docs/deployment/](docs/deployment/README.md): the chart, the image and the deployment contract.
 - [docs/reference/api-route-map.md](docs/reference/api-route-map.md): where each API operation moves in the resource hierarchy.
+- [docs/reference/mcp.md](docs/reference/mcp.md): the read-only MCP server for AI clients, and how to connect one.
 
 The suite's published docs are at <https://dfe.docs.hyperi.io>, this repository's pages at <https://dfe.docs.hyperi.io/dfe-engine/>, and [dfe-infra](https://github.com/hyperi-io/dfe-infra) deploys the whole suite.
 

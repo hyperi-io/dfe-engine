@@ -76,7 +76,7 @@ def register_adapter(name: str):
 
 
 def get_adapter(datasource: str) -> DatasourceAdapter:
-    """Get adapter instance for datasource URI (e.g. 'clickhouse:default')."""
+    """Get adapter instance for datasource URI (e.g. 's3:my-bucket')."""
     scheme, _, target = datasource.partition(":")
     target = target or "default"
 
@@ -94,6 +94,5 @@ def list_adapters() -> list[str]:
 
 # Import adapters to trigger registration
 from dfe_engine.query.datasources import (
-    clickhouse,  # noqa: F401
     storage,  # noqa: F401
 )

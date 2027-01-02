@@ -163,6 +163,8 @@ A changed value is the one checked, so an edit to other fields of a group with a
 
 ## Account and group writes
 
+A group that names `org_ids`, sets `ch_tier` or holds a role granting `query:direct` decides what its ClickHouse user reads. Only a caller with `system:write` at system scope or a member of that group can give it to an account, an API key or an IdP link, add `query:direct` to one of its roles, or add a role to it. Anyone else gets `403`.
+
 An account write is checked against the groups the account holds before and after it. An IdP-owned account's group list is its assertion as well, so a name in that list that is another group's `source_id` is checked as that group as well.
 
 A group write, through the groups API or SCIM, changes the group's member list and nothing else. It updates a local account's `groups` list to match but never an IdP-owned account's (one with `source_provider` set): that list is what the IdP asserts, so a group name written there would be read as an assertion. The member still holds the group through the member list, which SCIM `/Users` reports.

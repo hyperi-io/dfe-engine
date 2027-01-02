@@ -33,6 +33,7 @@ from scalo.api import (
     DryRun,
     ListParams,
     ListQuery,
+    McpHints,
     Page,
     ProblemError,
     decode_page_token,
@@ -40,6 +41,7 @@ from scalo.api import (
     filter_by_search,
     list_query,
     paginate,
+    scalo_extra,
     sort_by_order,
 )
 from scalo.logger import logger
@@ -1129,6 +1131,7 @@ HuntsList = Annotated[
 
 @router.get(
     "",
+    openapi_extra=scalo_extra(mcp=McpHints()),
     response_model=Page[HuntSummary],
     dependencies=[Depends(require_platform_action(scopes_dict["hunt_read"]))],
 )
@@ -1144,14 +1147,13 @@ def list_hunts(
         description="Only the hunts whose rules include this rule, by its exact name",
     ),
 ) -> Page[HuntSummary]:
-    """List persisted hunt configurations, each with its run state, paginated.
+    """List the hunts: the scheduled detections, each with its rules and how it last ran.
 
-    Run state comes from ONE ClickHouse read across every listed hunt: the watermark
-    (last run), the lease (running now), hunt_state (too aggressive) and hunt_run
-    (rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is
-    derived, not stored. A hunt naming a rule with no stored rule file carries
-    ``missing_rules``, and an ``error`` where the runner can't fire it without the rule.
-    One whose file doesn't read is listed by its name, with an ``error``.
+    Each says when it last ran and is next due, whether it's running now, how many
+    rows its last run wrote, and the ``error`` if its newest run failed. A hunt naming
+    a rule with no stored rule file carries ``missing_rules``, and an ``error`` where it
+    can't run without the rule. One whose file doesn't read is listed by its name,
+    with an ``error``.
     """
     raw = registry.list_hunts()
     if rule is not None:
@@ -1311,6 +1313,7 @@ def executions_page[T: HuntExecution](
 
 @router.get(
     "/{name}/executions",
+    openapi_extra=scalo_extra(mcp=McpHints()),
     response_model=Page[HuntExecution],
     dependencies=[Depends(require_platform_action(scopes_dict["hunt_read"]))],
 )
@@ -1322,15 +1325,14 @@ def list_hunt_executions(
     user: CurrentUser,
     request: Request,
 ) -> Page[HuntExecution]:
-    """List one hunt's finished fires, newest first.
+    """List one hunt's finished runs, newest first, with how much each detected.
 
-    Each item is one fire, named ``{hunt}:{fire}``: how many rows it wrote, the error
-    when it failed, how long it took, and the alert-volume estimate over its cost
-    window. The rows
-    themselves are not returned. A run-now that is still queued is not a fire yet,
-    and a one-off rule run is not a hunt fire, so neither appears here.
+    Each item is one run: how many detection rows it wrote, its alert, the error if
+    it failed, how long it took and an estimate of its alert volume. The rows
+    themselves are in the hunt's ``target_table``. A run that's still queued and a
+    one-off rule run aren't listed.
 
-    503 is reserved for ClickHouse actually being unreachable.
+    503 means ClickHouse can't be reached.
     """
     try:
         registry.get(name)
@@ -1348,6 +1350,7 @@ def list_hunt_executions(
 
 @router.get(
     "/{name}",
+    openapi_extra=scalo_extra(mcp=McpHints()),
     response_model=HuntDetailResponse,
     dependencies=[Depends(require_platform_action(scopes_dict["hunt_read"]))],
 )
@@ -1358,12 +1361,12 @@ def get_hunt(
     rules: OptionalRuleReg,
     settings: Settings,
 ) -> HuntDetailResponse:
-    """Get full hunt configuration by file name, with the runner's stop on it if any.
+    """Get one hunt: its schedule, source and target tables, customers and rules.
 
-    Each rule item carries the stored rule's description. A hunt naming a rule with
-    no stored rule file carries ``missing_rules``, and an ``error`` where the runner can't
-    fire it without the rule. That item's description is absent. Any other ``error`` is why the hunt's newest fire failed.
-    ``missed_rules`` are those the last completed fire ran without.
+    Each rule carries its title, severity and description, which are blank for a rule
+    with no stored rule file. ``missing_rules`` names those rules, and ``missed_rules``
+    those the last completed run went without. ``error`` says why the hunt can't run or
+    why its newest run failed, and ``auto_disabled_reason`` why it was stopped.
     """
     try:
         config = registry.get(name)

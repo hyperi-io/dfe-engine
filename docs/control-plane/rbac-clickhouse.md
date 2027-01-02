@@ -8,6 +8,8 @@ How the engine fences each ClickHouse identity: a tier for limits and a tenant f
 
 Each RBAC group that gets a ClickHouse user binds to one, holding a tier role. An org-tied user also holds the tenant role and a pinned tenant setting. A platform group's user holds the tier alone and reads every org. A group that claims no org and holds no platform role gets no user.
 
+The tier is the group's `ch_tier`, set through the groups API with `system:write`, and `analyst_tier_2` where empty. [Direct SQL](../data-plane/query-api.md#direct-sql) runs as this user.
+
 ```mermaid
 ---
 config:
@@ -93,7 +95,7 @@ flowchart LR
 
 *Figure 1. L4 Detail -- ClickHouse identity.* Up: [L3 Components -- API server](../api-server.md).
 
-A group binding ties an RBAC group's ClickHouse user to one tier and at most one org. A tier is grants, a settings profile and a quota (`dfe_<tier>_role`, `_profile`, `_quota`). The tenant axis is one shared role plus a restrictive row policy on each `_org_id` table, reading the caller's `SQL_current_tenant_id`, which an org-tied user holds read-only, so a `SETTINGS` override in a query is rejected.
+A group binding ties an RBAC group's ClickHouse user to one tier and at most one org. A tier is grants, a settings profile and a quota (`dfe_<tier>_role`, `_profile`, `_quota`). An analyst tier's quota counts an organisation's user by its name. A group's user also holds `dfe_<tier>_client_key_role`, which moves it to `dfe_<tier>_client_key_quota`: the same limits, counted for each person who runs [direct SQL](../data-plane/query-api.md#direct-sql) through the group. The tenant axis is one shared role plus a restrictive row policy on each `_org_id` table, reading the caller's `SQL_current_tenant_id`, which an org-tied user holds read-only, so a `SETTINGS` override in a query is rejected.
 
 The catalogue of tiers and service roles is data in dfe-schemas (`roles/clickhouse.yaml`), read from `DFE_ENGINE_SCHEMAS_DIR` when it holds a whole tree, as the schema phase reads it. `ChRbacReconciler` renders it into idempotent DDL and runs it. The deploy repo's `ch_tiers` and `ch_service_roles` classes store and version documents, and no reconcile reads them. The hunt runner connects as the `dfe_hunt_runner` service role, with grants and no quota (`src/dfe_engine/hunts/connect.py`), and the catalogue's `hunt_tier_*` tiers set per-query memory and time limits and an hourly quota for a group bound to one.
 
@@ -229,7 +231,7 @@ The platform reader holds no tenant role and reads every org. A pinned user hold
 
 `authorize()` holds the same roles to those orgs. A system grant of a scoped role or `org_viewer` answers yes at an org's scope, or at a group that org owns, only when its group names the org by name or tenant id. It answers no at any other org, at a system-wide group and at another user's scope. Its system-scope check still passes, because the handler holds what it reads there to those orgs.
 
-These routes take a platform role instead, since no handler holds their rows to an org: API keys, SCIM, the account list, get, git-status and attribute reads, the group attribute reads, the alert destination reads, and the hunt list and get. A built-in `org_viewer` keeps the reads its role grants.
+These routes take a platform role instead, since no handler holds their rows to an org: API keys, SCIM, the account git-status and attribute reads, the group attribute reads, the alert destination reads, the hunt list, get and executions, and the query cost leaderboard. A built-in `org_viewer` keeps the reads its role grants.
 
 Group bindings (`src/dfe_engine/governance/ch/bindings.py`) follow the same rule. An org-scoped group binds to its org's pinned user whatever roles it holds. A system group holding a platform role reads unrestricted, and an `admin` or `infra_admin` group reads the otel database as well.
 

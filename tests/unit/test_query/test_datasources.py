@@ -17,29 +17,17 @@ from dfe_engine.query.datasources.clickhouse import (
     RestrictedReaderUnavailableError,
     restricted_password,
 )
-from dfe_engine.query.models import ExplainPlan, ExplainStepType
+from dfe_engine.query.models import ExplainPlan
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import DFESettings, SecretsSettings
 from tests.support.tls import handshake, mint_pki
 
 
 class TestAdapterRegistry:
-    def test_list_adapters(self):
-        adapters = list_adapters()
-        assert "clickhouse" in adapters
-        assert isinstance(adapters, list)
-
-    def test_get_adapter_clickhouse(self):
-        adapter = get_adapter("clickhouse:default")
-        assert isinstance(adapter, ClickHouseAdapter)
-
-    def test_get_adapter_with_target(self):
-        adapter = get_adapter("clickhouse:analytics")
-        assert adapter.target == "analytics"
-
-    def test_get_adapter_unknown(self):
+    @pytest.mark.parametrize("scheme", ["unknown", "clickhouse"])
+    def test_get_adapter_unknown(self, scheme):
         with pytest.raises(ValueError, match="Unknown datasource scheme"):
-            get_adapter("unknown:target")
+            get_adapter(f"{scheme}:target")
 
     def test_register_adapter_decorator(self):
         @register_adapter("test_custom")
@@ -59,88 +47,6 @@ class TestAdapterRegistry:
 
 
 class TestClickHouseAdapter:
-    @pytest.fixture
-    def mock_manager(self):
-        manager = MagicMock()
-        client = MagicMock()
-        # query() returns a result with column_names and result_rows
-        query_result = MagicMock()
-        query_result.column_names = ["id", "name"]
-        query_result.result_rows = [(1, "a"), (2, "b"), (3, "c")]
-        client.query.return_value = query_result
-        manager.get_clickhouse_client.return_value = client
-        return manager
-
-    @pytest.fixture
-    def adapter_with_mock(self, mock_manager):
-        adapter = ClickHouseAdapter("default")
-        adapter._manager = mock_manager
-        return adapter
-
-    def test_execute(self, adapter_with_mock):
-        rows, columns = adapter_with_mock.execute("SELECT * FROM logs")
-        assert len(rows) == 3
-        assert columns == ["id", "name"]
-        assert rows[0] == {"id": 1, "name": "a"}
-
-    def test_execute_with_params(self, adapter_with_mock, mock_manager):
-        adapter_with_mock.execute(
-            "SELECT * FROM logs WHERE id = {id:Int}",
-            params={"id": 1},
-        )
-        client = mock_manager.get_clickhouse_client()
-        call_kwargs = client.query.call_args[1]
-        assert call_kwargs["parameters"] == {"id": 1}
-
-    def test_execute_with_timeout(self, adapter_with_mock, mock_manager):
-        adapter_with_mock.execute("SELECT 1", timeout_seconds=120)
-        client = mock_manager.get_clickhouse_client()
-        call_kwargs = client.query.call_args[1]
-        assert call_kwargs["settings"]["max_execution_time"] == 120
-
-    def test_explain(self, adapter_with_mock, mock_manager):
-        # Set up explain-specific mock response
-        client = mock_manager.get_clickhouse_client()
-        client.query.return_value = MagicMock(
-            result_rows=[("Expression",), ("  ReadFromMergeTree (logs)",), ("    Filter",)]
-        )
-        plan = adapter_with_mock.explain("SELECT * FROM logs")
-        assert isinstance(plan, ExplainPlan)
-        assert len(plan.steps) > 0
-        assert plan.raw_plan is not None
-
-    def test_explain_sends_readonly_on_every_query(self, adapter_with_mock, mock_manager):
-        client = mock_manager.get_clickhouse_client()
-        client.query.side_effect = [
-            Exception("EXPLAIN PLAN refused"),
-            MagicMock(result_rows=[("Expression",)]),
-            MagicMock(column_names=["rows"], result_rows=[]),
-        ]
-        adapter_with_mock.explain("SELECT * FROM url('http://example.invalid/x', 'CSV')")
-        sent = [
-            (call.args[0].split()[:2], call.kwargs.get("settings"))
-            for call in client.query.call_args_list
-        ]
-        assert sent == [
-            (["EXPLAIN", "PLAN"], {"readonly": 1}),
-            (["EXPLAIN", "SELECT"], {"readonly": 1}),
-            (["EXPLAIN", "ESTIMATE"], {"readonly": 1}),
-        ]
-
-    def test_healthcheck_success(self, mock_manager):
-        client = mock_manager.get_clickhouse_client()
-        client.query.return_value = MagicMock(result_rows=[(1,)])
-        adapter = ClickHouseAdapter("default")
-        adapter._manager = mock_manager
-        assert adapter.healthcheck() is True
-
-    def test_healthcheck_failure(self, mock_manager):
-        client = mock_manager.get_clickhouse_client()
-        client.query.side_effect = Exception("Connection refused")
-        adapter = ClickHouseAdapter("default")
-        adapter._manager = mock_manager
-        assert adapter.healthcheck() is False
-
     def test_close_releases_only_what_the_adapter_opened(self):
         # spec= refuses any method ClickHouseManager does not have.
         shared = MagicMock(spec=ClickHouseManager)
@@ -248,47 +154,6 @@ class TestRestrictedReaderPassword:
             with pytest.raises(RestrictedReaderUnavailableError, match="dfe_query_reader"):
                 ClickHouseAdapter("default").get_restricted_client(self._settings(tmp_path))
         get_client.assert_not_called()
-
-
-class TestClickHouseAdapterExplainParsing:
-    def test_classify_step_read(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        assert adapter._classify_step("ReadFromMergeTree") == ExplainStepType.READ
-
-    def test_classify_step_filter(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        assert adapter._classify_step("Filter (x > 10)") == ExplainStepType.FILTER
-
-    def test_classify_step_aggregate(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        assert adapter._classify_step("Aggregating") == ExplainStepType.AGGREGATE
-
-    def test_classify_step_sort(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        assert adapter._classify_step("Sorting") == ExplainStepType.SORT
-
-    def test_classify_step_unknown(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        assert adapter._classify_step("SomethingElse") == ExplainStepType.UNKNOWN
-
-    def test_extract_details_table(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        details = adapter._extract_details("ReadFromMergeTree(events)")
-        assert details is not None
-        assert details["table"] == "events"
-
-    def test_extract_details_none(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        details = adapter._extract_details("Expression")
-        assert details is None
-
-    def test_parse_explain_plan(self):
-        adapter = ClickHouseAdapter.__new__(ClickHouseAdapter)
-        raw_plan = (
-            "Expression\n  ReadFromMergeTree (logs)\n    Filter (level = 'ERROR')\n    Limit 100"
-        )
-        steps = adapter._parse_explain_plan(raw_plan)
-        assert len(steps) == 4
 
 
 class TestAdapterConfig:

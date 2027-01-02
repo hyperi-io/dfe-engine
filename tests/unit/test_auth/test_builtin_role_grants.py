@@ -76,6 +76,14 @@ def test_every_documented_route_action_is_a_scope_constant():
     assert sorted(set(API_ENFORCED_ACTIONS) - set(scopes_dict.values())) == []
 
 
+def test_a_role_that_runs_query_views_also_lists_them():
+    config = RoleConfig.load_builtin()
+    runs = {name for name in config.roles if config.has_permission(name, "query:execute")}
+
+    assert {"admin", "data_viewer", "org_admin", "org_viewer"} <= runs
+    assert {name for name in runs if not config.has_permission(name, "query:read")} == set()
+
+
 @pytest.mark.parametrize("scope", ["transform_compile", "transform_test"])
 def test_data_analyst_compiles_and_tests_transforms(scope):
     auth = AuthContext(user_id="analyst", roles=["data_analyst"])

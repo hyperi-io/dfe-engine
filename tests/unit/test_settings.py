@@ -11,6 +11,7 @@ from dfe_engine.settings import (
     APISettings,
     AuthSettings,
     DFESettings,
+    DirectSqlSettings,
     HuntsSettings,
     WecSettings,
     load_settings,
@@ -564,6 +565,11 @@ class TestEnvOverrides:
         monkeypatch.setenv("DFE_ENGINE_API_DOCS_ENABLED", value)
         assert load_settings().api.docs_enabled is expected
 
+    @pytest.mark.parametrize(("value", "expected"), [("true", True), ("false", False)])
+    def test_mcp_enabled_override(self, monkeypatch, value, expected):
+        monkeypatch.setenv("DFE_ENGINE_MCP_ENABLED", value)
+        assert load_settings().mcp.enabled is expected
+
     def test_api_docs_enabled_is_unset_by_default(self):
         assert load_settings().api.docs_enabled is None
 
@@ -945,6 +951,21 @@ class TestEnvOverrides:
                 "1048576",
                 1_048_576,
             ),
+            (
+                "query_views.direct_sql.enabled",
+                "QUERY_VIEWS_DIRECT_SQL_ENABLED",
+                False,
+                "true",
+                True,
+            ),
+            (
+                "query_views.direct_sql.max_result_bytes",
+                "QUERY_VIEWS_DIRECT_SQL_MAX_RESULT_BYTES",
+                16_777_216,
+                "1048576",
+                1_048_576,
+            ),
+            ("mcp.max_answer_bytes", "MCP_MAX_ANSWER_BYTES", 1_048_576, "4096", 4096),
             ("orgs.available_ids_limit", "ORGS_AVAILABLE_IDS_LIMIT", 200, "50", 50),
             (
                 "orgs.available_ids_timeout_seconds",
@@ -1807,3 +1828,8 @@ class TestEverySettingIsRead:
 def test_a_credential_lock_timeout_no_lock_can_wait_is_refused() -> None:
     with pytest.raises(ValueError, match="credential_lock_timeout_seconds"):
         DFESettings(orgs={"credential_lock_timeout_seconds": 10**12})
+
+
+def test_a_direct_sql_result_over_256_mib_is_refused():
+    with pytest.raises(ValidationError, match="268435456"):
+        DirectSqlSettings(max_result_bytes=268_435_457)

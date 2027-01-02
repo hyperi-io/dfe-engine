@@ -30,6 +30,7 @@ from scalo.api import (
     DryRun,
     ListParams,
     ListQuery,
+    McpHints,
     Page,
     ProblemError,
     filter_by_search,
@@ -690,11 +691,12 @@ class SchemaVocabulary(_FromRegistry):
 
 @router.get(
     "/vocabulary",
+    openapi_extra=scalo_extra(mcp=McpHints()),
     response_model=SchemaVocabulary,
     dependencies=[Depends(require_action(scopes_dict["schema_read"]))],
 )
 def get_schema_vocabulary(user: CurrentUser) -> SchemaVocabulary:
-    """The primitives, use cases, attributes and override types a column may use."""
+    """Get what a column's type, use case and attribute values mean, and every value each may take."""
     vocabulary = TypeRegistry.default().vocabulary()
     return SchemaVocabulary.model_validate(
         {
@@ -1897,7 +1899,7 @@ def discover_json_paths(
 
 @router.get(
     "/{source_name}/sample-rows",
-    openapi_extra=scalo_extra(verb="sample-rows"),
+    openapi_extra=scalo_extra(verb="sample-rows", mcp=McpHints(tool="dfe_sources_sample_rows")),
     response_model=SampleRowsResponse,
     dependencies=[Depends(require_own_org_action(scopes_dict["schema_read"]))],
 )
@@ -1913,19 +1915,13 @@ def sample_source_rows(
         None, description="Source version to sample against (defaults to current)"
     ),
 ) -> SampleRowsResponse:
-    """Return random sample rows for a source, scoped to its match rule.
+    """Return a few random rows of a source's real data, to see what its fields hold.
 
-    Resolves the requested ``version`` (or the source's current version). A
-    version with a ``meta_schema`` uses ``db.<source>`` only after that version
-    is deployed and the table exists. Otherwise rows are read from
-    ``db.<landing>`` filtered by the version's match rule.
+    ``table`` names the table they came from: the source's own once its version is
+    deployed, else the landing table, filtered by the source's match rule.
 
-    Intended for inspecting real data while authoring a match condition or CEL
-    before promoting any JSON path -- a row-level companion to the per-path
-    ``?samples=N`` on ``/json-paths``.
-
-    A caller without a platform grant holding ``schema:read`` reads only its own
-    orgs' rows, as the sampler holds it, and a table it cannot be held on is 403.
+    A caller without ``schema:read`` across the whole deployment gets only its own
+    orgs' rows, and 403 on a table that can't be split by org.
     """
     from dfe_engine.services.schema.json_promotion_service import (
         JsonPromotionError,

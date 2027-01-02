@@ -6,7 +6,7 @@ One row per operation in the app's spec, which holds every operation a deploymen
 
 ## Summary
 
-The 349 operations, by what happens to each:
+The 350 operations, by what happens to each:
 
 | Status | Operations | Meaning |
 | --- | ---: | --- |
@@ -14,9 +14,9 @@ The 349 operations, by what happens to each:
 | merged into | 10 | Folded into the operation **New** names |
 | unchanged | 77 | Same method and path |
 | frozen | 31 | Kept as it is |
-| decide | 143 | Not placed yet: see its question |
+| decide | 144 | Not placed yet: see its question |
 | removed | 0 | Gone, with nothing in its place |
-| total | 349 | - |
+| total | 350 | - |
 
 ## Questions
 
@@ -29,8 +29,8 @@ The 26 open questions, with the operations each holds:
 | [groups-scope](#groups-scope) | 11 |
 | [hunts-orgs](#hunts-orgs) | 10 |
 | [compute-helpers](#compute-helpers) | 8 |
+| [queries](#queries) | 7 |
 | [synthetic-data](#synthetic-data) | 7 |
-| [queries](#queries) | 6 |
 | [repository](#repository) | 6 |
 | [services-overlap](#services-overlap) | 6 |
 | [alert-destinations](#alert-destinations) | 5 |
@@ -805,6 +805,22 @@ The 8 operations this question holds:
 | `POST /cel/check` | ui 2 |
 | `POST /cel/check-batch` | ui 2 |
 
+### queries
+
+No root holds queries: parameterised views, direct SQL, storage listings and the cost leaderboard.
+
+The 7 operations this question holds:
+
+| Operation | Consumers |
+| --- | ---: |
+| `GET /queries/cost-leaderboard` | 0 |
+| `POST /queries/raw` | 0 |
+| `POST /queries/sql` | 0 |
+| `GET /queries/views` | 0 |
+| `GET /queries/views/namespaces` | 0 |
+| `GET /queries/views/{label}` | 0 |
+| `POST /queries/views/{label}/execute` | 0 |
+
 ### synthetic-data
 
 No root holds synthetic data.
@@ -820,21 +836,6 @@ The 7 operations this question holds:
 | `GET /synthetic-data/streams` | 0 |
 | `GET /synthetic-data/streams/{operation}` | ui 1 |
 | `POST /synthetic-data/streams/{operation}/cancel` | 0 |
-
-### queries
-
-No root holds queries: parameterised views, raw SQL and the cost leaderboard.
-
-The 6 operations this question holds:
-
-| Operation | Consumers |
-| --- | ---: |
-| `GET /queries/cost-leaderboard` | 0 |
-| `POST /queries/raw` | 0 |
-| `GET /queries/views` | 0 |
-| `GET /queries/views/namespaces` | 0 |
-| `GET /queries/views/{label}` | 0 |
-| `POST /queries/views/{label}/execute` | 0 |
 
 ### repository
 

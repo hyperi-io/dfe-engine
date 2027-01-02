@@ -6,7 +6,7 @@
 
 ## Overview
 
-- No raw SQL from clients - a view is referenced by label, and its SQL is a ClickHouse parameterised view deployed server-side
+- No SQL from this client - a view is referenced by label, and its SQL is a ClickHouse parameterised view deployed server-side
 - Mandatory tenant isolation - `org_id` injected from the org the session's account or API key is bound to, cannot be overridden
 - Scope-based access control - `query:read` browses the views and `query:execute` runs them
 - Native JSON responses - dict rows via clickhouse-connect, no Arrow/pyarrow dependency
@@ -180,7 +180,7 @@ while True:
         offset=offset,
     )
     process(result.to_pandas())
-    if not result.metadata.has_more:
+    if result.metadata.next_offset is None:
         break
     offset = result.metadata.next_offset
 ```
@@ -262,11 +262,9 @@ class ExplainPlan(BaseModel):
     total_estimated_cost: float | None  # Estimated query cost
     total_estimated_rows: int | None  # Estimated row count
     warnings: list[str]  # Performance warnings
-    raw_plan: str | None  # Original EXPLAIN output
 
 
 class ExplainStep(BaseModel):
-    step_type: ExplainStepType  # READ, FILTER, AGGREGATE, etc.
     description: str  # Step description
     estimated_rows: int | None  # Estimated rows for this step
     estimated_cost: float | None  # Estimated cost
@@ -274,22 +272,6 @@ class ExplainStep(BaseModel):
     actual_time_ms: float | None  # Actual time (if available)
     details: dict | None  # Step-specific details
 ```
-
-### Step Types
-
-The table lists each step type an EXPLAIN plan can hold.
-
-| Type | Description |
-| --- | --- |
-| `READ` | Table/index scan |
-| `FILTER` | WHERE/PREWHERE clause |
-| `AGGREGATE` | GROUP BY operation |
-| `SORT` | ORDER BY operation |
-| `JOIN` | Join operation |
-| `PROJECTION` | Column selection |
-| `LIMIT` | LIMIT clause |
-| `UNION` | Union operation |
-| `UNKNOWN` | Unclassified step |
 
 ---
 
@@ -312,7 +294,7 @@ result = client.query("analytics/user_activity", limit=100, offset=100)
 result = client.query("analytics/user_activity", limit=100, offset=200)
 
 # Check for more pages
-if result.metadata.has_more:
+if result.metadata.next_offset is not None:
     next_offset = result.metadata.next_offset
     result = client.query("analytics/user_activity", limit=100, offset=next_offset)
 ```
@@ -361,7 +343,7 @@ The table gives the paging mode for each use case and why.
 
 ## Storage Listing
 
-S3, MinIO and filesystem listings run on the raw route (`POST /api/v1/queries/raw`, scope `raw_query:execute`), which `QueryClient` does not call. The request body and listing columns are in [query-api.md](query-api.md#storage-listing).
+S3 and MinIO listings run on the raw route (`POST /api/v1/queries/raw`, scope `raw_query:execute`), which `QueryClient` does not call. The request body and listing columns are in [query-api.md](query-api.md#storage-listing).
 
 ---
 
@@ -431,7 +413,7 @@ offset = 0
 while True:
     result = client.query("analytics/all_events", limit=50_000, offset=offset)
     process_batch(result.to_pandas())
-    if not result.metadata.has_more:
+    if result.metadata.next_offset is None:
         break
     offset = result.metadata.next_offset
 ```

@@ -22,6 +22,8 @@ A group's ``source_id`` and ``source_provider`` link it to an IdP group: a login
 
 A group the caller cannot see answers every route as a missing one, and a caller that cannot see every group is told only that a name is not available, so no answer says a group outside its scope exists.
 
+A group's ``ch_tier`` sets the limits and quota of its ClickHouse user, and its ``org_ids`` the orgs a scoped role of a system-wide group reaches, so setting or changing either needs system:write system-wide.
+
 A membership change is mirrored onto a local account's ``groups`` list, never onto an IdP-owned account's, which holds what its IdP asserts.
 """
 
@@ -33,6 +35,7 @@ from typing import Annotated, Any, NamedTuple
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from scalo.api import (
+    FieldError,
     ListQuery,
     Page,
     ProblemError,
@@ -50,6 +53,7 @@ from dfe_engine.api.deps import (
     bound_account,
     bound_org,
     check_action,
+    check_platform_action,
     clear_deleted_group,
     groups_granting,
     is_action_allowed,
@@ -57,9 +61,11 @@ from dfe_engine.api.deps import (
     provider_bindings,
     reads_every_org,
     refuse_without_grant,
+    registered_orgs,
     require_action,
     require_group_reauth,
     require_platform_action,
+    unreadable_orgs,
 )
 from dfe_engine.auth import AuthorizationError, RoleConfig, Scope
 from dfe_engine.auth.accounts import AccountStore
@@ -78,14 +84,32 @@ from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
+from dfe_engine.governance.ch.models import default_tiers
 from dfe_engine.names import StoreName
+from dfe_engine.orgs.models import TenantId
+from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import is_org_role_group, org_role_breach
+from dfe_engine.orgs.tenant_scope import resolve_orgs
 from dfe_engine.yaml_utils import YAMLError
 
 router = APIRouter(prefix="/groups", tags=["Groups"])
 
 _LINK_FIELD_MAX_LENGTH = 512
 _DESCRIPTION_MAX_LENGTH = 512
+_CH_TIER_MAX_LENGTH = 128
+
+_CH_TIER_DESCRIPTION = (
+    "The ClickHouse tier the group's user holds, by its name in the dfe-schemas catalogue, such "
+    "as analyst_tier_3. Empty for the default analyst tier. A group whose roles hold "
+    "query:direct takes a read-only tier. Setting or changing it needs system:write system-wide."
+)
+
+_ORG_IDS_DESCRIPTION = (
+    "The orgs the group names, each by its name or one of its tenant ids. On a system-wide group, "
+    "org_viewer and a scoped role reach these orgs alone, and any other role reaches every org. "
+    "A group holding only such roles gets a ClickHouse user when these name exactly one org. "
+    "Setting or changing them needs system:write system-wide."
+)
 
 _SOURCE_ID_DESCRIPTION = (
     "The group identifier the identity provider asserts in its tokens: the group name for "
@@ -121,6 +145,8 @@ class CreateGroupRequest(BaseModel):
     )
     source_id: str = Field("", description=_SOURCE_ID_DESCRIPTION)
     source_provider: str = Field("", description=_SOURCE_PROVIDER_DESCRIPTION)
+    ch_tier: str = Field("", description=_CH_TIER_DESCRIPTION, max_length=_CH_TIER_MAX_LENGTH)
+    org_ids: list[TenantId] = Field(default_factory=list, description=_ORG_IDS_DESCRIPTION)
 
 
 class UpdateGroupRequest(BaseModel):
@@ -137,6 +163,14 @@ class UpdateGroupRequest(BaseModel):
     source_provider: str | None = Field(
         None,
         description=f"Replace the source provider; omit to keep it. {_SOURCE_PROVIDER_DESCRIPTION}",
+    )
+    ch_tier: str | None = Field(
+        None,
+        description=f"Replace the ClickHouse tier; omit to keep it. {_CH_TIER_DESCRIPTION}",
+        max_length=_CH_TIER_MAX_LENGTH,
+    )
+    org_ids: list[TenantId] | None = Field(
+        None, description=f"Replace the orgs; omit to keep them. {_ORG_IDS_DESCRIPTION}"
     )
 
 
@@ -161,6 +195,8 @@ class GroupResponse(BaseModel):
     scope: str
     source_id: str
     source_provider: str
+    ch_tier: str = Field(description="Empty for the default analyst tier")
+    org_ids: list[str] = Field(description="The orgs the group names, by name or tenant id")
 
 
 class AttributesRequest(BaseModel):
@@ -280,15 +316,58 @@ def _refuse_link_below_system_scope(request: Request, user) -> None:
 
 def _response(group: Group, *, linked_members: Iterable[str] = ()) -> GroupResponse:
     return GroupResponse(
+        ch_tier=group.ch_tier,
         description=group.description,
         linked_members=[member for member in linked_members if member not in group.members],
         members=group.members,
         name=group.name,
+        org_ids=group.org_ids,
         roles=group.roles,
         scope=group.scope,
         source_id=group.source_id,
         source_provider=group.source_provider,
     )
+
+
+def _refuse_unknown_org_ids(*, org_ids: Iterable[str], request: Request) -> None:
+    """Refuse 422 ``unknown_org`` for an entry that is neither a registered org's name nor its tenant id.
+
+    Raises:
+        UnreadableOrgError: Answered 503, an entry is unknown while an org file does not load, since it may be that org's.
+    """
+    orgs = registered_orgs(request)
+    unknown = [marker for marker in org_ids if not resolve_orgs([marker], orgs)]
+    if not unknown:
+        return
+    if broken := sorted(unreadable_orgs(request)):
+        raise UnreadableOrgError(broken)
+    listed = ", ".join(repr(marker) for marker in dict.fromkeys(unknown))
+    problem = f"org_ids names no registered org by name or tenant id: {listed}"
+    error = FieldError(field="org_ids", location="body", detail=problem, code="unknown_org")
+    raise ProblemError(422, problem, code="unknown_org", errors=[error])
+
+
+def _refuse_bad_ch_tier(
+    *, ch_tier: str, changes_ch_tier: bool, request: Request, roles: Iterable[str]
+) -> None:
+    """Refuse 422 ``invalid_ch_tier`` for a new tier the catalogue lacks, or one not read only on a group whose roles hold ``query:direct``."""
+    if not ch_tier:
+        return
+    tiers = {tier.name: tier for tier in default_tiers()}
+    tier = tiers.get(ch_tier)
+    if tier is None:
+        if not changes_ch_tier:
+            return
+        problem = f"ch_tier {ch_tier!r} is not a ClickHouse tier: use one of {', '.join(tiers)}"
+    else:
+        refusal = tier.read_only_refusal()
+        action = scopes_dict["query_direct"]
+        config = live_role_config(request) or RoleConfig.load_builtin()
+        if refusal is None or not any(config.has_permission(role, action) for role in roles):
+            return
+        problem = f"{refusal}, and a group holding {action} takes a read-only tier"
+    error = FieldError(field="ch_tier", location="body", detail=problem, code="invalid_ch_tier")
+    raise ProblemError(422, problem, code="invalid_ch_tier", errors=[error])
 
 
 def _is_known_source_provider(*, name: str, request: Request) -> bool:
@@ -437,20 +516,81 @@ def check_role_assignment(request: Request, user, roles: Iterable[str], scope: S
         raise AuthorizationError(reason)
 
 
-def check_group_changes(
-    *, after: Iterable[str], before: Iterable[str], groups: list[Group], request: Request, user
-) -> None:
-    """Refuse an account write that changes the groups it holds unless the caller could grant each gained or lost group's roles.
+def _reaches_sql(*, group: Group, request: Request) -> bool:
+    """Whether *group* names orgs, sets a ClickHouse tier or holds a role granting ``query:direct``."""
+    if (group.org_ids) or (group.ch_tier):
+        return True
+    config = live_role_config(request) or RoleConfig.load_builtin()
+    action = scopes_dict["query_direct"]
+    return any(config.has_permission(role, action) for role in group.roles)
 
-    *before* and *after* are the names of the groups the account holds now and would hold once written (:func:`~dfe_engine.auth.membership.groups_held`, :func:`~dfe_engine.auth.membership.groups_held_after`), so a change by membership and one through an IdP-owned account's link are both seen. *groups* is every stored group, listed once per request.
+
+def check_group_reach(*, group: Group, request: Request, user) -> None:
+    """Refuse to give *group* to an account, an API key or an IdP link unless the caller may hand out what it reads.
+
+    :func:`check_role_assignment` judges the group's roles alone. Its ``org_ids``, its ``ch_tier`` and a role granting ``query:direct`` decide what its ClickHouse user reads, so giving a group with any of them needs system:write system-wide or a place in the group. *group* is as it would be stored.
+
+    Raises:
+        AuthorizationError: 403 naming system:write.
+    """
+    if _reaches_sql(group=group, request=request):
+        _refuse_outsider(
+            doing=f"giving group {group.name!r}", group=group, request=request, user=user
+        )
+
+
+def check_role_reach(*, role: str, request: Request, user) -> None:
+    """Refuse to add ``query:direct`` to *role* unless the caller may hand out what each group holding it reads (:func:`check_group_reach`).
+
+    Raises:
+        AuthorizationError: 403 naming system:write.
+    """
+    for group in request.app.state.group_store.list():
+        if role in group.roles:
+            doing = f"adding {scopes_dict['query_direct']} to a role of group {group.name!r}"
+            _refuse_outsider(doing=doing, group=group, request=request, user=user)
+
+
+def _refuse_outsider(*, doing: str, group: Group, request: Request, user) -> None:
+    """Refuse *doing* to a caller outside *group* that does not hold system:write system-wide."""
+    action = scopes_dict["system_write"]
+    if not request.app.state.settings.auth.enabled or reads_every_org(request, user, action):
+        return
+    if group.name in groups_granting(user.groups, request.app.state.group_store):
+        return
+    reason = (
+        f"{doing} needs {action} system-wide or membership of the group, since a group that "
+        f"names orgs, sets a ClickHouse tier or grants {scopes_dict['query_direct']} decides "
+        "what its members read"
+    )
+    audit_permission_denied(user.user_id, action, user.roles, reason)
+    raise AuthorizationError(reason)
+
+
+def check_group_changes(
+    *,
+    after: Iterable[str],
+    before: Iterable[str],
+    groups: list[Group],
+    request: Request,
+    user,
+    provider_acts: bool = False,
+) -> None:
+    """Refuse an account write that changes the groups it holds unless the caller could grant each gained or lost group's roles, and give each gained one (:func:`check_group_reach`).
+
+    *before* and *after* are the names of the groups the account holds now and would hold once written (:func:`~dfe_engine.auth.membership.groups_held`, :func:`~dfe_engine.auth.membership.groups_held_after`), so a change by membership and one through an IdP-owned account's link are both seen. *groups* is every stored group, listed once per request. *provider_acts* says an IdP's connector makes the write, whose word on who holds a group is taken.
     """
     by_name = {group.name: group for group in groups}
+    gained = set(after) - set(before)
     for name in sorted(set(before) ^ set(after)):
         group = by_name.get(name)
-        if group is not None:
-            check_role_assignment(
-                request=request, roles=group.roles, scope=scope_of(group=group), user=user
-            )
+        if group is None:
+            continue
+        check_role_assignment(
+            request=request, roles=group.roles, scope=scope_of(group=group), user=user
+        )
+        if name in gained and not provider_acts:
+            check_group_reach(group=group, request=request, user=user)
 
 
 def _org_role_message(*, account_org: str, group: str, username: str) -> str:
@@ -584,6 +724,12 @@ def _refuse_new_group(*, body: CreateGroupRequest, request: Request, user) -> bo
     if body.source_id or body.source_provider:
         _refuse_link_below_system_scope(request, user)
     check_role_assignment(request, user, body.roles, scope_of(target))
+    if (body.ch_tier) or (body.org_ids):
+        check_platform_action(request, user, scopes_dict["system_write"])
+    _refuse_bad_ch_tier(
+        ch_tier=body.ch_tier, changes_ch_tier=True, request=request, roles=body.roles
+    )
+    _refuse_unknown_org_ids(org_ids=body.org_ids, request=request)
 
     changes_source_id, changes_source_provider = _link_changes(
         before=None, source_id=body.source_id, source_provider=body.source_provider
@@ -599,10 +745,13 @@ def _refuse_new_group(*, body: CreateGroupRequest, request: Request, user) -> bo
     # After the link checks: a Group cannot hold a source_id without its provider.
     stored = Group(
         name=body.name,
+        org_ids=body.org_ids,
         roles=body.roles,
         source_id=body.source_id,
         source_provider=body.source_provider,
     )
+    if (body.members) or (body.source_id):
+        check_group_reach(group=stored, request=request, user=user)
     refuse_org_role_members(
         group=stored,
         members=[*body.members, *org_link_holders(group=stored, request=request)],
@@ -671,6 +820,8 @@ async def create_group(
             roles=body.roles,
             source_id=body.source_id,
             source_provider=body.source_provider,
+            ch_tier=body.ch_tier,
+            org_ids=body.org_ids,
         )
     except GroupExistsError as exc:
         if not sees_every_group:
@@ -692,6 +843,8 @@ async def create_group(
             "members": group.members,
             "source_id": group.source_id,
             "source_provider": group.source_provider,
+            "ch_tier": group.ch_tier,
+            "org_ids": group.org_ids,
         },
     )
     return _response(group)
@@ -759,9 +912,16 @@ def _refuse_group_update(
     changes_description = (body.description is not None) and (
         body.description != existing.description
     )
+    ch_tier = existing.ch_tier if body.ch_tier is None else body.ch_tier
+    changes_ch_tier = ch_tier != existing.ch_tier
+    org_ids = existing.org_ids if body.org_ids is None else body.org_ids
+    changes_org_ids = set(org_ids) != set(existing.org_ids)
+    needs_system_write = (changes_ch_tier) or (changes_org_ids)
     # Its IdP link stays writable, so an org's own IdP group can decide who holds the role.
-    if (changes_roles) or (changes_description) or (changes_members):
+    if (changes_roles) or (changes_description) or (changes_members) or (needs_system_write):
         _refuse_org_role_group_change(group=existing)
+    if needs_system_write:
+        check_platform_action(request, user, scopes_dict["system_write"])
     source_id = existing.source_id if body.source_id is None else body.source_id
     source_provider = (
         existing.source_provider if body.source_provider is None else body.source_provider
@@ -776,6 +936,26 @@ def _refuse_group_update(
         # Members and linked logins keep, gain or lose the roles before and after. A role removed counts too.
         roles_after = body.roles if body.roles is not None else existing.roles
         check_role_assignment(request, user, [*existing.roles, *roles_after], scope_of(existing))
+        gives_group = (
+            (not (set(body.members or ()) <= set(existing.members)))
+            or (not (set(roles_after) <= set(existing.roles)))
+            or ((changes_link) and (bool(source_id)))
+        )
+        if gives_group:
+            check_group_reach(
+                group=existing.model_copy(update={"org_ids": org_ids, "roles": roles_after}),
+                request=request,
+                user=user,
+            )
+    if (changes_ch_tier) or (changes_roles):
+        _refuse_bad_ch_tier(
+            ch_tier=ch_tier,
+            changes_ch_tier=changes_ch_tier,
+            request=request,
+            roles=body.roles if body.roles is not None else existing.roles,
+        )
+    if changes_org_ids:
+        _refuse_unknown_org_ids(org_ids=org_ids, request=request)
     _refuse_bad_link(
         changes_source_id=changes_source_id,
         changes_source_provider=changes_source_provider,
@@ -786,9 +966,10 @@ def _refuse_group_update(
     )
     if changes_source_id:
         _refuse_identifier_collision(groups=store.list(), name="", source_id=source_id, target=name)
-    if (body.roles is not None) or (changes_members) or (changes_link):
+    if (body.roles is not None) or (changes_members) or (changes_link) or (changes_org_ids):
         stored = existing.model_copy(
             update={
+                "org_ids": org_ids,
                 "roles": body.roles if body.roles is not None else existing.roles,
                 "source_id": source_id,
                 "source_provider": source_provider,
@@ -797,7 +978,7 @@ def _refuse_group_update(
         # A members-only change leaves who signs in through the link as it was.
         linked = (
             org_link_holders(group=stored, request=request)
-            if (body.roles is not None) or (changes_link)
+            if (body.roles is not None) or (changes_link) or (changes_org_ids)
             else []
         )
         members = body.members if body.members is not None else existing.members
@@ -854,7 +1035,7 @@ async def update_group(
     user: CurrentUser,
     request: Request,
 ):
-    """Update group roles, description, members or IdP link (group:write at the group's scope)."""
+    """Update group roles, description, members, IdP link, orgs or ClickHouse tier (group:write at the group's scope)."""
     from dfe_engine.auth.membership import sync_account_groups_for_membership_change
 
     store: GroupStore = request.app.state.group_store
@@ -872,6 +1053,13 @@ async def update_group(
         details["roles"] = body.roles
     if body.description is not None:
         update_fields["description"] = body.description
+    if body.ch_tier is not None and body.ch_tier != existing.ch_tier:
+        update_fields["ch_tier"] = body.ch_tier
+        details["ch_tier"] = {"after": body.ch_tier, "before": existing.ch_tier}
+    if body.org_ids is not None and set(body.org_ids) != set(existing.org_ids):
+        org_ids = list(dict.fromkeys(body.org_ids))
+        update_fields["org_ids"] = org_ids
+        details["org_ids"] = {"after": org_ids, "before": existing.org_ids}
     # A link resent unchanged is no change, so the audit's fields leave it out.
     if changes_source_id:
         update_fields["source_id"] = source_id
@@ -934,6 +1122,7 @@ async def add_member(
     if body.username not in existing.members:
         # The new member takes every role the group carries.
         check_role_assignment(request, user, existing.roles, scope_of(existing))
+        check_group_reach(group=existing, request=request, user=user)
         refuse_org_role_members(group=existing, members=[body.username], request=request)
     store.add_member(name, body.username)
     sync_account_groups_for_membership_change(

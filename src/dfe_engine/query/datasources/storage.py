@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         src/dfe_engine/query/datasources/storage.py
-#  Purpose:      Storage datasource adapters (S3, MinIO, filesystem)
+#  Purpose:      Storage datasource adapters (S3, MinIO)
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -11,14 +11,13 @@
 Returns rows as list[dict] with consistent column schema across backends.
 """
 
-from datetime import datetime
-from pathlib import Path
+import time
 from typing import Any, override
 
 from scalo.logger import logger
 
 from dfe_engine.query.datasources import DatasourceAdapter, register_adapter
-from dfe_engine.query.models import ExplainPlan, ExplainStep, ExplainStepType
+from dfe_engine.query.models import ExplainPlan, ExplainStep
 
 LISTING_COLUMNS = [
     "name",
@@ -32,16 +31,55 @@ LISTING_COLUMNS = [
 ]
 
 
+# The most keys S3 returns in one page, whatever MaxKeys asks for.
+_PAGE_KEYS = 1000
+
+
 class StorageListingError(Exception):
     """Error during storage listing."""
+
+
+def _page_rows(response: dict[str, Any], prefix: str) -> list[dict[str, Any]]:
+    """One listing page's rows, its directories first, without the entry for *prefix* itself."""
+    rows: list[dict[str, Any]] = []
+    for prefix_obj in response.get("CommonPrefixes", []):
+        prefix_path = prefix_obj["Prefix"]
+        rows.append(
+            {
+                "name": prefix_path.rstrip("/").split("/")[-1],
+                "path": prefix_path,
+                "type": "directory",
+                "size": 0,
+                "modified": None,
+                "etag": None,
+                "storage_class": None,
+                "content_type": None,
+            }
+        )
+    for obj in response.get("Contents", []):
+        key = obj["Key"]
+        if key == prefix:
+            continue
+        rows.append(
+            {
+                "name": key.split("/")[-1],
+                "path": key,
+                "type": "file",
+                "size": obj.get("Size", 0),
+                "modified": obj.get("LastModified"),
+                "etag": obj.get("ETag", "").strip('"'),
+                "storage_class": obj.get("StorageClass"),
+                "content_type": None,
+            }
+        )
+    return rows
 
 
 @register_adapter("s3")
 class S3Adapter(DatasourceAdapter):
     """S3/MinIO datasource adapter for directory listing.
 
-    The ClickHouse adapter's ``readonly`` setting does not apply here. This adapter
-    only lists objects, with the engine's own S3 credentials, and never writes.
+    It only lists objects, with the engine's own S3 credentials, and never writes.
     """
 
     def __init__(self, target: str, config: dict[str, Any] | None = None):
@@ -91,7 +129,14 @@ class S3Adapter(DatasourceAdapter):
         timeout_seconds: int = 30,
         max_rows: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
-        """List objects in S3 bucket. Returns (rows, columns)."""
+        """List a bucket page by page until it holds ``max_rows`` or the bucket ends.
+
+        Returns:
+            The rows and their columns.
+
+        Raises:
+            StorageListingError: S3 refuses a page, or more pages remain after ``timeout_seconds``.
+        """
         params = params or {}
 
         bucket = params.get("bucket") or self.target
@@ -102,9 +147,9 @@ class S3Adapter(DatasourceAdapter):
 
         prefix = params.get("prefix", query.strip() if query else "")
         delimiter = params.get("delimiter", "/")
-        max_keys = min(params.get("limit", 1000), 10000)
 
-        list_params: dict[str, Any] = {"Bucket": bucket, "MaxKeys": max_keys}
+        page_keys = _PAGE_KEYS if max_rows is None else min(max_rows, _PAGE_KEYS)
+        list_params: dict[str, Any] = {"Bucket": bucket, "MaxKeys": page_keys}
         if prefix:
             list_params["Prefix"] = prefix
         if delimiter:
@@ -112,45 +157,22 @@ class S3Adapter(DatasourceAdapter):
         if params.get("_cursor"):
             list_params["ContinuationToken"] = params["_cursor"]
 
-        try:
-            response = self.client.list_objects_v2(**list_params)
-        except Exception as e:
-            logger.error("S3 listing failed", bucket=bucket, prefix=prefix, error=str(e))
-            raise StorageListingError(f"Failed to list S3 bucket: {e}") from e
-
+        deadline = time.monotonic() + timeout_seconds
         rows: list[dict[str, Any]] = []
-
-        for prefix_obj in response.get("CommonPrefixes", []):
-            prefix_path = prefix_obj["Prefix"]
-            rows.append(
-                {
-                    "name": prefix_path.rstrip("/").split("/")[-1],
-                    "path": prefix_path,
-                    "type": "directory",
-                    "size": 0,
-                    "modified": None,
-                    "etag": None,
-                    "storage_class": None,
-                    "content_type": None,
-                }
-            )
-
-        for obj in response.get("Contents", []):
-            key = obj["Key"]
-            if key == prefix:
-                continue
-            rows.append(
-                {
-                    "name": key.split("/")[-1],
-                    "path": key,
-                    "type": "file",
-                    "size": obj.get("Size", 0),
-                    "modified": obj.get("LastModified"),
-                    "etag": obj.get("ETag", "").strip('"'),
-                    "storage_class": obj.get("StorageClass"),
-                    "content_type": None,
-                }
-            )
+        while True:
+            try:
+                response = self.client.list_objects_v2(**list_params)
+            except Exception as e:
+                logger.error("S3 listing failed", bucket=bucket, prefix=prefix, error=str(e))
+                raise StorageListingError(f"Failed to list S3 bucket: {e}") from e
+            rows += _page_rows(response, prefix)
+            token = response.get("NextContinuationToken")
+            filled = max_rows is not None and len(rows) >= max_rows
+            if filled or not response.get("IsTruncated") or not token:
+                break
+            if time.monotonic() > deadline:
+                raise StorageListingError(f"Listing S3 bucket took over {timeout_seconds} s")
+            list_params["ContinuationToken"] = token
 
         return rows[:max_rows], LISTING_COLUMNS
 
@@ -162,7 +184,6 @@ class S3Adapter(DatasourceAdapter):
         return ExplainPlan(
             steps=[
                 ExplainStep(
-                    step_type=ExplainStepType.READ,
                     description=f"List S3 objects: s3://{bucket}/{prefix}",
                     details={"bucket": bucket, "prefix": prefix},
                 )
@@ -187,135 +208,3 @@ class S3Adapter(DatasourceAdapter):
 @register_adapter("minio")
 class MinIOAdapter(S3Adapter):
     """MinIO datasource adapter (S3-compatible). ``readonly`` does not apply, as for S3."""
-
-
-@register_adapter("file")
-class FilesystemAdapter(DatasourceAdapter):
-    """Local filesystem datasource adapter for directory listing.
-
-    The ClickHouse adapter's ``readonly`` setting does not apply here. This adapter
-    only lists files under its base path, refusing a path that leaves it, and never
-    writes.
-    """
-
-    def __init__(self, target: str, config: dict[str, Any] | None = None):
-        super().__init__(target, config)
-        self._base_path: Path | None = None
-
-    @property
-    def base_path(self) -> Path:
-        """The root the adapter lists under, refusing when it is unset or absent."""
-        if self._base_path is None:
-            path = self.config.get("base_path")
-            if not path:
-                from dfe_engine.settings import get_settings
-
-                settings = get_settings()
-                path = getattr(settings, "file_storage_base_path", None)
-
-            if not path:
-                raise StorageListingError("No base_path configured for filesystem adapter")
-
-            self._base_path = Path(path).resolve()
-            if not self._base_path.exists():
-                raise StorageListingError(f"Base path does not exist: {self._base_path}")
-
-        return self._base_path
-
-    def _resolve_safe_path(self, subpath: str) -> Path:
-        clean_subpath = subpath.lstrip("/")
-        target_path = (self.base_path / clean_subpath).resolve()
-        try:
-            target_path.relative_to(self.base_path)
-        except ValueError:
-            raise StorageListingError(f"Path traversal detected: {subpath}")
-        return target_path
-
-    def execute(
-        self,
-        query: str,
-        params: dict[str, Any] | None = None,
-        timeout_seconds: int = 30,
-        max_rows: int | None = None,
-    ) -> tuple[list[dict[str, Any]], list[str]]:
-        """List files in directory. Returns (rows, columns)."""
-        params = params or {}
-
-        subpath = params.get("path", query.strip() if query else "")
-        target_path = self._resolve_safe_path(subpath)
-
-        if not target_path.exists():
-            raise StorageListingError(f"Path does not exist: {subpath}")
-        if not target_path.is_dir():
-            raise StorageListingError(f"Path is not a directory: {subpath}")
-
-        recursive = params.get("recursive", False)
-        pattern = params.get("pattern", "*")
-        limit = params.get("limit", 1000)
-        offset = params.get("offset", 0)
-
-        rows: list[dict[str, Any]] = []
-
-        try:
-            entries = list(target_path.rglob(pattern) if recursive else target_path.glob(pattern))
-            entries = sorted(entries, key=lambda p: (p.is_file(), p.name))
-            entries = entries[offset : offset + limit]
-
-            for entry in entries:
-                stat = entry.stat()
-                rel_path = entry.relative_to(self.base_path)
-                rows.append(
-                    {
-                        "name": entry.name,
-                        "path": str(rel_path),
-                        "type": "file" if entry.is_file() else "directory",
-                        "size": stat.st_size if entry.is_file() else 0,
-                        "modified": datetime.fromtimestamp(stat.st_mtime),
-                        "etag": None,
-                        "storage_class": None,
-                        "content_type": self._guess_content_type(entry)
-                        if entry.is_file()
-                        else None,
-                    }
-                )
-        except PermissionError as e:
-            raise StorageListingError(f"Permission denied: {subpath}") from e
-        except Exception as e:
-            logger.error("Filesystem listing failed", path=subpath, error=str(e))
-            raise StorageListingError(f"Failed to list directory: {e}") from e
-
-        return rows[:max_rows], LISTING_COLUMNS
-
-    def _guess_content_type(self, path: Path) -> str | None:
-        import mimetypes
-
-        mime_type, _ = mimetypes.guess_type(str(path))
-        return mime_type
-
-    @override
-    def explain(self, query: str, params: dict[str, Any] | None = None) -> ExplainPlan:
-        params = params or {}
-        subpath = params.get("path", query.strip() if query else "")
-        recursive = params.get("recursive", False)
-        return ExplainPlan(
-            steps=[
-                ExplainStep(
-                    step_type=ExplainStepType.READ,
-                    description=f"List filesystem: {self.base_path / subpath}",
-                    details={
-                        "base_path": str(self.base_path),
-                        "subpath": subpath,
-                        "recursive": recursive,
-                    },
-                )
-            ],
-            warnings=[],
-        )
-
-    @override
-    def healthcheck(self) -> bool:
-        try:
-            return self.base_path.exists() and self.base_path.is_dir()
-        except Exception as e:
-            logger.warning("Filesystem healthcheck failed", error=str(e))
-            return False

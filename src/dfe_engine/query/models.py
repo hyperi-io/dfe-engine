@@ -7,7 +7,6 @@ This module defines the data structures for the secure Query API where:
 - Multi-tenant isolation is enforced via org_id from JWT
 """
 
-from enum import Enum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -117,24 +116,9 @@ class QueryMetadata(BaseModel):
 # =============================================================================
 
 
-class ExplainStepType(str, Enum):
-    """Types of EXPLAIN plan steps."""
-
-    READ = "read"
-    FILTER = "filter"
-    AGGREGATE = "aggregate"
-    SORT = "sort"
-    JOIN = "join"
-    PROJECTION = "projection"
-    LIMIT = "limit"
-    UNION = "union"
-    UNKNOWN = "unknown"
-
-
 class ExplainStep(BaseModel):
     """Single step in an EXPLAIN plan."""
 
-    step_type: ExplainStepType
     description: str
     estimated_rows: int | None = None
     estimated_cost: float | None = None
@@ -150,10 +134,6 @@ class ExplainPlan(BaseModel):
     total_estimated_cost: float | None = None
     total_estimated_rows: int | None = None
     warnings: list[str] = Field(default_factory=list)
-    raw_plan: str | None = Field(
-        default=None,
-        description="Original EXPLAIN output from datasource",
-    )
 
 
 # =============================================================================

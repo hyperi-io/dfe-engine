@@ -120,10 +120,6 @@ class TestRenderTier:
         # the ALTER carries the settings so edits reach an existing profile
         assert "ALTER SETTINGS PROFILE `dfe_analyst_tier_2_profile` SETTINGS" in stmts[2]
         assert "readonly = 1" in stmts[2]
-        assert "CREATE QUOTA IF NOT EXISTS `dfe_analyst_tier_2_quota` TO" in s
-        assert "ALTER QUOTA `dfe_analyst_tier_2_quota` FOR INTERVAL 1 hour MAX" in s
-        assert "queries = 1000" in s
-        assert "errors = 100" in s
         assert "interval = " not in s  # interval is not a per-interval maximum
         assert "CREATE ROLE IF NOT EXISTS `dfe_analyst_tier_2_role`" in s
         assert "GRANT SELECT ON dfe.* TO `dfe_analyst_tier_2_role` WITH REPLACE OPTION" in s
@@ -131,8 +127,32 @@ class TestRenderTier:
             "ALTER ROLE `dfe_analyst_tier_2_role` SETTINGS PROFILE `dfe_analyst_tier_2_profile`"
             in s
         )
-        # quota attaches to the tier ROLE, not a user
-        assert "TO `dfe_analyst_tier_2_role`" in s
+
+    @pytest.mark.parametrize(
+        ("kind", "quotas"),
+        [
+            (
+                "analyst",
+                [
+                    "`dfe_t_client_key_quota` KEYED BY client_key, user_name {limits} "
+                    "TO `dfe_t_client_key_role`",
+                    "`dfe_t_quota` KEYED BY user_name {limits} "
+                    "TO `dfe_t_role` EXCEPT `dfe_t_client_key_role`",
+                ],
+            ),
+            ("hunt", ["`dfe_t_quota` KEYED BY client_key, user_name {limits} TO `dfe_t_role`"]),
+        ],
+    )
+    def test_each_quota_counts_its_own_users(self, kind, quotas):
+        quota = {"interval": "1 hour", "queries": 1000, "errors": 100}
+        stmts = render_tier(ChTier(name="t", kind=kind, quota=quota))
+        limits = "FOR INTERVAL 1 hour MAX errors = 100, queries = 1000"
+        want = [
+            f"{verb} {quota.format(limits=limits)}"
+            for quota in quotas
+            for verb in ("CREATE QUOTA IF NOT EXISTS", "ALTER QUOTA")
+        ]
+        assert [s for s in stmts if " QUOTA " in s] == want
 
     def test_tier_without_quota_or_settings(self):
         stmts = render_tier(ChTier(name="bare", grants=["SELECT ON dfe.*"]))
@@ -150,7 +170,7 @@ class TestRenderTier:
         it. Membership assertions cannot catch an ordering fault. This can.
         """
         stmts = render_tier(ChTier(name="t", quota={"interval": "1 hour", "queries": 1}))
-        role_at = next(i for i, s in enumerate(stmts) if s.startswith("CREATE ROLE"))
+        role_at = max(i for i, s in enumerate(stmts) if s.startswith("CREATE ROLE"))
         quota_at = next(i for i, s in enumerate(stmts) if s.startswith("CREATE QUOTA"))
         assert role_at < quota_at
 
@@ -341,6 +361,24 @@ class TestRenderPinnedUser:
         *_, pin, grant = render_pinned_user("dfe_org_acme", "x", tier_role="r", org_ids=["acme"])
         assert pin.startswith("ALTER USER `dfe_org_acme` SETTINGS ")
         assert pin in getattr(grant, "after", ())
+
+    @pytest.mark.parametrize(
+        ("org_ids", "pin"),
+        [(["acme"], "SQL_current_tenant_id = 'acme' READONLY, "), ([], "")],
+        ids=["pinned", "unpinned"],
+    )
+    def test_the_settings_hold_the_query_log_at_the_servers_values(self, org_ids, pin):
+        stmts = render_pinned_user("u", "h", tier_role="r", org_ids=org_ids)
+        assert [s for s in stmts if " SETTINGS " in s] == [
+            f"ALTER USER `u` SETTINGS {pin}log_queries CONST, log_queries_cut_to_length CONST, "
+            "log_queries_min_query_duration_ms CONST, log_queries_min_type CONST, "
+            "log_queries_probability CONST"
+        ]
+
+    def test_lifting_a_pin_waits_on_the_grant(self):
+        *_, grant, settings = render_pinned_user("u", "h", tier_role="r", org_ids=[])
+        assert grant == "GRANT `r` TO `u` WITH REPLACE OPTION"
+        assert grant in getattr(settings, "after", ())
 
     def test_multi_org_ids_join_into_one_pin(self):
         s = _joined(

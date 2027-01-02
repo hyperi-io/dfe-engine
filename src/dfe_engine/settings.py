@@ -1090,6 +1090,27 @@ class StorageSettings(BaseModel):
     path: str = Field(default="./artifacts", description="Storage path/URL")
 
 
+class DirectSqlSettings(BaseModel):
+    """Settings for callers running their own read-only SQL as their group's ClickHouse user."""
+
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "Let a caller holding query:direct run read-only SQL as its group's ClickHouse "
+            "user. Off, every caller runs query views alone."
+        ),
+    )
+    max_result_bytes: int = Field(
+        default=16_777_216,
+        ge=1,
+        le=268_435_456,
+        description=(
+            "Bytes of a direct SQL result the engine reads before it stops and answers "
+            "with the rows it has. At most 256 MiB, as each request holds its result in memory"
+        ),
+    )
+
+
 class QueryViewSettings(BaseModel):
     """Settings for ClickHouse parameterized view execution.
 
@@ -1110,6 +1131,7 @@ class QueryViewSettings(BaseModel):
             "(ch/service/query_reader for dfe_query_reader)."
         ),
     )
+    direct_sql: DirectSqlSettings = Field(default_factory=DirectSqlSettings)
     view_prefix: str = Field(default="dfe_v_", description="Prefix for parameterized view names")
     catalog_cache_ttl: int = Field(default=60, description="View catalog cache TTL in seconds")
     default_limit: int = Field(default=1000, description="Default row limit")
@@ -2706,6 +2728,27 @@ class OrgsSettings(BaseModel):
     )
 
 
+class MCPSettings(BaseModel):
+    """MCP server settings."""
+
+    enabled: bool = Field(
+        default=False,
+        description=(
+            "Serve the read-only MCP server at /mcp on the API port, for AI clients that "
+            "send an API key or an engine token. DFE_ENGINE_MCP_ENABLED."
+        ),
+    )
+    max_answer_bytes: int = Field(
+        default=1_048_576,
+        ge=1,
+        le=16_777_216,
+        description=(
+            "Largest answer a tool gives an AI client, in bytes. Over it the tool says to "
+            "narrow the query. DFE_ENGINE_MCP_MAX_ANSWER_BYTES."
+        ),
+    )
+
+
 class DFESettings(BaseModel):
     """Main DFE Engine settings container."""
 
@@ -2745,6 +2788,7 @@ class DFESettings(BaseModel):
     hyperdx: HyperDXSettings = Field(default_factory=HyperDXSettings)
     gitops: GitopsSettings = Field(default_factory=GitopsSettings)
     api: APISettings = Field(default_factory=APISettings)
+    mcp: MCPSettings = Field(default_factory=MCPSettings)
     secrets: SecretsSettings = Field(default_factory=SecretsSettings)
     stack_version: str = Field(
         default="",
@@ -3164,6 +3208,8 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_QUERY_VIEWS_MAX_EXECUTION_TIME": "query_views.max_execution_time",
             "DFE_ENGINE_QUERY_VIEWS_MAX_ROWS_TO_READ": "query_views.max_rows_to_read",
             "DFE_ENGINE_QUERY_VIEWS_MAX_MEMORY_USAGE": "query_views.max_memory_usage",
+            "DFE_ENGINE_QUERY_VIEWS_DIRECT_SQL_MAX_RESULT_BYTES": "query_views.direct_sql.max_result_bytes",
+            "DFE_ENGINE_MCP_MAX_ANSWER_BYTES": "mcp.max_answer_bytes",
             "DFE_ENGINE_SAMPLER_DEFAULT_LIMIT": "sampler.default_limit",
             "DFE_ENGINE_SAMPLER_MAX_LIMIT": "sampler.max_limit",
             "DFE_ENGINE_SAMPLER_MAX_CONCURRENT": "sampler.max_concurrent",
@@ -3253,6 +3299,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_TRANSPORT_BUS_PRESENT": "transport.bus_present",
             "DFE_ENGINE_MESH_ENABLED": "transport.mesh_enabled",
             "DFE_ENGINE_SOURCE_ALLOW_MIXED_FETCHER_TYPES": "source.allow_mixed_fetcher_types",
+            "DFE_ENGINE_QUERY_VIEWS_DIRECT_SQL_ENABLED": "query_views.direct_sql.enabled",
             "DFE_ENGINE_TRANSFORM_VALIDATION_ENABLED": "transform_validation.enabled",
             "DFE_ENGINE_TRANSFORM_VALIDATION_BLOCKING": "transform_validation.blocking",
             "DFE_ENGINE_TRANSFORM_DRY_RUN_ENABLED": "transform_validation.dry_run",
@@ -3267,6 +3314,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_GITOPS_ENABLED": "gitops.enabled",
             "DFE_ENGINE_GITOPS_PUSH": "gitops.push",
             "DFE_ENGINE_API_DOCS_ENABLED": "api.docs_enabled",
+            "DFE_ENGINE_MCP_ENABLED": "mcp.enabled",
             "DFE_ENGINE_E2E_SERVER": "e2e_server",
             "DFE_ENGINE_STACK_RESOLVE": "stack_resolve",
         },

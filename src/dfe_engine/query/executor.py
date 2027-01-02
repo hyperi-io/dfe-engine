@@ -110,9 +110,11 @@ class ViewExecutor:
         options: QueryOptions | None = None,
         *,
         role_config: RoleConfig | None = None,
+        tenant_id: str | None = None,
     ) -> QueryResult:
         """Execute a parameterized view and return results.
 
+        ``tenant_id`` is what the caller's org's rows carry as ``_org_id``. None binds the org's name.
         ``role_config`` is the deployment's live role definitions, which a custom
         role's grants are read from. None reads the built-in roles only.
         """
@@ -122,6 +124,8 @@ class ViewExecutor:
         self._check_authorization(view_def, auth, role_config)
 
         final_params = self._build_params(view_def, params or {}, auth, options)
+        if tenant_id is not None:
+            final_params["org_id"] = tenant_id
         limit = self._resolve_limit(options)
         offset = options.offset or 0
         sql = self._build_sql(view_def, final_params, limit, offset, options)
@@ -154,6 +158,8 @@ class ViewExecutor:
         rows = [dict(zip(columns, row, strict=True)) for row in result.result_rows]
 
         has_more = len(rows) >= limit
+        # _check_paging refuses an offset on a view that caps its own rows.
+        takes_offset = not any(p.name == "limit" for p in view_def.parameters)
         metadata = QueryMetadata(
             row_count=len(rows),
             query_duration_ms=duration_ms,
@@ -162,7 +168,7 @@ class ViewExecutor:
             store=self._database,
             request_id=auth.request_id or str(uuid.uuid4()),
             has_more=has_more,
-            next_offset=offset + len(rows) if has_more else None,
+            next_offset=offset + len(rows) if has_more and takes_offset else None,
         )
 
         return QueryResult(rows=rows, columns=columns, metadata=metadata)
@@ -189,6 +195,15 @@ class ViewExecutor:
             enabled=settings.auth.enabled,
             role_config=role_config,
         )
+        if not result.allowed and view_def.tenant_isolated and auth.org_id:
+            # A role bound at an org's scope grants nothing system-wide.
+            result = authorize(
+                auth,
+                "query:execute",
+                view_def.label,
+                scope=Scope(type="org", id=auth.org_id),
+                role_config=role_config,
+            )
         if not result.allowed:
             raise AuthorizationError(f"View '{view_def.label}': access denied ({result.reason})")
 

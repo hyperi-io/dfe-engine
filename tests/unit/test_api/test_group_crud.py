@@ -23,7 +23,9 @@ from tests.support.accounts import session_token
 from tests.support.case_twins import store_case_twin_group
 from tests.unit.test_api.group_crud_cases import (
     ADMINS_SOURCE_ID,
+    BAD_TIER_OR_ORGS_CASES,
     GROUP_DELETE_ROUTE_CASES,
+    GROUPS,
     IDENTIFIER_COLLISION_CASES,
     IDP_ACCOUNT,
     IDP_MEMBER_WRITE_CASES,
@@ -31,7 +33,10 @@ from tests.unit.test_api.group_crud_cases import (
     LINK_CHANGE_CASES,
     MALFORMED_SOURCE_ID_CASES,
     MISSING_PROVIDER_CASES,
+    TIER_AND_ORGS_CASES,
+    TIER_AND_ORGS_WITHOUT_SYSTEM_WRITE_CASES,
     UNLOADABLE_PROVIDER_FILE_CASES,
+    BadTierOrOrgsCase,
     GroupDeleteRouteCase,
     IdentifierCollisionCase,
     IdpMemberWriteCase,
@@ -39,9 +44,22 @@ from tests.unit.test_api.group_crud_cases import (
     LinkChangeCase,
     MalformedSourceIdCase,
     MissingProviderCase,
+    TierAndOrgsCase,
+    TierAndOrgsWithoutSystemWriteCase,
     UnloadableProviderFileCase,
 )
 from tests.unit.test_auth.factories import make_oidc_provider
+
+
+@pytest.fixture
+def acme(admin_headers: dict[str, str], client: TestClient) -> None:
+    """Register acme, holding the tenant ids acme and acme-au."""
+    resp = client.post(
+        "/api/v1/orgs",
+        headers=admin_headers,
+        json={"name": "acme", "org_ids": ["acme", "acme-au"]},
+    )
+    assert resp.status_code == 201, resp.text
 
 
 class TestCreateGroup:
@@ -1566,6 +1584,103 @@ class TestDeletingALinkedGroupNeedsItsRoles:
         assert app.state.group_store.get("sec-retired") is None
 
 
+class TestAGroupsTierAndOrgs:
+    """A group's ``ch_tier`` and ``org_ids``, which only a caller holding system:write changes."""
+
+    @pytest.mark.parametrize(
+        "case", TIER_AND_ORGS_CASES, ids=[case["id"] for case in TIER_AND_ORGS_CASES]
+    )
+    def test_they_are_stored_listed_kept_and_cleared(
+        self,
+        acme: None,
+        admin_headers: dict[str, str],
+        client: TestClient,
+        case: TierAndOrgsCase,
+    ):
+        def held(row: dict[str, Any]) -> tuple[str, list[str]]:
+            return row["ch_tier"], row["org_ids"]
+
+        expected = (case["ch_tier"], case["org_ids"])
+        body = {
+            "ch_tier": case["ch_tier"],
+            "name": "sql-team",
+            "org_ids": case["org_ids"],
+            "roles": case["roles"],
+        }
+        created = client.post(GROUPS, headers=admin_headers, json=body)
+        assert created.status_code == 201, created.text
+        described = client.put(
+            f"{GROUPS}/sql-team", headers=admin_headers, json={"description": "SQL"}
+        )
+        read = client.get(f"{GROUPS}/sql-team", headers=admin_headers)
+        listed = client.get(GROUPS, headers=admin_headers, params={"search": "sql-team"})
+        rows = [created.json(), described.json(), read.json(), *listed.json()["items"]]
+        assert [held(row) for row in rows] == [expected] * 4
+
+        cleared = client.put(
+            f"{GROUPS}/sql-team", headers=admin_headers, json={"ch_tier": "", "org_ids": []}
+        )
+        assert (cleared.status_code, held(cleared.json())) == (200, ("", []))
+
+    @pytest.mark.parametrize(
+        "case", BAD_TIER_OR_ORGS_CASES, ids=[case["id"] for case in BAD_TIER_OR_ORGS_CASES]
+    )
+    def test_a_bad_value_is_refused_naming_its_field(
+        self,
+        acme: None,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        case: BadTierOrOrgsCase,
+    ):
+        store = app.state.group_store
+        if case["stored"] is not None:
+            store.create("sql-team", **case["stored"])
+        before = store.get("sql-team")
+
+        if before is None:
+            body = {"name": "sql-team", **case["body"]}
+            resp = client.post(GROUPS, headers=admin_headers, json=body)
+        else:
+            resp = client.put(f"{GROUPS}/sql-team", headers=admin_headers, json=case["body"])
+
+        assert resp.status_code == 422, resp.text
+        problem = resp.json()
+        errors = [(error["field"], error["code"]) for error in problem["errors"]]
+        assert (problem["code"], errors) == (
+            case["expected_code"],
+            [(case["expected_field"], case["expected_code"])],
+        )
+        assert store.get("sql-team") == before
+
+    @pytest.mark.parametrize(
+        "case",
+        TIER_AND_ORGS_WITHOUT_SYSTEM_WRITE_CASES,
+        ids=[case["id"] for case in TIER_AND_ORGS_WITHOUT_SYSTEM_WRITE_CASES],
+    )
+    def test_a_change_needs_system_write(
+        self,
+        acme: None,
+        app: FastAPI,
+        client: TestClient,
+        operator_headers: dict[str, str],
+        case: TierAndOrgsWithoutSystemWriteCase,
+    ):
+        store = app.state.group_store
+        store.create("plain", [])
+        store.create("sql-team", [], ch_tier="analyst_tier_3", org_ids=["acme", "globex"])
+
+        resp = client.request(
+            case["method"], case["route"], headers=operator_headers, json=case["body"]
+        )
+
+        assert resp.status_code == case["expected_status"], resp.text
+        kept = store.get("sql-team")
+        assert (kept.ch_tier, kept.org_ids) == ("analyst_tier_3", ["acme", "globex"])
+        plain = store.get("plain")
+        assert (plain.ch_tier, plain.org_ids) == ("", [])
+
+
 class TestAGroupChangeIsAudited:
     """A group's link is recorded on the audit event of each create, update and delete."""
 
@@ -1592,7 +1707,9 @@ class TestAGroupChangeIsAudited:
                 "admin",
                 "audited",
                 {
+                    "ch_tier": "",
                     "members": [],
+                    "org_ids": [],
                     "roles": ["data_viewer"],
                     "scope": "system",
                     "source_id": "Audited",
@@ -1619,6 +1736,45 @@ class TestAGroupChangeIsAudited:
                 "source_provider": {"after": "oidc", "before": ""},
             }
         ]
+
+    def test_the_tier_and_orgs_are_recorded(
+        self,
+        acme: None,
+        admin_headers: dict[str, str],
+        audit_events: list[dict],
+        client: TestClient,
+    ):
+        created = client.post(
+            GROUPS,
+            headers=admin_headers,
+            json={
+                "ch_tier": "analyst_tier_1",
+                "name": "sql-team",
+                "org_ids": ["acme", "acme"],
+                "roles": [],
+            },
+        )
+        updated = client.put(
+            f"{GROUPS}/sql-team",
+            headers=admin_headers,
+            json={"ch_tier": "analyst_tier_3", "org_ids": ["acme-au", "acme-au"]},
+        )
+
+        assert (created.status_code, updated.status_code) == (201, 200), updated.text
+        details = {
+            event["event"]: event["details"]
+            for event in audit_events
+            if event["event"].startswith("auth.group.")
+        }
+        assert {key: details["auth.group.created"][key] for key in ("ch_tier", "org_ids")} == {
+            "ch_tier": "analyst_tier_1",
+            "org_ids": ["acme"],
+        }
+        assert details["auth.group.updated"] == {
+            "ch_tier": {"after": "analyst_tier_3", "before": "analyst_tier_1"},
+            "fields": ["ch_tier", "org_ids"],
+            "org_ids": {"after": ["acme-au"], "before": ["acme"]},
+        }
 
     def test_a_delete_records_the_link(
         self,

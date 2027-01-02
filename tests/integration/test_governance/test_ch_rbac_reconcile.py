@@ -125,7 +125,9 @@ def reconciled_world(ch_client, ch_params, tmp_path):
             )
         drop_safely(ch_client, f"DROP ROLE IF EXISTS {tier.role()}")
         drop_safely(ch_client, f"DROP SETTINGS PROFILE IF EXISTS {tier.profile()}")
+        drop_safely(ch_client, f"DROP ROLE IF EXISTS {tier.client_key_role()}")
         drop_safely(ch_client, f"DROP QUOTA IF EXISTS {tier.quota_name()}")
+        drop_safely(ch_client, f"DROP QUOTA IF EXISTS {tier.client_key_quota_name()}")
         drop_safely(ch_client, f"DROP DATABASE IF EXISTS {db}")
         # Drop only the uid-scoped otel probe table, never the shared `dfe` db.
         drop_safely(ch_client, f"DROP TABLE IF EXISTS {otel_table}")

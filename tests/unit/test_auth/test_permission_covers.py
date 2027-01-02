@@ -25,6 +25,8 @@ COVERS = [
     ("service:*:config:*", "service:*:config:read"),
     ("service:*:config:read", "service:loader:config:read"),
     ("group:read", "group:read"),
+    ("query:direct", "query:direct"),
+    ("*", "query:direct"),
 ]
 
 DOES_NOT_COVER = [
@@ -38,6 +40,8 @@ DOES_NOT_COVER = [
     ("service:*:config:read", "service:*:config:*"),
     ("service:*:config:read", "service:loader:config:read:extra"),
     ("group:read", "group:read:sub"),
+    ("query:*", "query:direct"),
+    ("*:direct", "query:direct"),
 ]
 
 

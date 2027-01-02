@@ -111,6 +111,10 @@ class CallNotPermittedError(ValueError):
     """Caller SQL calls a function that reads outside the row or calls out."""
 
 
+class UnreadableSqlError(CallNotPermittedError):
+    """Caller SQL that is not SQL, such as a quote left open."""
+
+
 # ClickHouse 26.10.2 table functions, bar format and fuzzQuery, whose scalars read only their args.
 TABLE_FUNCTIONS = frozenset(
     {
@@ -374,16 +378,34 @@ def tokenize(sql: str, *, subject: str) -> list[Token]:
         CallNotPermittedError: If ClickHouse's tokens cannot be read, which
             leaves the calls in the SQL unknown, or if a query has no SELECT.
     """
+    tokens = read_tokens(sql, subject=subject)
+    _refuse_from_without_select(tokens, subject)
+    return tokens
+
+
+def read_tokens(sql: str, *, subject: str) -> list[Token]:
+    """Tokenize a whole statement of any kind, where :func:`tokenize` takes a SELECT or part of one.
+
+    Args:
+        sql: The caller's SQL.
+        subject: What the caller supplied, for the message ("filter", ...).
+
+    Returns:
+        The tokens.
+
+    Raises:
+        UnreadableSqlError: If *sql* has no tokens to read.
+        CallNotPermittedError: If ClickHouse may split *sql* into other tokens.
+    """
     try:
         tokens = _CallerTokenizer(dialect=_CLICKHOUSE).tokenize(sql)
     except SqlglotError as exc:
         detail = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-        raise CallNotPermittedError(f"{subject} is not ClickHouse SQL: {detail}") from exc
+        raise UnreadableSqlError(f"{subject} is not ClickHouse SQL: {detail}") from exc
     # sqlglot raises AttributeError and RecursionError on some input it cannot read.
     except Exception as exc:
-        raise CallNotPermittedError(f"{subject} is not ClickHouse SQL") from exc
+        raise UnreadableSqlError(f"{subject} is not ClickHouse SQL") from exc
     _refuse_text_read_two_ways(sql, subject)
-    _refuse_from_without_select(tokens, subject)
     return tokens
 
 
@@ -843,6 +865,26 @@ def refuse_calls_outside_the_row(
         if name.text.lower() in STOPPERS:
             raise CallNotPermittedError(
                 f"{subject} may not call {name.text}(), which holds up or fails the statement"
+            )
+
+
+def refuse_calls_to_another_service(tokens: Sequence[Token], *, subject: str) -> None:
+    """Raise for the first call that sends its arguments to an AI provider or Keeper.
+
+    Args:
+        tokens: The tokens of a statement that may make any other call.
+        subject: What the caller supplied, named in the message.
+
+    Raises:
+        CallNotPermittedError: Naming the call.
+    """
+    for index, token in enumerate(tokens):
+        if token.token_type is TokenType.STRING or not calls_another_service(token.text):
+            continue
+        called = index + 1 < len(tokens) and tokens[index + 1].token_type is TokenType.L_PAREN
+        if called or _passed_as_a_function(tokens, index):
+            raise CallNotPermittedError(
+                f"{subject} may not call {token.text}(), which sends data to another service"
             )
 
 

@@ -33,6 +33,7 @@ from dfe_engine.api.deps import (
     require_action,
     require_role_reauth,
 )
+from dfe_engine.api.v1.account_groups import check_role_reach
 from dfe_engine.auth import AuthContext, AuthorizationError, RoleConfig, Scope
 from dfe_engine.auth.audit import audit_permission_denied, audit_role_change
 from dfe_engine.auth.models import ungrantable_permissions
@@ -294,6 +295,8 @@ async def refuse_role_update(
         # Every holder of the role keeps, gains or loses what it grants before and after.
         _refuse_ungrantable(request, user, permissions=stored.permissions, scoped=stored.scoped)
         _refuse_ungrantable(request, user, permissions=permissions, scoped=scoped)
+    if scopes_dict["query_direct"] in set(permissions) - set(stored.permissions):
+        check_role_reach(role=name, request=request, user=user)
 
 
 @router.put(

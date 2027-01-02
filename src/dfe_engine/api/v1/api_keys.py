@@ -51,7 +51,7 @@ from dfe_engine.api.deps import (
     require_api_key_reauth,
     require_platform_action,
 )
-from dfe_engine.api.v1.account_groups import check_role_assignment, scope_of
+from dfe_engine.api.v1.account_groups import check_group_reach, check_role_assignment, scope_of
 from dfe_engine.auth.audit import audit_api_key_change
 from dfe_engine.auth.membership import groups_named
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -150,6 +150,7 @@ async def refuse_new_api_key(
     named = groups_named(body.groups, groups)
     for group in named:
         check_role_assignment(request, user, group.roles, scope_of(group))
+        check_group_reach(group=group, request=request, user=user)
     refuse_unknown_orgs(request, [body.org])
     breach = org_role_breach(
         account_org=body.org, groups=named, home_org=bound_org(account_org="", request=request)

@@ -253,10 +253,11 @@ class ViewCatalog:
         return sorted(views, key=lambda v: v.label)
 
     def get_view(self, label: str) -> ViewDefinition:
-        """Get a specific view definition by label.
+        """Get a specific view definition by label or by view name.
 
         Args:
-            label: View label (e.g. "analytics/user_activity")
+            label: View label (e.g. "analytics/user_activity"), or the view's own name
+                (e.g. "dfe_v_analytics_user_activity")
 
         Returns:
             ViewDefinition
@@ -264,6 +265,8 @@ class ViewCatalog:
         Raises:
             KeyError: If view not found
         """
+        if label.startswith(VIEW_PREFIX):
+            label = view_name_to_label(label)
         self._ensure_cache()
 
         if label not in self._cache:
@@ -275,15 +278,6 @@ class ViewCatalog:
             raise KeyError(f"View '{label}' not found. Available views: {available}")
 
         return self._cache[label]
-
-    def get_namespaces(self) -> list[str]:
-        """Get list of unique namespaces.
-
-        Returns:
-            Sorted list of namespace strings
-        """
-        self._ensure_cache()
-        return sorted({v.namespace for v in self._cache.values()})
 
     @property
     def database(self) -> str:

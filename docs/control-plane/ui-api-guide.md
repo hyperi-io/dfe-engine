@@ -205,9 +205,10 @@ View execution returns JSON (`QueryResponse`) with fields `rows`, `columns`, `ro
 | `/queries/views/namespaces` | GET | List view namespaces |
 | `/queries/views/{label}` | GET | View definition + parameters |
 | `/queries/views/{label}/execute` | POST | Execute view -> JSON |
-| `/queries/raw` | POST | Raw read-only query -> JSON |
+| `/queries/sql` | POST | Your own read-only SQL -> JSON |
+| `/queries/raw` | POST | Storage listing -> JSON |
 
-A raw query needs `raw_query:execute`, which only `admin` holds.
+[Direct SQL](../data-plane/query-api.md#direct-sql) needs `query:direct` and is off by default. A listing needs `raw_query:execute`, which only `admin` holds among built-in roles.
 
 ### Rule feeds (`/api/v1/feeds`, `/rule-groups`, `/rule-decisions`)
 

@@ -7,7 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """The raw query route and the bearer-token check answer with a reference to their log line.
 
-The raw route answered ClickHouse's own error text, and a refused token was told
+The raw route answered the datasource's own error text, and a refused token was told
 PyJWT's reason. Either can carry statement fragments, user names or what the
 token held, so it goes to the log under a reference the answer names.
 """
@@ -54,7 +54,7 @@ def test_a_failed_raw_query_answers_a_reference_its_log_line_carries(
     monkeypatch.setattr(datasources, "get_adapter", lambda _name: _FailingAdapter())
 
     resp = client.post(
-        RAW, json={"datasource": "clickhouse:default", "query": "SELECT 1"}, headers=admin_headers
+        RAW, json={"datasource": "s3:reads", "query": "2026/"}, headers=admin_headers
     )
 
     assert resp.status_code == 500, resp.text
