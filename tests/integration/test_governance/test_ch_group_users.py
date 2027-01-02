@@ -140,7 +140,10 @@ class GroupWorld:
             drop_safely(
                 self.client, f"DROP ROW POLICY IF EXISTS `{short_name}` ON `{pdb}`.`{ptable}`"
             )
-        drop_safely(self.client, f"DROP ROLE IF EXISTS {self.tier.role()}")
+        for quota in (self.tier.quota_name(), self.tier.client_key_quota_name()):
+            drop_safely(self.client, f"DROP QUOTA IF EXISTS `{quota}`")
+        for role in (self.tier.role(), self.tier.client_key_role()):
+            drop_safely(self.client, f"DROP ROLE IF EXISTS `{role}`")
         drop_safely(self.client, f"DROP SETTINGS PROFILE IF EXISTS {self.tier.profile()}")
         drop_safely(self.client, f"DROP DATABASE IF EXISTS {self.db}")
 

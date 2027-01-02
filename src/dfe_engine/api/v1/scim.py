@@ -83,6 +83,7 @@ from dfe_engine.api.deps import (
 from dfe_engine.api.password_floor import below_floor
 from dfe_engine.api.v1.account_groups import (
     check_group_changes,
+    check_group_reach,
     check_role_assignment,
     org_link_holders,
     org_role_refusal,
@@ -103,7 +104,7 @@ from dfe_engine.auth.groups import (
     source_id_holder,
 )
 from dfe_engine.auth.identity_links import link_candidates
-from dfe_engine.auth.jit import JitProvisioner
+from dfe_engine.auth.jit import API_KEY_SUBJECT_PREFIX, JitProvisioner
 from dfe_engine.auth.membership import (
     delete_group_with_members,
     forget_account,
@@ -158,6 +159,11 @@ _EQ_FILTER_RE = re.compile(r'^\s*(\w+)\s+eq\s+"([^"]+)"\s*$', re.IGNORECASE | re
 _MEMBER_TERM_RE = re.compile(
     r'^\s*members\[\s*value\s+eq\s+"([^"]+)"\s*\]\s*$', re.IGNORECASE | re.ASCII
 )
+
+
+def _is_connector(user: CurrentUser) -> bool:
+    """Whether the caller is an API key, which an IdP's connector signs in with, rather than a person."""
+    return user.user_id.startswith(API_KEY_SUBJECT_PREFIX)
 
 
 # -- Response / error helpers ---------------------------------
@@ -761,6 +767,7 @@ async def create_user(user: CurrentUser, request: Request) -> Response:
                 after=[group.name for group in held],
                 before=(),
                 groups=groups,
+                provider_acts=_is_connector(user),
                 request=request,
                 user=user,
             )
@@ -1101,6 +1108,9 @@ async def replace_group(group_id: str, user: CurrentUser, request: Request) -> R
     # An IdP login resolves a group by its provider id, so moving the id moves the roles.
     if old != new or moves_link:
         check_role_assignment(request, user, existing.roles, scope_of(existing))
+    gives_group = (bool(new - old)) or ((moves_link) and (bool(fields["source_id"])))
+    if gives_group and not _is_connector(user):
+        check_group_reach(group=existing, request=request, user=user)
     # Recovery credentials before last-admin: a drop of admin/breakglass is 403, not 409.
     store.protected.check_members_replaced(group_id, existing.members, new_members)
     if moves_link:
@@ -1193,6 +1203,8 @@ async def patch_group(group_id: str, user: CurrentUser, request: Request) -> Res
     # Checked before anything is written, so a refusal leaves the membership as it was.
     if added or removed:
         check_role_assignment(request, user, group.roles, scope_of(group))
+        if added and not _is_connector(user):
+            check_group_reach(group=group, request=request, user=user)
         refusal = org_role_refusal(group=group, members=added, request=request)
         if refusal is not None:
             return scim_error(400, refusal, "invalidValue")

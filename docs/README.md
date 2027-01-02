@@ -11,4 +11,5 @@ The DFE engine's documentation: the architecture and data evolution, plus one di
 - [Auth at the edge](auth-envoy-topology.md)
 - [Running dfe-engine locally](local-dev.md)
 - [API route map](reference/api-route-map.md)
+- [MCP server for AI clients](reference/mcp.md)
 - [Archive](archive/README.md)

@@ -34,14 +34,11 @@ A deploy writes its source to every team over that team's own connection, so thi
 is the read that says where it landed. ``source:read`` gates it.
 """
 
-from dataclasses import dataclass
-from typing import NamedTuple
-
 from fastapi import APIRouter, Depends, Request, status
 from pydantic import BaseModel, Field
 from scalo.api import ProblemError
-from scalo.concurrency import run_blocking
 
+from dfe_engine.api.ch_identity import ConnectionIdentity, IdentityRefusal, read_password
 from dfe_engine.api.deps import (
     CurrentUser,
     Settings,
@@ -50,7 +47,6 @@ from dfe_engine.api.deps import (
     held_orgs,
     reads_every_org,
     require_action,
-    secrets_store,
 )
 from dfe_engine.api.v1.sources import held_source_orgs
 from dfe_engine.auth.rbac_scopes import scopes_dict
@@ -123,25 +119,10 @@ def _reads_every_org(request: Request, user) -> bool:
     return reads_every_org(request, user, scopes_dict["query_execute"])
 
 
-@dataclass(frozen=True, slots=True)
-class ConnectionIdentity:
-    """The ClickHouse user a caller reads as, and the secret path of its password."""
-
-    name: str
-    username: str
-    secret_path: str
-    platform: bool = False
-
-
-class _Refusal(NamedTuple):
-    code: str
-    message: str
-
-
-def _resolve_identity(request: Request, user) -> ConnectionIdentity | _Refusal:
+def _resolve_identity(request: Request, user) -> ConnectionIdentity | IdentityRefusal:
     """Decide which ClickHouse user the caller reads as, or why it gets none."""
     if not _can_execute_queries(request, user):
-        return _Refusal("forbidden", "query:execute required (at system or your org scope)")
+        return IdentityRefusal("forbidden", "query:execute required (at system or your org scope)")
 
     if _reads_every_org(request, user):
         role = _platform_role()
@@ -150,7 +131,7 @@ def _resolve_identity(request: Request, user) -> ConnectionIdentity | _Refusal:
     # A held caller reads as exactly one registered org, held as every org-held read holds it.
     matched = held_orgs(request, user, scopes_dict["query_execute"])
     if len(matched) != 1 or claims_unreadable_org(request, user):
-        return _Refusal("no_single_org", "caller does not resolve to exactly one org")
+        return IdentityRefusal("no_single_org", "caller does not resolve to exactly one org")
 
     org = matched[0]
     return ConnectionIdentity(org.name, org_user_name(org.name), org_secret_path(org.name))
@@ -189,11 +170,10 @@ async def hyperdx_connection(
     fails closed rather than guessing.
     """
     identity = _resolve_identity(request, user)
-    if isinstance(identity, _Refusal):
+    if isinstance(identity, IdentityRefusal):
         raise ProblemError(status.HTTP_403_FORBIDDEN, identity.message, code=identity.code)
 
-    store = secrets_store(request)
-    password = await run_blocking(lambda: store.get_or_none(identity.secret_path)) or ""
+    password = await read_password(request, identity)
     if not password:
         if identity.platform:
             raise ProblemError(

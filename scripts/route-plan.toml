@@ -230,6 +230,7 @@ routes = [
   { old = "GET /api/v1/pipeline/templates", status = "decide", note = "pipeline-templates" },
   { old = "GET /api/v1/queries/cost-leaderboard", status = "decide", note = "queries" },
   { old = "POST /api/v1/queries/raw", status = "decide", note = "queries" },
+  { old = "POST /api/v1/queries/sql", status = "decide", note = "queries" },
   { old = "GET /api/v1/queries/views", status = "decide", note = "queries" },
   { old = "GET /api/v1/queries/views/namespaces", status = "decide", note = "queries" },
   { old = "GET /api/v1/queries/views/{label}", status = "decide", note = "queries" },
@@ -378,7 +379,7 @@ defaults-apply = "The action's name is the apply verb, which `PUT /system/defaul
 clickhouse-cloud = "ClickHouse Cloud status, start and stop: actions on `deployment/backing-services/{service}`, or a singleton of their own."
 compute-helpers = "A compute-only helper that owns no resource: an action on the resource it serves, or a shared root for helpers."
 hunts-orgs = "A hunt can target several customer orgs, so `orgs/{org}/hunts` cannot own every hunt."
-queries = "No root holds queries: parameterised views, raw SQL and the cost leaderboard."
+queries = "No root holds queries: parameterised views, direct SQL, storage listings and the cost leaderboard."
 samples = "Sample tasks: fold into `system/operations/{operation}` with the result inline, or keep a collection of their own."
 synthetic-data = "No root holds synthetic data."
 pipeline-templates = "Whether these Vector templates are what the `pipelines/{pipeline}` root holds."

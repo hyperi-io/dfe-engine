@@ -61,11 +61,16 @@ def _normalize_role_raw(raw: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+# Actions only their own name or a bare "*" grants, so no built-in family wildcard carries one.
+NAMED_ONLY_ACTIONS = frozenset({"query:direct"})
+
+
 def permission_matches(permission: str, action: str) -> bool:
     """Check whether a permission pattern matches a given action.
 
     Wildcard rules:
       - Bare "*": matches any action (all segment counts).
+      - An action in NAMED_ONLY_ACTIONS: matched by its own name alone besides.
       - Last segment is "*" AND pattern has fewer or equal segments than action:
           trailing wildcard -- the "*" absorbs all remaining action segments.
       - Intermediate "*" segments match exactly one action segment.
@@ -81,6 +86,8 @@ def permission_matches(permission: str, action: str) -> bool:
     # Bare wildcard -- matches everything.
     if permission == "*":
         return True
+    if action in NAMED_ONLY_ACTIONS:
+        return permission == action
 
     p_parts = permission.split(":")
     a_parts = action.split(":")
@@ -124,6 +131,8 @@ def permission_covers(held: str, requested: str) -> bool:
     """
     if held == "*":
         return True
+    if requested in NAMED_ONLY_ACTIONS:
+        return held == requested
     held_parts = held.split(":")
     requested_parts = requested.split(":")
 
@@ -140,15 +149,15 @@ def permission_covers(held: str, requested: str) -> bool:
     return all(segment_covers(h, r) for h, r in zip(held_parts, requested_parts, strict=True))
 
 
-# The one action beyond reads a scoped role may hold: a query held to its holder's orgs.
-SCOPED_ROLE_EXTRA_ACTIONS = frozenset({"query:execute"})
+# The actions beyond reads a scoped role may hold: each a query held to its holder's orgs.
+SCOPED_ROLE_EXTRA_ACTIONS = frozenset({"query:direct", "query:execute"})
 
 
 def scoped_role_refusal(name: str, permissions: Iterable[str]) -> str | None:
     """Why a ``scoped`` role may not grant ``permissions``, or None when it may.
 
     A scoped role bound at system scope passes every org-scope check, so it may hold
-    only patterns whose last segment is ``read``, and ``query:execute``.
+    only patterns whose last segment is ``read``, and :data:`SCOPED_ROLE_EXTRA_ACTIONS`.
 
     Args:
         name: The role's name.
@@ -165,7 +174,7 @@ def scoped_role_refusal(name: str, permissions: Iterable[str]) -> str | None:
     if not refused:
         return None
     return (
-        f"Scoped role '{name}' may grant only read actions and query:execute, "
+        f"Scoped role '{name}' may grant only read actions, query:direct and query:execute, "
         f"not {', '.join(refused)}"
     )
 

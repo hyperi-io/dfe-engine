@@ -100,6 +100,7 @@ def derive_group_bindings(
     broken: Collection[str] = (),
     pins: Mapping[str, str] | None = None,
     held: set[str] | None = None,
+    report: bool = True,
 ) -> list[GroupChBinding]:
     """Map RBAC groups onto CH bindings, dropping any that cannot be expressed.
 
@@ -115,15 +116,16 @@ def derive_group_bindings(
     ids each user is pinned to) shows that user still pinned to the one org its claims
     name, or to one of ``broken``, the orgs whose files don't load, where they name none.
 
-    The tier is left empty so the reconciler resolves it to the default analyst
-    tier - the least-privilege end of the tier list.
+    The tier is the group's ``ch_tier``, and an empty one resolves to the default
+    analyst tier.
 
     A group that cannot be expressed, or holds platform roles beside org markers, is
     logged the first time, and again only when its detail changes or returns after
-    it was fixed.
+    it was fixed. ``report`` off logs nothing and leaves that record alone, for a read.
     """
     bindings: list[GroupChBinding] = []
     problems: set[str] = set()
+    is_new = _report_problem if report else lambda _group, _detail: False
 
     for group in groups:
         scoped = {group.scope_org} if group.scope_org else set()
@@ -143,7 +145,7 @@ def derive_group_bindings(
 
         if claimed and platform_roles:
             problems.add(group.name)
-            if _report_problem(group.name, ("platform", *sorted(roles))):
+            if is_new(group.name, ("platform", *sorted(roles))):
                 logger.info(
                     "group holds system-scope platform roles; its CH user is unrestricted "
                     "despite org markers",
@@ -160,7 +162,7 @@ def derive_group_bindings(
             if kept and held is not None:
                 held.add(group.name)
             outcome = "left as it is" if kept else "dropped"
-            if _report_problem(group.name, ("unreadable", outcome, *sorted(claimed))):
+            if is_new(group.name, ("unreadable", outcome, *sorted(claimed))):
                 logger.error(
                     "group claims an org that can't be told while an org file does not load; "
                     f"any CH user it has is {outcome}",
@@ -172,7 +174,7 @@ def derive_group_bindings(
         resolved = {org.name for org in resolve_orgs(claimed, orgs)}
         if claimed and not resolved:
             problems.add(group.name)
-            if _report_problem(group.name, ("unregistered", *sorted(claimed))):
+            if is_new(group.name, ("unregistered", *sorted(claimed))):
                 logger.error(
                     "group's org markers name no registered org; skipping its CH user",
                     group=group.name,
@@ -182,7 +184,7 @@ def derive_group_bindings(
 
         if len(resolved) > 1:
             problems.add(group.name)
-            if _report_problem(group.name, ("several", *sorted(resolved))):
+            if is_new(group.name, ("several", *sorted(resolved))):
                 logger.error(
                     "group resolves to several orgs; skipping its CH user - "
                     "model the span as one org with many org_ids",
@@ -195,9 +197,11 @@ def derive_group_bindings(
             GroupChBinding(
                 group=group.name,
                 org=next(iter(resolved), ""),
+                tier=getattr(group, "ch_tier", ""),
                 ch_roles=["otel_reader"] if platform_roles & OTEL_READER_ROLES else [],
             )
         )
 
-    _forget_resolved(problems)
+    if report:
+        _forget_resolved(problems)
     return bindings

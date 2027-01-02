@@ -52,6 +52,7 @@ UNHELD_PERMISSIONS = [
     "group:attributes:read_sensitive",
     "alert:read",
     "hunt:read",
+    "query:read",
 ]
 
 
@@ -239,6 +240,7 @@ class TestBuiltInOrgViewer:
             pytest.param("/api/v1/auth/accounts", id="accounts"),
             pytest.param("/api/v1/hunts", id="hunts"),
             pytest.param("/api/v1/orgs/beta", id="another-org"),
+            pytest.param("/api/v1/queries/cost-leaderboard", id="cost-leaderboard"),
         ],
     )
     def test_a_read_it_does_not_hold_is_refused(self, viewer, path):
@@ -256,6 +258,7 @@ UNHELD_READS = [
     pytest.param("/api/v1/alerts/destinations/oncall", id="alert-destination"),
     pytest.param("/api/v1/hunts", id="hunts"),
     pytest.param("/api/v1/hunts/windows_hunt", id="hunt"),
+    pytest.param("/api/v1/queries/cost-leaderboard", id="cost-leaderboard"),
 ]
 
 

@@ -130,7 +130,7 @@ def test_the_reconcile_pins_a_scoped_groups_user_to_its_orgs_tenant_ids(tmp_path
     user = group_user_name("tenants")
     pins = [stmt for stmt in client.executed if user in stmt and tenant_setting() in stmt]
     assert len(pins) == 1
-    assert pins[0].endswith("= 't-acme-1,t-acme-2' READONLY")
+    assert "= 't-acme-1,t-acme-2' READONLY, " in pins[0]
 
 
 _SHARING = "display_name: ''\norg_ids: [t1]\nenabled: true\ncreated_at: ''\nupdated_at: ''\n"

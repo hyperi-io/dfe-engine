@@ -7,7 +7,6 @@ import pytest
 from dfe_engine.query.models import (
     ExplainPlan,
     ExplainStep,
-    ExplainStepType,
     QueryMetadata,
 )
 from dfe_engine.query.result import QueryResult
@@ -44,17 +43,14 @@ def sample_explain():
     return ExplainPlan(
         steps=[
             ExplainStep(
-                step_type=ExplainStepType.READ,
                 description="ReadFromMergeTree (users)",
                 estimated_rows=100,
             ),
             ExplainStep(
-                step_type=ExplainStepType.PROJECTION,
                 description="Project columns",
             ),
         ],
         warnings=["Consider adding index"],
-        raw_plan="Expression...\n  ReadFromMergeTree...",
     )
 
 

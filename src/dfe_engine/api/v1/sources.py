@@ -49,10 +49,13 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from scalo.api import (
     DryRun,
+    GetView,
     ListParams,
     ListQuery,
+    McpHints,
     Page,
     ProblemError,
+    View,
     filter_by_search,
     list_query,
     paginate,
@@ -169,6 +172,7 @@ from dfe_engine.source.models import (
     SourceState,
     SourceSummaryObject,
     SourceSummaryPage,
+    SourceSummaryTree,
     SourceVersion,
     SourceVersionGetResponse,
     SourceWriteRequest,
@@ -1416,6 +1420,7 @@ SourcesList = Annotated[
 
 @router.get(
     "",
+    openapi_extra=scalo_extra(mcp=McpHints()),
     response_model=SourceSummaryPage,
     dependencies=[Depends(require_own_org_action(scopes_dict["source_read"]))],
 )
@@ -1424,13 +1429,15 @@ def list_sources(
     user: CurrentUser,
     registry: SourceReg,
     query: SourcesList,
+    view: GetView,
     enabled: bool | None = Query(None, description="Filter by enabled status"),
 ):
-    """List sources with pagination, search, filtering, and a full object tree.
+    """List the sources: the kinds of data held, each with its own table of events.
 
-    The landing source (``main``) is always the first item when it is in the
-    result set. Remaining sources keep the requested sort. A caller held to its
-    orgs does not see a fetcher source bound to another org.
+    The landing source (``main``), where events arrive first, is listed first. A
+    caller held to its orgs doesn't see a source bound to another org. The full form
+    adds ``objects``, a folder tree of every match on top of the page. The basic form
+    leaves it empty, which is enough to find a source.
     """
     raw_sources = readable_by_caller(
         request, user, registry.list_sources(enabled_only=bool(enabled))
@@ -1444,7 +1451,10 @@ def list_sources(
     raw_sources = _pin_landing_source_first(raw_sources)
 
     summaries = [_to_summary(row) for row in raw_sources]
-    return SourceSummaryPage.from_summaries(summaries, query, bound={"enabled": enabled})
+    page = SourceSummaryPage.from_summaries(summaries, query, bound={"enabled": enabled})
+    if view is View.BASIC:
+        page.objects = SourceSummaryTree()
+    return page
 
 
 def held_source_orgs(request: Request, user: AuthContext) -> set[str] | None:
@@ -2062,6 +2072,7 @@ def get_source_version(
 
 @router.get(
     "/{name}/columns",
+    openapi_extra=scalo_extra(mcp=McpHints()),
     response_model=Page[SchemaColumn],
     dependencies=[
         Depends(require_own_org_action(scopes_dict["source_read"])),
@@ -2080,7 +2091,7 @@ def get_source_schema_columns(
         description="Source version id (defaults to deployed_version)",
     ),
 ) -> Page[SchemaColumn]:
-    """Get composed schema columns for a source version (profile + meta/derived/additional)."""
+    """List the columns of a source's table, each with its type, use case and description."""
     from dfe_engine.schema.schema_builder_v2 import (
         SchemaBuildError,
         SchemaBuilderV2,

@@ -79,4 +79,4 @@ The pass runs in the background. It works one source at a time, in the turn a de
 
 The builder is `src/dfe_engine/fieldmap/remap_view.py` and the pass `src/dfe_engine/source/view_converge.py`.
 
-Views store nothing and are computed at query time. Consumers: raw queries of the [query API](query-api.md), and the Observe explore UI. Detection rules read the source's table, not a view.
+Views store nothing and are computed at query time. Consumers: query views and [direct SQL](query-api.md#direct-sql) of the query API, and the Observe explore UI. Detection rules read the source's table, not a view.

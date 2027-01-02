@@ -24,6 +24,7 @@ CH object naming (spec 5.1): a tier ``analyst_tier_2`` yields role
 ``dfe_analyst_tier_2_quota``, from the naming rules the catalogue declares.
 """
 
+import re
 from collections.abc import Collection
 from typing import Annotated, Any
 
@@ -203,6 +204,11 @@ def group_secret_path(group: str) -> str:
 
 # ---- Config models --------------------------------------------------------
 
+# One SELECT on one object. A comma outside a column list or a WITH GRANT OPTION never matches.
+_SELECT_GRANT = re.compile(
+    r"SELECT(?:\([\w`, ]+\))? ON (?:[\w-]+|`[^`]+`|\{db\})\.(?:\*|[\w-]+\*?|`[^`]+`)"
+)
+
 type _Settings = dict[str, int | dict[str, int | float | bool]]
 
 
@@ -246,9 +252,36 @@ class ChTier(BaseModel):
         """The quota this tier creates."""
         return _naming("quota").format(name=self.name)
 
+    def has_client_key_quota(self) -> bool:
+        """Whether the tier has a second quota, for the users whose client key the engine sets."""
+        return self.kind == "analyst" and bool(self.quota)
+
+    def client_key_role(self) -> str:
+        """The role with no grants that puts its holder on :meth:`client_key_quota_name`."""
+        return role_name(f"{self.name}_client_key")
+
+    def client_key_quota_name(self) -> str:
+        """The quota counting each client key apart."""
+        return _naming("quota").format(name=f"{self.name}_client_key")
+
     def quota_interval(self) -> str:
         """The quota's interval, the catalogue's default analyst tier's unless set."""
         return str(self.quota.get("interval", default_quota_interval()))
+
+    def read_only_refusal(self) -> str | None:
+        """Why a group may not hold this tier, or None when ClickHouse holds the tier read only.
+
+        It needs the ``analyst`` kind, whose databases carry the tenant policies, a
+        ``readonly`` of 1 or 2 its profile sets outright, and SELECT grants alone.
+        """
+        if self.kind != "analyst":
+            return f"tier {self.name!r} is a {self.kind} tier, and a group takes an analyst one"
+        if self.settings.get("readonly") not in (1, 2):
+            return f"tier {self.name!r} does not set readonly to 1 or 2"
+        writes = [grant for grant in self.grants if not _SELECT_GRANT.fullmatch(grant)]
+        if writes:
+            return f"tier {self.name!r} grants more than SELECT: {', '.join(writes)}"
+        return None
 
     def quota_maxima(self) -> dict[str, int]:
         """The quota's per-interval maxima (everything except ``interval``)."""

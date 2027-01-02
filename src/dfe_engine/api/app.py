@@ -1857,6 +1857,12 @@ def create_app(
     install(app, HIERARCHY, catch_unhandled=False)
     install_exception_handlers(app)
 
+    if settings.mcp.enabled:
+        # Imported only here, so an engine with MCP off never loads the MCP SDK.
+        from dfe_engine.api.mcp_server import mount_mcp
+
+        mount_mcp(app, settings)
+
     if e2e_docs:
         from dfe_engine.api.e2e_docs import install_e2e_swagger
 

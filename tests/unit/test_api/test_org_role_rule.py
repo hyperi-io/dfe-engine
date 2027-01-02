@@ -301,7 +301,7 @@ class TestOrgViews:
         )
         token = session_token(orgs, api_settings, {"sub": "kim"})
         resp = client.post(EXECUTE, headers={"Authorization": f"Bearer {token}"}, json={})
-        assert (resp.status_code, reader.sql) == (403, ""), resp.text
+        assert (resp.status_code, reader.sql) == (404, ""), resp.text
 
 
 class TestOrgAdminProviders:

@@ -59,7 +59,6 @@ _POSTS: list[tuple[str, dict[str, Any]]] = [
         {"name": "000.vrl", "content": ". = ."},
     ),
     ("/api/v1/queries/views/anything/execute", {}),
-    ("/api/v1/queries/raw", {"datasource": "clickhouse:default", "query": "SELECT 1"}),
     ("/api/v1/sources/reads/plan", {}),
     ("/api/v1/sources/reads/sample", {"source": "reads"}),
     ("/api/v1/rules/preview", {"source": "reads", "condition": _CONDITION}),
@@ -72,7 +71,6 @@ _POSTS: list[tuple[str, dict[str, Any]]] = [
 _ANSWERS: dict[str, tuple[int, str | None]] = {
     "/api/v1/apps/dfe-transform-vrl/reads/files/transforms/dry-run": (503, "service_unavailable"),
     "/api/v1/queries/views/anything/execute": (503, "service_unavailable"),
-    "/api/v1/queries/raw": (503, "service_unavailable"),
     "/api/v1/sources/reads/plan": (503, "clickhouse_unavailable"),
     "/api/v1/sources/reads/sample": (200, None),
     # The rule routes go on without ClickHouse and say what they could not check.
@@ -316,21 +314,20 @@ def test_a_fresh_pod_is_not_ready_until_clickhouse_answers(
     settings.kafka.bootstrap_topics = False
     shared_settings(settings)
     app = create_app(settings=settings)
-    raw = {"datasource": "clickhouse:default", "query": "SELECT 1"}
 
     with TestClient(app, raise_server_exceptions=False) as client:
         admin_on_its_own_password(app)
         _sign_in(client)
         down_ready = client.get("/readyz")
-        down_raw, down_seconds = _timed(lambda: client.post("/api/v1/queries/raw", json=raw))
+        down_read, down_seconds = _timed(lambda: client.get("/api/v1/queries/cost-leaderboard"))
 
         start()
 
         came_up = _wait_for(lambda: client.get("/readyz").status_code == 200, _SCHEMA_WAIT_SECONDS)
-        up_raw = client.post("/api/v1/queries/raw", json=raw)
+        up_read = client.get("/api/v1/queries/cost-leaderboard")
 
     assert down_ready.status_code == 503
-    assert down_raw.status_code == 503, down_raw.text
+    assert down_read.status_code == 503, down_read.text
     assert down_seconds < _ANSWER_WITHIN_SECONDS
     assert came_up
-    assert up_raw.status_code == 200, up_raw.text
+    assert up_read.status_code == 200, up_read.text

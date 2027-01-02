@@ -839,18 +839,20 @@ def test_users_still_follow_the_config_while_a_setting_rename_is_refused(tmp_pat
             return super().query(sql, parameters)
 
     held = [(tenant_policy_name(db, t), db, t) for db, t in ORG_TABLES]
-    client = _WithRoles(held=held, setting="SQL_former", pinned=("dfe_org_acme",))
+    client = _WithRoles(held=held, setting="SQL_former", pinned=("dfe_org_acme", "dfe_grp_soc"))
     store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path)))
 
     result = ChRbacReconciler(client, database="dfe", secrets_store=store).reconcile(
         tiers=[analyst],
         service_roles=[],
         orgs=[_org("acme", ["t-left"]), _org("newco", ["t-new"])],
-        bindings=[],
+        bindings=[GroupChBinding(group="soc", org="newco")],
     )
 
     users = [stmt for stmt in client.executed if "USER" in stmt]
-    assert "ALTER USER `dfe_org_acme` SETTINGS SQL_former = 't-left' READONLY" in users
+    for user, ids in (("dfe_org_acme", "t-left"), ("dfe_grp_soc", "t-new")):
+        pinned = f"ALTER USER `{user}` SETTINGS SQL_former = '{ids}' READONLY, "
+        assert [stmt for stmt in users if stmt.startswith(pinned)], users
     assert (
         f"GRANT `{analyst.role()}`, `{tenant_role()}` TO `dfe_org_acme` WITH REPLACE OPTION"
         in client.executed
@@ -1298,8 +1300,10 @@ class TestRenderAll:
         assert "GRANT SELECT ON dfe.* TO `dfe_grp_ops`" not in s
         # only the org-scoped users are fenced by the tenant role + pin
         assert "GRANT `dfe_analyst_tier_2_role`, `dfe_tenant_role` TO `dfe_org_acme`" in s
-        assert "GRANT `dfe_analyst_tier_2_role`, `dfe_tenant_role` TO `dfe_grp_soc`" in s
-        assert "GRANT `dfe_analyst_tier_2_role` TO `dfe_grp_ops` WITH REPLACE OPTION" in s
+        # a group user alone holds the client key role, since the engine sets its client key
+        keyed = "`dfe_analyst_tier_2_role`, `dfe_analyst_tier_2_client_key_role`"
+        assert f"GRANT {keyed}, `dfe_tenant_role` TO `dfe_grp_soc`" in s
+        assert f"GRANT {keyed} TO `dfe_grp_ops` WITH REPLACE OPTION" in s
         # the deny backstop fences dfe.otel_logs for the tenant role - the sole
         # control keeping otel away from a fenced user now the grant is broad
         assert (
@@ -1330,24 +1334,19 @@ class TestRenderAll:
         )
         assert "GRANT `dfe_hunt_tier_2_role` TO `dfe_grp_hunter`" in "\n".join(stmts)
 
-    def test_binding_org_unknown_renders_unrestricted_group_user(self):
-        """derive_group_bindings skips unknown orgs upstream. render_all's own
-        guard degrades an unknown binding org to no pin rather than crashing."""
+    def test_a_binding_to_an_unlisted_org_renders_nothing(self):
         tiers, _service, _orgs, _b = self._inputs()
-        b = [GroupChBinding(group="x", org="ghost")]  # no Org 'ghost' exists
-        stmts = _rec().render_all(
-            tiers=tiers,
-            service_roles=[],
-            orgs=[],
-            bindings=b,
-            org_tables=[],
-            service_hashes={},
-            group_hashes={"x": "h"},
-            org_hashes={},
-        )
-        s = "\n".join(stmts)
-        assert "CREATE USER IF NOT EXISTS `dfe_grp_x`" in s
-        assert "SQL_current_tenant_id" not in s
+        with pytest.raises(KeyError, match="ghost"):
+            _rec().render_all(
+                tiers=tiers,
+                service_roles=[],
+                orgs=[],
+                bindings=[GroupChBinding(group="x", org="ghost")],
+                org_tables=[],
+                service_hashes={},
+                group_hashes={"x": "h"},
+                org_hashes={},
+            )
 
     def test_org_without_minted_secret_gets_no_user(self):
         tiers, _service, _orgs, _b = self._inputs()

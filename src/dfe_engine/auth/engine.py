@@ -58,6 +58,7 @@ API_ENFORCED_ACTIONS: frozenset[str] = frozenset(
         "org:ingest_credentials:write",
         "org:read",
         "org:write",
+        "query:direct",
         "query:execute",
         "query:read",
         "raw_query:execute",

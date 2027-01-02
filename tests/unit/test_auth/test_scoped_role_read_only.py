@@ -44,7 +44,7 @@ def test_the_refusal_names_every_pattern_it_may_not_hold():
     message = scoped_role_refusal("tenant_admin", ["org:read", "group:*", "org:write", "*"])
 
     assert message == (
-        "Scoped role 'tenant_admin' may grant only read actions and query:execute, "
+        "Scoped role 'tenant_admin' may grant only read actions, query:direct and query:execute, "
         "not group:*, org:write, *"
     )
 
@@ -57,7 +57,7 @@ def test_the_same_writes_unscoped_load(tmp_path):
 
 @pytest.mark.parametrize(
     "permissions",
-    [["query:execute", "source:read"], ["service:*:metrics:read"], ["*:read"]],
+    [["query:execute", "source:read"], ["query:direct"], ["service:*:metrics:read"], ["*:read"]],
 )
 def test_reads_and_query_execute_load_scoped(tmp_path, permissions):
     config = RoleConfig.load(_roles_file(tmp_path, permissions))
@@ -72,7 +72,14 @@ def test_the_shipped_org_viewer_still_loads():
 
     assert org_viewer.scoped is True
     assert scoped_role_refusal("org_viewer", org_viewer.permissions) is None
-    assert len(org_viewer.permissions) == 5
+    assert sorted(org_viewer.permissions) == [
+        "dashboard:read",
+        "query:execute",
+        "query:read",
+        "sampler:read",
+        "source:read",
+        "usage:read",
+    ]
 
 
 @pytest.mark.parametrize("write", WRITES)

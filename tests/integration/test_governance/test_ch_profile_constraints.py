@@ -101,6 +101,8 @@ def tier_user(ch_client, ch_params, clickhouse_test_database):
     finally:
         ch_client.command(f"DROP USER IF EXISTS `{user}`")
         ch_client.command(f"DROP QUOTA IF EXISTS `{tier.quota_name()}`")
+        ch_client.command(f"DROP QUOTA IF EXISTS `{tier.client_key_quota_name()}`")
+        ch_client.command(f"DROP ROLE IF EXISTS `{tier.client_key_role()}`")
         ch_client.command(f"DROP ROLE IF EXISTS `{tier.role()}`")
         ch_client.command(f"DROP SETTINGS PROFILE IF EXISTS `{tier.profile()}`")
 

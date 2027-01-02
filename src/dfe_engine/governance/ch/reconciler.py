@@ -773,6 +773,7 @@ class ChRbacReconciler:
             if existing_roles is None
             else {*existing_roles, tenant_role()}
             | {t.role() for t in tiers}
+            | {t.client_key_role() for t in tiers if t.has_client_key_quota()}
             | {r.role() for r in service_roles}
         )
         return stmts + self._render_users(
@@ -781,6 +782,7 @@ class ChRbacReconciler:
             default_analyst,
             org_hashes,
             group_hashes,
+            tiers=tiers,
             available=available,
             missing=missing_roles if missing_roles is not None else [],
             after=policies if former else (),
@@ -794,13 +796,19 @@ class ChRbacReconciler:
         org_hashes: dict[str, str],
         group_hashes: dict[str, str],
         *,
+        tiers: list[Any],
         available: set[str] | None,
         missing: list[str],
         after: Collection[str] = (),
         pin_names: Collection[str] = (),
         tenant_roles: Collection[str] = (),
     ) -> list[str]:
-        """Each org user, then each group user, that has a password hash."""
+        """Each org user, then each group user, that has a password hash.
+
+        Only a group user holds its tier's client key role. An org user's password is
+        handed out, so a client key it sends is its holder's own choice.
+        """
+        client_key_roles = {t.name: t.client_key_role() for t in tiers if t.has_client_key_quota()}
 
         def pinned(user: str, pw_hash: str, tier_role: str, org_ids: list[str], extra=()):
             absent = [
@@ -835,11 +843,14 @@ class ChRbacReconciler:
         for b in bindings:
             if b.group not in group_hashes:
                 continue
-            tier_role = role_name(b.tier or default_analyst)
-            org = orgs_by_name.get(b.org) if b.org else None
+            tier = b.tier or default_analyst
+            # A binding to an org not listed raises, as no org ids would mean no tenant pin.
+            org = orgs_by_name[b.org] if b.org else None
             org_ids = org_tenant_ids(org) if org is not None else []
             extra = [role_name(r) for r in getattr(b, "ch_roles", [])]
-            stmts += pinned(b.user(), group_hashes[b.group], tier_role, org_ids, extra)
+            if tier in client_key_roles:
+                extra.append(client_key_roles[tier])
+            stmts += pinned(b.user(), group_hashes[b.group], role_name(tier), org_ids, extra)
         return stmts
 
     def _repin_users(
@@ -857,9 +868,11 @@ class ChRbacReconciler:
         pin_names = {name for *_, using in policies for name in _SETTING_READ.findall(using)}
         tenant_roles = {role for _, _, _, roles, _ in policies for role in roles}
         present = self._existing_org_users() | self._existing_group_users()
-        orgs = [o for o in orgs if org_user_name(o.name) in present]
         bindings = [b for b in bindings if b.user() in present]
-        org_hashes, group_hashes = self._user_hashes(orgs, bindings, result)
+        # A group's org may have no user of its own yet, so orgs itself stays whole.
+        org_hashes, group_hashes = self._user_hashes(
+            [o for o in orgs if org_user_name(o.name) in present], bindings, result
+        )
         missing: list[str] = []
         stmts = self._render_users(
             orgs,
@@ -867,6 +880,7 @@ class ChRbacReconciler:
             _default_tier_name(tiers, "analyst"),
             org_hashes,
             group_hashes,
+            tiers=tiers,
             available=self._existing_roles(),
             missing=missing,
             pin_names=sorted(pin_names),

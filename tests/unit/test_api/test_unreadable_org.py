@@ -178,6 +178,17 @@ def test_a_write_that_needs_the_file_is_503_and_changes_nothing(
             json={"name": "more", "org": "acme", "groups": ["acme-viewers"]},
         ),
         client.put("/api/v1/system/organisation", headers=new, json={"name": "acme"}),
+        client.post(
+            "/api/v1/auth/groups",
+            headers=admin_headers,
+            json={"name": "readers", "org_ids": ["acme"], "roles": ["org_viewer"]},
+        ),
+        # A tenant id held in the unread file could be any org's.
+        client.post(
+            "/api/v1/auth/groups",
+            headers=admin_headers,
+            json={"name": "readers", "org_ids": ["acme-prod"], "roles": ["org_viewer"]},
+        ),
     ]
 
     assert [(r.status_code, "acme.yaml" in r.text) for r in refused] == [(503, True)] * len(refused)

@@ -199,6 +199,8 @@ class Group(BaseModel):
     """That provider's id for the group (Google group key, Entra object ID). Needs a provider."""
     org_ids: list[str] = Field(default_factory=list)
     """Organisation IDs this group has access to (empty means no org-scoped access)."""
+    ch_tier: str = ""
+    """The ClickHouse tier the group's user holds (empty for the default analyst tier)."""
     attributes: dict[str, Any] = Field(default_factory=dict)
     """Free-form NON-sensitive attributes (nested JSON, KVP is the floor).
 
@@ -383,6 +385,8 @@ class GroupStore:
         scope: str = GROUP_SCOPE_SYSTEM,
         source_provider: str = "",
         source_id: str = "",
+        ch_tier: str = "",
+        org_ids: Iterable[str] = (),
     ) -> Group:
         """Create a new group and persist it to YAML.
 
@@ -394,6 +398,8 @@ class GroupStore:
             scope: ``system`` or ``org:<name>``.
             source_provider: The OIDC provider whose group this is, empty for a local group.
             source_id: That provider's id for the group.
+            ch_tier: The ClickHouse tier the group's user holds, empty for the default.
+            org_ids: The orgs the group names, each by name or tenant id, de-duplicated in order.
 
         Raises:
             GroupExistsError: A group file already holds this name in any case, loadable or not.
@@ -422,6 +428,8 @@ class GroupStore:
             scope=scope,
             source_provider=source_provider,
             source_id=source_id,
+            ch_tier=ch_tier,
+            org_ids=list(dict.fromkeys(org_ids)),
         )
         # Ahead of the write, so no group reads what an earlier one of its name saved.
         self.finish_delete(name)
@@ -500,8 +508,8 @@ class GroupStore:
         """Update one or more fields on an existing group and persist.
 
         Accepted keyword arguments: ``roles``, ``description``, ``members``,
-        ``org_ids``, ``scope``, and the ``source_provider`` / ``source_id`` the
-        OIDC group sync and SCIM record.
+        ``org_ids``, ``scope``, ``ch_tier``, and the ``source_provider`` / ``source_id``
+        the OIDC group sync and SCIM record.
 
         Args:
             name: Group to update.

@@ -104,7 +104,7 @@ flowchart LR
 | OIDC headers | `X-Oidc-Subject` | `X-Oidc-Groups` |
 | Password login | `POST /auth/login` | The account's |
 | Bearer JWT | The verified `sub` | The account's |
-| API key | `X-API-Key`, or `Authorization` on the SCIM routes | The key's `groups` field |
+| API key | `X-API-Key`, or `Authorization` on the SCIM routes and [`/mcp`](../reference/mcp.md) | The key's `groups` field |
 
 - OIDC headers are read when `auth.trust_proxy_auth_headers` is on and `X-Oidc-Groups` is recorded on the account the sign-in binds.
 - A password login checks `AccountStore.verify_password()` and an API key checks `APIKeyStore.verify()`.
@@ -125,8 +125,8 @@ A link names its provider. A group with a `source_id` and no `source_provider` w
 
 Okta and Entra work with their default attribute mappings. To connect one:
 
-1. Create an API key whose group has a role that can write accounts and groups. Keep it as you would an admin's password: whoever holds it can create, change and turn off accounts. A create or a group change needs the rights to grant the roles it brings.
-2. In the IdP's provisioning settings, set the base URL to `https://<engine host>/api/v1/scim/v2` and the token to the API key. The SCIM routes take the key in `Authorization`, with or without `Bearer`. Every other route takes it in `X-API-Key` alone.
+1. Create an API key whose group has a role that can write accounts and groups. Keep it as you would an admin's password: whoever holds it can create, change and turn off accounts. A create or a group change needs the rights to grant the roles it brings. The connector's key isn't held to the [rule on groups that decide what ClickHouse reads](rbac-groups.md#account-and-group-writes). A person calling the SCIM routes is.
+2. In the IdP's provisioning settings, set the base URL to `https://<engine host>/api/v1/scim/v2` and the token to the API key. The SCIM routes take the key in `Authorization`, with or without `Bearer`.
 3. Bind the connector to the OIDC provider people sign in through: `auth.source_provider_bindings` of `{"scim": "<provider>"}`. This step is required. Only that provider's sign-ins join provisioned accounts, and with no binding none do: a first sign-in with a provisioned address gets `401 email_held`.
 4. List the email domain in that provider's `trusted_email_domains`.
 5. Give each pushed group a role. A group arrives with none, and a person who holds no role can't sign in. Its name can hold letters, digits, `.`, `_` and `-`.

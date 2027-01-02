@@ -161,3 +161,6 @@ _.retired_names, _.retired_attributes, _.ch_overrides
 
 # What a feed type calls on the data it parses.
 _.refuse_deep
+
+# The MCP SDK calls it on the token verifier it is given.
+_.verify_token

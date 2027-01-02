@@ -115,9 +115,11 @@ pipeline_scopes = {
 query_scopes = {
     "query_read": "query:read",
     "query_execute": "query:execute",
+    # Named alone: query:* does not grant it (NAMED_ONLY_ACTIONS).
+    "query_direct": "query:direct",
 }
 
-# Arbitrary SQL as the engine's own ClickHouse user: outside query:* so only a bare * grants it.
+# Object-store listings with the engine's own credentials: only a bare * grants it.
 raw_query_scopes = {
     "raw_query_execute": "raw_query:execute",
 }

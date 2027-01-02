@@ -253,7 +253,7 @@
           "Auth"
         ],
         "summary": "Get Me",
-        "description": "Get the current authenticated user's info.\n\nA session on an issued password reports the flag and no roles, permissions,\ngroups or orgs, because its token carries none until the change.\n\n``hyperdx_role`` and ``hyperdx_identity`` are what dfe-hyperdx takes a\nsession's dashboard role and team from. It caches this answer for 30 seconds,\nso a group change reaches dfe-hyperdx in that window rather than at token expiry.",
+        "description": "Get who the caller is, its org, its roles and what those let it do.\n\nA session on an issued password reports the flag and no roles, permissions,\ngroups or orgs, because its token carries none until the change.\n\n``hyperdx_role`` and ``hyperdx_identity`` are what dfe-hyperdx takes a\nsession's dashboard role and team from. It caches this answer for 30 seconds,\nso a group change reaches dfe-hyperdx in that window rather than at token expiry.",
         "operationId": "auth.me.list",
         "responses": {
           "200": {
@@ -297,11 +297,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "auth",
           "resource": "me",
@@ -315,8 +310,19 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "mcp": {
+            "tool": "dfe_my_access",
+            "read_only": true,
+            "destructive": false,
+            "task": false
           }
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/api/v1/auth/permissions": {
@@ -3337,7 +3343,7 @@
           "Groups"
         ],
         "summary": "Update Group",
-        "description": "Update group roles, description, members or IdP link (group:write at the group's scope).",
+        "description": "Update group roles, description, members, IdP link, orgs or ClickHouse tier (group:write at the group's scope).",
         "operationId": "auth.groups.apply",
         "parameters": [
           {
@@ -8312,7 +8318,7 @@
           "Sources"
         ],
         "summary": "List Sources",
-        "description": "List sources with pagination, search, filtering, and a full object tree.\n\nThe landing source (``main``) is always the first item when it is in the\nresult set. Remaining sources keep the requested sort. A caller held to its\norgs does not see a fetcher source bound to another org.",
+        "description": "List the sources: the kinds of data held, each with its own table of events.\n\nThe landing source (``main``), where events arrive first, is listed first. A\ncaller held to its orgs doesn't see a source bound to another org. The full form\nadds ``objects``, a folder tree of every match on top of the page. The basic form\nleaves it empty, which is enough to find a source.",
         "operationId": "sources.list",
         "parameters": [
           {
@@ -8412,6 +8418,17 @@
               "title": "Search"
             },
             "description": "Text matched against description, display_name, source"
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/View",
+              "description": "basic: the fields a listing needs. full: every field.",
+              "default": "full"
+            },
+            "description": "basic: the fields a listing needs. full: every field."
           }
         ],
         "responses": {
@@ -8466,11 +8483,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "sources",
           "resource": "sources",
@@ -8483,6 +8495,12 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "mcp": {
+            "tool": "dfe_sources_list",
+            "read_only": true,
+            "destructive": false,
+            "task": false
           },
           "action": "source:read",
           "list": {
@@ -8520,7 +8538,12 @@
               ]
             }
           }
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": [
@@ -9517,7 +9540,7 @@
           "Sources"
         ],
         "summary": "Get Source Schema Columns",
-        "description": "Get composed schema columns for a source version (profile + meta/derived/additional).",
+        "description": "List the columns of a source's table, each with its type, use case and description.",
         "operationId": "sources.columns.list",
         "parameters": [
           {
@@ -9644,11 +9667,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "sources",
           "resource": "columns",
@@ -9663,6 +9681,12 @@
             "aliases": [],
             "positional": []
           },
+          "mcp": {
+            "tool": "dfe_sources_columns_list",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
           "action": "source:read",
           "list": {
             "page_size": {
@@ -9673,7 +9697,12 @@
             "skip": true,
             "filter": false
           }
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/api/v1/sources/{name}/build": {
@@ -18648,7 +18677,7 @@
           "hunts"
         ],
         "summary": "List Hunts",
-        "description": "List persisted hunt configurations, each with its run state, paginated.\n\nRun state comes from ONE ClickHouse read across every listed hunt: the watermark\n(last run), the lease (running now), hunt_state (too aggressive) and hunt_run\n(rows the last run wrote, and the ``error`` of a newest fire that failed). Next due is\nderived, not stored. A hunt naming a rule with no stored rule file carries\n``missing_rules``, and an ``error`` where the runner can't fire it without the rule.\nOne whose file doesn't read is listed by its name, with an ``error``.",
+        "description": "List the hunts: the scheduled detections, each with its rules and how it last ran.\n\nEach says when it last ran and is next due, whether it's running now, how many\nrows its last run wrote, and the ``error`` if its newest run failed. A hunt naming\na rule with no stored rule file carries ``missing_rules``, and an ``error`` where it\ncan't run without the rule. One whose file doesn't read is listed by its name,\nwith an ``error``.",
         "operationId": "hunts.list",
         "parameters": [
           {
@@ -18802,11 +18831,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "hunts",
           "resource": "hunts",
@@ -18819,6 +18843,12 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "mcp": {
+            "tool": "dfe_hunts_list",
+            "read_only": true,
+            "destructive": false,
+            "task": false
           },
           "action": "hunt:read",
           "list": {
@@ -18857,7 +18887,12 @@
               ]
             }
           }
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       },
       "post": {
         "tags": [
@@ -18956,7 +18991,7 @@
           "hunts"
         ],
         "summary": "List Hunt Executions",
-        "description": "List one hunt's finished fires, newest first.\n\nEach item is one fire, named ``{hunt}:{fire}``: how many rows it wrote, the error\nwhen it failed, how long it took, and the alert-volume estimate over its cost\nwindow. The rows\nthemselves are not returned. A run-now that is still queued is not a fire yet,\nand a one-off rule run is not a hunt fire, so neither appears here.\n\n503 is reserved for ClickHouse actually being unreachable.",
+        "description": "List one hunt's finished runs, newest first, with how much each detected.\n\nEach item is one run: how many detection rows it wrote, its alert, the error if\nit failed, how long it took and an estimate of its alert volume. The rows\nthemselves are in the hunt's ``target_table``. A run that's still queued and a\none-off rule run aren't listed.\n\n503 means ClickHouse can't be reached.",
         "operationId": "hunts.executions.list",
         "parameters": [
           {
@@ -19065,11 +19100,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "hunts",
           "resource": "executions",
@@ -19084,6 +19114,12 @@
             "aliases": [],
             "positional": []
           },
+          "mcp": {
+            "tool": "dfe_hunts_executions_list",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
           "action": "hunt:read",
           "list": {
             "page_size": {
@@ -19094,7 +19130,12 @@
             "skip": true,
             "filter": false
           }
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/api/v1/hunts/{name}": {
@@ -19103,7 +19144,7 @@
           "hunts"
         ],
         "summary": "Get Hunt",
-        "description": "Get full hunt configuration by file name, with the runner's stop on it if any.\n\nEach rule item carries the stored rule's description. A hunt naming a rule with\nno stored rule file carries ``missing_rules``, and an ``error`` where the runner can't\nfire it without the rule. That item's description is absent. Any other ``error`` is why the hunt's newest fire failed.\n``missed_rules`` are those the last completed fire ran without.",
+        "description": "Get one hunt: its schedule, source and target tables, customers and rules.\n\nEach rule carries its title, severity and description, which are blank for a rule\nwith no stored rule file. ``missing_rules`` names those rules, and ``missed_rules``\nthose the last completed run went without. ``error`` says why the hunt can't run or\nwhy its newest run failed, and ``auto_disabled_reason`` why it was stopped.",
         "operationId": "hunts.get",
         "parameters": [
           {
@@ -19168,11 +19209,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "hunts",
           "resource": "hunts",
@@ -19186,8 +19222,19 @@
             "aliases": [],
             "positional": []
           },
+          "mcp": {
+            "tool": "dfe_hunts_get",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
           "action": "hunt:read"
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       },
       "put": {
         "tags": [
@@ -19688,7 +19735,7 @@
           "queries"
         ],
         "summary": "List Views",
-        "description": "List available parameterized views.",
+        "description": "List the query views: the saved, parameterized queries this deployment offers.\n\nEach has its name and the parameters it takes. The basic form leaves\n``create_sql`` empty. Ask for the full form, or get the one view, to read its SQL.\nA caller held to its orgs sees only the views that take ``org_id``.",
         "operationId": "queries.views",
         "parameters": [
           {
@@ -19752,6 +19799,17 @@
               "title": "Skip"
             },
             "description": "Items to skip, after page_token"
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/View",
+              "description": "basic: the fields a listing needs. full: every field.",
+              "default": "basic"
+            },
+            "description": "basic: the fields a listing needs. full: every field."
           }
         ],
         "responses": {
@@ -19806,11 +19864,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "queries",
           "resource": "queries",
@@ -19824,6 +19877,12 @@
             "aliases": [],
             "positional": []
           },
+          "mcp": {
+            "tool": "dfe_queries_views",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
           "action": "query:read",
           "list": {
             "page_size": {
@@ -19834,7 +19893,12 @@
             "skip": true,
             "filter": false
           }
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/api/v1/queries/views/namespaces": {
@@ -19843,7 +19907,7 @@
           "queries"
         ],
         "summary": "List Namespaces",
-        "description": "List available view namespaces.",
+        "description": "List the namespaces of the views the caller may see.",
         "operationId": "queries.views.namespaces",
         "parameters": [
           {
@@ -19981,7 +20045,7 @@
           "queries"
         ],
         "summary": "Get View",
-        "description": "Get a specific view definition with parameters and metadata.",
+        "description": "Get one query view: its SQL, and each parameter's name, type and allowed values.",
         "operationId": "queries.views.get",
         "parameters": [
           {
@@ -19990,8 +20054,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "The view's name, such as dfe_v_analytics_user_activity, or its label, such as analytics/user_activity. An MCP tool takes the name only.",
               "title": "Label"
-            }
+            },
+            "description": "The view's name, such as dfe_v_analytics_user_activity, or its label, such as analytics/user_activity. An MCP tool takes the name only."
           }
         ],
         "responses": {
@@ -20046,11 +20112,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "queries",
           "resource": "views",
@@ -20065,8 +20126,19 @@
             "aliases": [],
             "positional": []
           },
+          "mcp": {
+            "tool": "dfe_queries_views_get",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
           "action": "query:read"
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/api/v1/queries/views/{label}/execute": {
@@ -20075,7 +20147,7 @@
           "queries"
         ],
         "summary": "Execute View",
-        "description": "Execute a parameterized view and return JSON results.\n\nThe ``org_id`` parameter is always injected from the authenticated\nuser's context -- it cannot be overridden by the client. It is the org the\nsession's account is bound to, and a view taking it runs only when the caller's\ngroups grant that org or it reads every org (``granted_bound_org``). Any other\nview needs ``query:execute`` at system scope.",
+        "description": "Run one query view and return its rows. It only reads.\n\nSend ``params`` with a value for each parameter the view declares, except the\nreserved ones. ``org_id`` is always the caller's own org, whatever is sent. Send\n``options.limit`` to keep the answer small. ``has_more`` says the answer filled its\nlimit, so there may be more rows, and ``next_offset`` is the ``options.offset`` that\ngets them. Where ``next_offset`` is null, narrow the time range or raise\n``options.limit``.\n\nA view that takes ``org_id`` needs a caller bound to an org its groups grant. Any\nother view needs the ``admin`` role.",
         "operationId": "queries.views.execute",
         "parameters": [
           {
@@ -20084,8 +20156,10 @@
             "required": true,
             "schema": {
               "type": "string",
+              "description": "The view's name, such as dfe_v_analytics_user_activity, or its label, such as analytics/user_activity. An MCP tool takes the name only.",
               "title": "Label"
-            }
+            },
+            "description": "The view's name, such as dfe_v_analytics_user_activity, or its label, such as analytics/user_activity. An MCP tool takes the name only."
           }
         ],
         "requestBody": {
@@ -20150,11 +20224,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "queries",
           "resource": "views",
@@ -20163,14 +20232,123 @@
             "views"
           ],
           "verb": "execute",
-          "read_only": false,
+          "read_only": true,
           "cli": {
             "hidden": false,
             "aliases": [],
             "positional": []
           },
+          "mcp": {
+            "tool": "dfe_queries_views_execute",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
           "action": "query:execute"
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
+      }
+    },
+    "/api/v1/queries/sql": {
+      "post": {
+        "tags": [
+          "queries"
+        ],
+        "summary": "Run Read-Only SQL",
+        "description": "Run the caller's own read-only SQL as its group's ClickHouse user.\n\nThe group that grants ``query:direct`` names the user, and ClickHouse holds that user\nto reads, to its org's rows, and to its tier's limits and quota. Each person has a\nquota count of their own, and the API keys of one group share one. An error says what\nto change, with ClickHouse's own code in ``clickhouse_code``.\n\n``SETTINGS``, ``EXPLAIN``, ``SAMPLE``, ``system.tables``, ``information_schema``, table\nfunctions that read stored data, and virtual columns that count rows need a group that\ncovers the whole platform.\n\nOff unless ``query_views.direct_sql.enabled`` is set.",
+        "operationId": "queries.sql",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DirectSqlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DirectSqlResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session: the credentials are missing, invalid or expired, or the account behind them is disabled or blocked",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Refused: the session lacks the action this route checks, or its account must replace an issued password first. A SCIM route answers a refused action in the RFC 7644 error envelope",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Problem details (RFC 9457)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        },
+        "x-scalo": {
+          "group": "queries",
+          "resource": "queries",
+          "hierarchy": [
+            "queries"
+          ],
+          "verb": "sql",
+          "read_only": true,
+          "cli": {
+            "hidden": false,
+            "aliases": [],
+            "positional": []
+          },
+          "mcp": {
+            "tool": "dfe_queries_sql",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
+          "action": "query:direct"
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/api/v1/queries/raw": {
@@ -20179,7 +20357,7 @@
           "queries"
         ],
         "summary": "Execute Raw Query",
-        "description": "Execute a raw query against a registered datasource adapter.\n\nThis is the lower-level query path -- for ad-hoc queries against\ndatasource adapters rather than parameterized views. The SQL runs as the\nengine's own ClickHouse user, so it requires ``raw_query:execute``, which no\nbuilt-in role but ``admin`` holds, and ClickHouse runs it read-only.\n\nIt returns at most ``options.limit`` rows, or ``query_views.default_limit``,\ncapped at ``query_views.max_limit``, with ``has_more`` set when the query had\nmore. The datasource stops reading past the cap.",
+        "description": "List the objects under a prefix of a storage datasource.\n\nIt runs no SQL: a query view or ``POST /queries/sql`` reads ClickHouse. It needs\n``raw_query:execute``, which no built-in role but ``admin`` holds.\n\nIt returns at most ``options.limit`` rows, or ``query_views.default_limit``,\ncapped at ``query_views.max_limit``, with ``has_more`` set when there were more.",
         "operationId": "queries.raw",
         "requestBody": {
           "content": {
@@ -23260,7 +23438,7 @@
           "schemas"
         ],
         "summary": "Get Schema Vocabulary",
-        "description": "The primitives, use cases, attributes and override types a column may use.",
+        "description": "Get what a column's type, use case and attribute values mean, and every value each may take.",
         "operationId": "schemas.vocabulary",
         "responses": {
           "200": {
@@ -23304,11 +23482,6 @@
             }
           }
         },
-        "security": [
-          {
-            "BearerAuth": []
-          }
-        ],
         "x-scalo": {
           "group": "schemas",
           "resource": "schemas",
@@ -23322,8 +23495,19 @@
             "aliases": [],
             "positional": []
           },
+          "mcp": {
+            "tool": "dfe_schemas_vocabulary",
+            "read_only": true,
+            "destructive": false,
+            "task": false
+          },
           "action": "schema:read"
-        }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ]
       }
     },
     "/api/v1/schemas/definitions/{schema_path}/versions/columns": {
@@ -24906,7 +25090,7 @@
           "schemas"
         ],
         "summary": "Sample Source Rows",
-        "description": "Return random sample rows for a source, scoped to its match rule.\n\nResolves the requested ``version`` (or the source's current version). A\nversion with a ``meta_schema`` uses ``db.<source>`` only after that version\nis deployed and the table exists. Otherwise rows are read from\n``db.<landing>`` filtered by the version's match rule.\n\nIntended for inspecting real data while authoring a match condition or CEL\nbefore promoting any JSON path -- a row-level companion to the per-path\n``?samples=N`` on ``/json-paths``.\n\nA caller without a platform grant holding ``schema:read`` reads only its own\norgs' rows, as the sampler holds it, and a table it cannot be held on is 403.",
+        "description": "Return a few random rows of a source's real data, to see what its fields hold.\n\n``table`` names the table they came from: the source's own once its version is\ndeployed, else the landing table, filtered by the source's match rule.\n\nA caller without ``schema:read`` across the whole deployment gets only its own\norgs' rows, and 403 on a table that can't be split by org.",
         "operationId": "schemas.sample-rows",
         "parameters": [
           {
@@ -25015,6 +25199,12 @@
             "hidden": false,
             "aliases": [],
             "positional": []
+          },
+          "mcp": {
+            "tool": "dfe_sources_sample_rows",
+            "read_only": true,
+            "destructive": false,
+            "task": false
           },
           "action": "schema:read"
         },
@@ -45269,6 +45459,23 @@
             "title": "Source Provider",
             "description": "The provider whose logins the source ID answers, required with a source ID: an OIDC provider name, a key or value of auth.source_provider_bindings, 'scim' or, while auth.trust_proxy_auth_headers is on, auth.proxy_provider. At most 512 characters.",
             "default": ""
+          },
+          "ch_tier": {
+            "type": "string",
+            "maxLength": 128,
+            "title": "Ch Tier",
+            "description": "The ClickHouse tier the group's user holds, by its name in the dfe-schemas catalogue, such as analyst_tier_3. Empty for the default analyst tier. A group whose roles hold query:direct takes a read-only tier. Setting or changing it needs system:write system-wide.",
+            "default": ""
+          },
+          "org_ids": {
+            "items": {
+              "type": "string",
+              "maxLength": 128,
+              "pattern": "^[^\\s,\\x00-\\x1f\\x7f](?:[^,\\x00-\\x1f\\x7f]*[^\\s,\\x00-\\x1f\\x7f])?$"
+            },
+            "type": "array",
+            "title": "Org Ids",
+            "description": "The orgs the group names, each by its name or one of its tenant ids. On a system-wide group, org_viewer and a scoped role reach these orgs alone, and any other role reaches every org. A group holding only such roles gets a ClickHouse user when these name exactly one org. Setting or changing them needs system:write system-wide."
           }
         },
         "additionalProperties": false,
@@ -46066,6 +46273,151 @@
         ],
         "title": "DetachResponse",
         "description": "What detaching a provider deleted, orphaned and disabled."
+      },
+      "DirectSqlRequest": {
+        "properties": {
+          "sql": {
+            "type": "string",
+            "maxLength": 262144,
+            "minLength": 1,
+            "title": "Sql",
+            "description": "One ClickHouse statement with no FORMAT clause. ClickHouse runs reads alone",
+            "examples": [
+              "SELECT count() FROM main WHERE _timestamp > {since:DateTime64}"
+            ]
+          },
+          "parameters": {
+            "patternProperties": {
+              "^[A-Za-z_]\\w*$": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "number"
+                  },
+                  {
+                    "type": "string"
+                  }
+                ]
+              }
+            },
+            "type": "object",
+            "title": "Parameters",
+            "description": "Values for the statement's {name:Type} placeholders, by name. At most 57344 bytes in all once URL-encoded: put a longer list in the SQL"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 1.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limit",
+            "description": "Most rows to return: query_views.default_limit where unset, and never more than query_views.max_limit"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "sql"
+        ],
+        "title": "DirectSqlRequest",
+        "description": "One read-only statement, and the values and row limit it runs with."
+      },
+      "DirectSqlResponse": {
+        "properties": {
+          "rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "type": "array",
+            "title": "Rows",
+            "description": "Result rows"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Columns",
+            "description": "Column names"
+          },
+          "row_count": {
+            "type": "integer",
+            "title": "Row Count",
+            "description": "Number of rows returned"
+          },
+          "query_duration_ms": {
+            "type": "integer",
+            "title": "Query Duration Ms",
+            "description": "Execution time in milliseconds"
+          },
+          "has_more": {
+            "type": "boolean",
+            "title": "Has More",
+            "description": "Whether more rows are available",
+            "default": false
+          },
+          "next_offset": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Offset",
+            "description": "Next offset for pagination"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id",
+            "description": "Request correlation ID"
+          },
+          "group": {
+            "type": "string",
+            "title": "Group",
+            "description": "The group whose ClickHouse user ran the SQL"
+          },
+          "org": {
+            "type": "string",
+            "title": "Org",
+            "description": "The org that user reads, empty for the whole platform"
+          },
+          "tier": {
+            "type": "string",
+            "title": "Tier",
+            "description": "The ClickHouse tier whose limits and quota applied"
+          }
+        },
+        "type": "object",
+        "required": [
+          "rows",
+          "columns",
+          "row_count",
+          "query_duration_ms",
+          "group",
+          "org",
+          "tier"
+        ],
+        "title": "DirectSqlResponse",
+        "description": "The rows, and whose ClickHouse user read them."
       },
       "DisabledAccountInfo": {
         "properties": {
@@ -47931,6 +48283,19 @@
           "source_provider": {
             "type": "string",
             "title": "Source Provider"
+          },
+          "ch_tier": {
+            "type": "string",
+            "title": "Ch Tier",
+            "description": "Empty for the default analyst tier"
+          },
+          "org_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Org Ids",
+            "description": "The orgs the group names, by name or tenant id"
           }
         },
         "type": "object",
@@ -47941,7 +48306,9 @@
           "members",
           "scope",
           "source_id",
-          "source_provider"
+          "source_provider",
+          "ch_tier",
+          "org_ids"
         ],
         "title": "GroupResponse",
         "description": "A group as the API returns it."
@@ -56311,15 +56678,15 @@
           "datasource": {
             "type": "string",
             "title": "Datasource",
-            "description": "Datasource URI (e.g. 'clickhouse:default')",
+            "description": "Storage datasource URI, as s3:<bucket> or minio:<bucket>",
             "examples": [
-              "clickhouse:default"
+              "s3:my-bucket"
             ]
           },
           "query": {
             "type": "string",
             "title": "Query",
-            "description": "Query label or identifier"
+            "description": "The prefix to list"
           },
           "params": {
             "anyOf": [
@@ -56352,7 +56719,7 @@
           "query"
         ],
         "title": "RawQueryRequest",
-        "description": "Request for raw query execution against a datasource adapter."
+        "description": "Request for a listing from a storage datasource."
       },
       "RbacScope": {
         "type": "string",
@@ -56411,6 +56778,7 @@
           "pipeline:write",
           "query:read",
           "query:execute",
+          "query:direct",
           "raw_query:execute",
           "repository:read",
           "repository:write",
@@ -56510,6 +56878,7 @@
           "pipeline_write",
           "query_read",
           "query_execute",
+          "query_direct",
           "raw_query_execute",
           "repository_read",
           "repository_write",
@@ -66193,6 +66562,36 @@
             ],
             "title": "Source Provider",
             "description": "Replace the source provider; omit to keep it. The provider whose logins the source ID answers, required with a source ID: an OIDC provider name, a key or value of auth.source_provider_bindings, 'scim' or, while auth.trust_proxy_auth_headers is on, auth.proxy_provider. At most 512 characters."
+          },
+          "ch_tier": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ch Tier",
+            "description": "Replace the ClickHouse tier; omit to keep it. The ClickHouse tier the group's user holds, by its name in the dfe-schemas catalogue, such as analyst_tier_3. Empty for the default analyst tier. A group whose roles hold query:direct takes a read-only tier. Setting or changing it needs system:write system-wide."
+          },
+          "org_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "maxLength": 128,
+                  "pattern": "^[^\\s,\\x00-\\x1f\\x7f](?:[^,\\x00-\\x1f\\x7f]*[^\\s,\\x00-\\x1f\\x7f])?$"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Org Ids",
+            "description": "Replace the orgs; omit to keep them. The orgs the group names, each by its name or one of its tenant ids. On a system-wide group, org_viewer and a scoped role reach these orgs alone, and any other role reaches every org. A group holding only such roles gets a ClickHouse user when these name exactly one org. Setting or changing them needs system:write system-wide."
           }
         },
         "type": "object",
@@ -67279,6 +67678,15 @@
         ],
         "title": "VersionSummary",
         "description": "One published version of an artefact."
+      },
+      "View": {
+        "type": "string",
+        "enum": [
+          "basic",
+          "full"
+        ],
+        "title": "View",
+        "description": "How much of a resource a read returns."
       },
       "ViewDefinition": {
         "properties": {

@@ -16,7 +16,7 @@ from typing import Annotated, NamedTuple
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
-from scalo.api import ProblemError
+from scalo.api import McpHints, ProblemError, scalo_extra
 from scalo.concurrency import run_blocking
 
 from dfe_engine.api.deps import (
@@ -603,9 +603,13 @@ async def logout(user: CurrentUser, request: Request, settings: Settings) -> Res
     return response
 
 
-@router.get("/me", response_model=UserResponse)
+@router.get(
+    "/me",
+    openapi_extra=scalo_extra(mcp=McpHints(tool="dfe_my_access")),
+    response_model=UserResponse,
+)
 async def get_me(user: CurrentUser, request: Request):
-    """Get the current authenticated user's info.
+    """Get who the caller is, its org, its roles and what those let it do.
 
     A session on an issued password reports the flag and no roles, permissions,
     groups or orgs, because its token carries none until the change.

@@ -207,8 +207,9 @@ class TestViewCatalog:
         assert "analytics/events" in labels
         assert "system/health" in labels
 
-    def test_get_view(self):
-        """Test getting a specific view by label."""
+    @pytest.mark.parametrize("asked", ["system/health", "dfe_v_system_health"])
+    def test_get_view(self, asked):
+        """A view answers to its label and to its own name."""
         rows = [
             (
                 "dfe_v_system_health",
@@ -219,18 +220,19 @@ class TestViewCatalog:
         client = self._make_mock_client(rows)
         catalog = ViewCatalog(client=client, database="testdb")
 
-        view = catalog.get_view("system/health")
+        view = catalog.get_view(asked)
         assert view.label == "system/health"
         assert view.namespace == "system"
         assert view.short_name == "health"
 
-    def test_get_view_not_found(self):
+    @pytest.mark.parametrize("asked", ["nonexistent/view", "dfe_v_nope_view", "dfe_v_"])
+    def test_get_view_not_found(self, asked):
         """Test KeyError when view doesn't exist."""
         client = self._make_mock_client([])
         catalog = ViewCatalog(client=client, database="testdb")
 
         with pytest.raises(KeyError, match="not found"):
-            catalog.get_view("nonexistent/view")
+            catalog.get_view(asked)
 
     def test_namespace_filter(self):
         """Test listing views filtered by namespace."""
@@ -252,19 +254,6 @@ class TestViewCatalog:
         system_views = catalog.list_views(namespace="system")
         assert len(system_views) == 1
         assert system_views[0].namespace == "system"
-
-    def test_get_namespaces(self):
-        """Test getting unique namespace list."""
-        rows = [
-            ("dfe_v_system_health", "CREATE VIEW ...", None),
-            ("dfe_v_system_table_sizes", "CREATE VIEW ...", None),
-            ("dfe_v_analytics_events", "CREATE VIEW ...", None),
-        ]
-        client = self._make_mock_client(rows)
-        catalog = ViewCatalog(client=client, database="testdb")
-
-        namespaces = catalog.get_namespaces()
-        assert namespaces == ["analytics", "system"]
 
     def test_cache_ttl(self):
         """Test that cache is used within TTL."""

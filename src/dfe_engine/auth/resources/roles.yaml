@@ -41,6 +41,7 @@ roles:
     description: "Search dashboards and query execution"
     resource_type: core
     permissions:
+      - "query:read"
       - "query:execute"
       - "source:read"
       - "sampler:read"
@@ -105,6 +106,7 @@ roles:
     description: "Administers one org's accounts and identity providers, holding an org viewer's reads. Bound only at an org's scope"
     resource_type: core
     permissions:
+      - "query:read"
       - "query:execute"
       - "source:read"
       - "sampler:read"
@@ -123,6 +125,7 @@ roles:
     description: "Org-restricted data viewer"
     resource_type: core
     permissions:
+      - "query:read"
       - "query:execute"
       - "source:read"
       - "sampler:read"

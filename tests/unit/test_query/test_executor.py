@@ -4,6 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from dfe_engine import settings as settings_module
 from dfe_engine.auth.models import Scope, ScopedGrant
 from dfe_engine.query.catalog import ViewCatalog
 from dfe_engine.query.executor import ViewExecutionError, ViewExecutor, ViewRequestError
@@ -14,6 +15,7 @@ from dfe_engine.query.models import (
     ViewDefinition,
     ViewParameter,
 )
+from dfe_engine.settings import AuthSettings, DFESettings
 from tests.unit.test_query.view_fakes import (
     ORG_ONLY,
     OneViewCatalog,
@@ -182,6 +184,31 @@ class TestViewExecutorSecurity:
         result = executor.execute("analytics/events", params={}, auth=auth)
         assert result.num_rows == 5
 
+    @pytest.mark.parametrize(
+        ("grants", "runs"),
+        [
+            pytest.param([("org_viewer", "tenant-123")], True, id="its-own-org"),
+            pytest.param([("org_viewer", "other-org")], False, id="another-org"),
+            pytest.param([("infra_viewer", "tenant-123")], False, id="no-query-role"),
+        ],
+    )
+    def test_a_role_bound_at_an_org_runs_that_orgs_isolated_view(self, grants, runs, monkeypatch):
+        live = DFESettings(env="test", auth=AuthSettings(enabled=True))
+        monkeypatch.setattr(settings_module, "get_settings", lambda: live)
+        catalog = MagicMock(spec=ViewCatalog)
+        catalog.get_view.return_value = _make_view_def()
+        client = MagicMock()
+        client.query.return_value = _make_query_result()
+        executor = ViewExecutor(restricted_client=client, catalog=catalog, database="testdb")
+        auth = _make_scoped_auth(*((role, _org(org)) for role, org in grants))
+
+        if runs:
+            assert executor.execute("analytics/events", params={}, auth=auth).num_rows == 5
+            return
+        with pytest.raises(AuthorizationError, match="access denied"):
+            executor.execute("analytics/events", params={}, auth=auth)
+        client.query.assert_not_called()
+
 
 def _org(org_id: str) -> Scope:
     return Scope(type="org", id=org_id)
@@ -323,39 +350,29 @@ class TestViewExecutorMetadata:
         assert result.metadata.store == "testdb"
         assert result.metadata.request_id == "req-001"
 
-    def test_has_more_when_full(self):
-        view_def = _make_view_def()
+    @pytest.mark.parametrize(
+        ("params", "rows", "has_more", "next_offset"),
+        [
+            pytest.param(ORG_ONLY, 100, True, 100, id="full"),
+            pytest.param(ORG_ONLY, 50, False, None, id="partial"),
+            pytest.param(None, 100, True, None, id="full-with-its-own-limit"),
+        ],
+    )
+    def test_a_full_page_names_an_offset_only_where_the_view_takes_one(
+        self, params, rows, has_more, next_offset
+    ):
         catalog = MagicMock(spec=ViewCatalog)
-        catalog.get_view.return_value = view_def
-
+        catalog.get_view.return_value = _make_view_def(params=params)
         client = MagicMock()
-        client.query.return_value = _make_query_result(num_rows=100)
-
+        client.query.return_value = _make_query_result(num_rows=rows)
         executor = ViewExecutor(
             restricted_client=client, catalog=catalog, database="testdb", default_limit=100
         )
-        auth = _make_auth(roles=["admin"])
-        result = executor.execute("analytics/events", params={}, auth=auth)
 
-        assert result.metadata.has_more is True
-        assert result.metadata.next_offset == 100
+        result = executor.execute("analytics/events", params={}, auth=_make_auth(roles=["admin"]))
 
-    def test_has_more_false_when_partial(self):
-        view_def = _make_view_def()
-        catalog = MagicMock(spec=ViewCatalog)
-        catalog.get_view.return_value = view_def
-
-        client = MagicMock()
-        client.query.return_value = _make_query_result(num_rows=50)
-
-        executor = ViewExecutor(
-            restricted_client=client, catalog=catalog, database="testdb", default_limit=100
-        )
-        auth = _make_auth(roles=["admin"])
-        result = executor.execute("analytics/events", params={}, auth=auth)
-
-        assert result.metadata.has_more is False
-        assert result.metadata.next_offset is None
+        assert result.metadata.has_more is has_more
+        assert result.metadata.next_offset == next_offset
 
 
 class TestViewExecutorListing:

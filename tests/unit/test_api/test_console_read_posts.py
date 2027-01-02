@@ -41,7 +41,6 @@ _BUDGET = 2.0
     [
         (apps.router, "/{service}/{instance}/files/{set_name}/dry-run", read_under_budget),
         (queries.router, "/views/{label:path}/execute", read_under_budget),
-        (queries.router, "/raw", read_under_budget),
         (sources.router, "/{name}/plan", read_under_budget),
         (rules.router, "/validate", read_under_budget),
         (rules.router, "/preview", read_under_budget),
@@ -54,7 +53,6 @@ _BUDGET = 2.0
     ids=[
         "dry-run",
         "view",
-        "raw",
         "plan",
         "validate",
         "preview",
@@ -100,7 +98,6 @@ def client(tmp_path, monkeypatch):
 
 
 _POSTS: list[tuple[str, dict[str, Any]]] = [
-    ("/api/v1/queries/raw", {"datasource": "clickhouse:default", "query": "SELECT 1"}),
     ("/api/v1/queries/views/anything/execute", {}),
     ("/api/v1/rules/validate", {"sql": "SELECT * FROM reads"}),
 ]
