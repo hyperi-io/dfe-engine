@@ -49,14 +49,24 @@ class PasswordFile:
         cls = gc.resource_class(self.rbac_class)
         return f"{cls.directory}/{self.name}{cls.suffix}"
 
+    @staticmethod
+    def _document(content: str) -> dict[str, Any]:
+        """The file's *content* as a mapping, where an empty file is an empty one."""
+        doc = yaml_load_string(content)
+        if doc is None:
+            return {}
+        if not isinstance(doc, dict):
+            raise ValueError("The file is not a YAML mapping")
+        return doc
+
     def password(self, content: str) -> dict[str, Any]:
         """The password's fields in the file's *content*, with an empty hash when it has none.
 
         Raises:
             Exception: The content doesn't load, which the YAML reader has no one type for, or
-                the password's section isn't a mapping.
+                the file or the password's section isn't a mapping.
         """
-        doc = yaml_load_string(content) or {}
+        doc = self._document(content)
         if self.section:
             doc = doc.get(self.section)
             doc = {} if doc is None else doc
@@ -75,7 +85,7 @@ class PasswordFile:
         if "\N{REPLACEMENT CHARACTER}" in content:
             raise ValueError("The file is not valid UTF-8")
         if not self.section:
-            Account.model_validate({**(yaml_load_string(content) or {}), "username": self.name})
+            Account.model_validate({**self._document(content), "username": self.name})
         return self.password(content)
 
     def value(self, content: str) -> str:

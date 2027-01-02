@@ -273,6 +273,9 @@ class ServiceConfigRegistry:
         """
         self.app_of(service)
         table = self._table_name(service, instance)
+        # An instance is a name, never a path.
+        if Path(table).name != table:
+            raise ConfigNotFoundError(f"Config not found for {service}/{instance}")
         config_data = self._store.get(table)
         path = self._config_directory / f"{table}.yaml"
         # The store skips a file it can't parse, which is not the same as none stored.

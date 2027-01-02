@@ -4,8 +4,11 @@ Uses FastAPI TestClient with tmp_path isolation for registries.
 Auth stores are bootstrapped via bootstrap_auth() with test accounts.
 """
 
-from collections.abc import Iterator
+import socket
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from common.hunt_files import store_rule_file
@@ -16,6 +19,7 @@ from dfe_engine.api.deps import _registries
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.governance.ch import reconciler
 from dfe_engine.hunts.rule_creation_service import RuleCreationService
+from dfe_engine.kafka.topics import TopicAdmin
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.query.executor import ViewExecutor
 from dfe_engine.settings import (
@@ -307,6 +311,38 @@ def sample_source() -> dict:
         "header": {"type": "timeseries", "version": "1.0.0"},
         "schema_config": {"engine": "MergeTree"},
     }
+
+
+@pytest.fixture
+def dead_broker() -> Iterator[str]:
+    """A broker address on this host that refuses every connection."""
+    # Bound and never listening, so nothing else can take the port while the test runs.
+    with socket.socket() as held:
+        held.bind(("127.0.0.1", 0))
+        yield f"127.0.0.1:{held.getsockname()[1]}"
+
+
+@pytest.fixture
+def hold_topic_listing(monkeypatch) -> Iterator[Callable[[], SimpleNamespace]]:
+    """Call it to hold every topic listing from then on until ``release`` is set.
+
+    A listing nobody released goes ahead after 60 s and is noted in ``gave_up``.
+    """
+    held = SimpleNamespace(reached=threading.Event(), release=threading.Event(), gave_up=[])
+    listing = TopicAdmin.list_topic_names
+
+    def list_when_released(admin: TopicAdmin, **kwargs):
+        held.reached.set()
+        if not held.release.wait(60):
+            held.gave_up.append(True)
+        return listing(admin, **kwargs)
+
+    def hold() -> SimpleNamespace:
+        monkeypatch.setattr(TopicAdmin, "list_topic_names", list_when_released)
+        return held
+
+    yield hold
+    held.release.set()
 
 
 @pytest.fixture

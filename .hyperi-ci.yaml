@@ -59,13 +59,10 @@ quality:
     ty: blocking
     ruff_docstrings: blocking
   dep_licenses:
-    # These wheels ship no licence file. The texts are upstream's, taken at the same version.
+    # This wheel ships no licence file. The text is upstream's, taken at the same version.
     overrides:
-      - {name: dnspython, version: "2.9.0", licence: ISC, reason: "upstream LICENSE at tag v2.9.0", licence_file: third_party/dnspython-2.9.0-LICENSE}
-      - {name: loguru, version: "0.7.3", licence: MIT, reason: "upstream LICENSE at tag 0.7.3", licence_file: third_party/loguru-0.7.3-LICENSE}
       - {name: scim2-models, version: "0.6.12", licence: Apache-2.0, reason: "LICENSE from the 0.6.12 sdist", licence_file: third_party/scim2-models-0.6.12-LICENSE}
       # Their metadata says only "BSD License", so the gate cannot name the variant.
-      - {name: cloudpickle, version: "3.1.2", licence: BSD-3-Clause, reason: "Q115 A: the wheel's licence text is BSD-3-Clause"}
       - {name: google-re2, version: "1.1.20261208", licence: BSD-3-Clause, reason: "Q477 A: upstream google/re2 is BSD-3-Clause"}
       - {name: requests-oauthlib, version: "2.0.0", licence: ISC, reason: "Q115 A: the wheel's metadata and upstream licence are ISC"}
       - {name: scipy, version: "1.18.1", licence: BSD-3-Clause, reason: "Q115 A: the wheel's LICENSE.txt is BSD-3-Clause, and its bundled GPL and LGPL runtimes are in the notices"}

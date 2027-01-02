@@ -470,6 +470,7 @@ permission POST /api/v1/auth/groups
 permission POST /api/v1/auth/groups/{name}/members
 permission POST /api/v1/governance/actions/{name}/invoke
 permission POST /api/v1/lifecycle/{name}
+permission POST /api/v1/sources/bulk
 permission PUT /api/v1/auth/accounts/me
 permission PUT /api/v1/auth/groups/{name}
 permission PUT /api/v1/repository/objects/{scope}/{scope_id}/{namespace}/{key}

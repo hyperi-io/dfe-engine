@@ -1049,7 +1049,7 @@ def test_breakglass_hash_commits_straight_to_main_in_dev(tmp_path):
 
 
 @pytest.mark.parametrize("mint_password", ["", "first-boot-password"])
-@pytest.mark.parametrize("broken", [_BAD_DATE, "breakglass: off\n"])
+@pytest.mark.parametrize("broken", [_BAD_DATE, "breakglass: off\n", "[]\n"])
 def test_a_breakglass_password_behind_a_broken_file_with_no_hash_settles_once_it_is_repaired(
     tmp_path, broken, mint_password
 ):

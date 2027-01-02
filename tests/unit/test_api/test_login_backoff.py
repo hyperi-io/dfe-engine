@@ -12,7 +12,6 @@ password waits too, and a flood of waiting attempts costs no bcrypt.
 """
 
 import secrets
-from functools import partial
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,7 +21,7 @@ from scalo.metrics import create_metrics
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries
 from dfe_engine.api.metrics import SIGN_IN_THROTTLED
-from dfe_engine.auth import login_throttle
+from tests.support.throttle_clock import freeze_throttle_clock
 
 _LOGIN = "/api/v1/auth/login"
 
@@ -30,8 +29,7 @@ _LOGIN = "/api/v1/auth/login"
 @pytest.fixture(autouse=True)
 def _frozen_throttle_clock(monkeypatch):
     """Stop the throttle's clock, so a 2 s wait can't run out partway through a test."""
-    frozen = partial(login_throttle.LoginThrottle, now=lambda: 1_000.0)
-    monkeypatch.setattr(login_throttle, "LoginThrottle", frozen)
+    freeze_throttle_clock(monkeypatch)
 
 
 def _attempt(client, username: str, password: str):

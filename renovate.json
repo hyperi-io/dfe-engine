@@ -20,8 +20,8 @@
       "groupName": "ubuntu base image"
     },
     {
-      "description": "Held below 2.0 until after GA: their next majors change behaviour the engine relies on. Updates inside the held line, security fixes included, still arrive. The reason for each hold sits beside its dependency in pyproject.toml.",
-      "matchPackageNames": ["pysigma", "apprise"],
+      "description": "Held below 2.0: its next major changes behaviour the engine relies on. Updates inside the held line, security fixes included, still arrive. The reason sits beside the dependency in pyproject.toml.",
+      "matchPackageNames": ["apprise"],
       "minimumReleaseAge": "7 days",
       "allowedVersions": "<2"
     },

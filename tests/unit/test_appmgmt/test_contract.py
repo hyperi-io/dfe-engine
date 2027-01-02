@@ -63,10 +63,10 @@ HOLDING_BLOCKS = [
 # What each app's contract flattens to. Asserted exactly: these move only when an
 # app changes its own config or the flattener changes what it counts as an option.
 LEAF_COUNTS = {
-    "dfe-receiver": 436,
+    "dfe-receiver": 569,
     "dfe-loader": 210,
-    "dfe-archiver": 118,
-    "dfe-fetcher": 413,
+    "dfe-archiver": 123,
+    "dfe-fetcher": 412,
     "dfe-transform-vrl": 101,
     "dfe-transform-vector": 122,
 }
@@ -88,6 +88,7 @@ RECEIVER_LISTENERS = (
     "config.fluent.bind_address",
     "config.gelf.bind_address",
     "config.flow.bind_address",
+    "config.one_way_udp.listen.address",
 )
 
 # The placeholder dfe-loader's schema carries as the default of every marked

@@ -96,19 +96,17 @@ def main() -> None:
     app = product_app()
     spec = product_spec(app)
     version = spec["info"]["version"]
-    _dump(SPEC_FILE, spec)
-    print(f"OpenAPI spec written to {SPEC_FILE} ({len(spec.get('paths', {}))} paths, v{version})")
-
     e2e_spec = build_e2e_spec(version=version)
-    _dump(E2E_SPEC_FILE, e2e_spec)
-    print(f"E2E OpenAPI spec written to {E2E_SPEC_FILE} ({len(e2e_spec.get('paths', {}))} paths)")
-
+    # First, because it's the one that can turn the spec down.
     try:
-        print(
-            f"Route map written to {route_map.write(spec, route_map.unlisted_operations(app, spec))}"
-        )
+        page = route_map.write(spec, route_map.unlisted_operations(app, spec))
     except route_map.RouteMapError as exc:
         raise SystemExit(f"route map refused, fix scripts/route-plan.toml:\n{exc}") from exc
+    print(f"Route map written to {page}")
+    _dump(SPEC_FILE, spec)
+    print(f"OpenAPI spec written to {SPEC_FILE} ({len(spec.get('paths', {}))} paths, v{version})")
+    _dump(E2E_SPEC_FILE, e2e_spec)
+    print(f"E2E OpenAPI spec written to {E2E_SPEC_FILE} ({len(e2e_spec.get('paths', {}))} paths)")
 
 
 if __name__ == "__main__":

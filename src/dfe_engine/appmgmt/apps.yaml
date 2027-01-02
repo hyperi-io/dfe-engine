@@ -393,6 +393,7 @@ apps:
       config.fluent.bind_address: contract port fluent
       config.gelf.bind_address: contract port gelf
       config.flow.bind_address: contract port netflow
+      config.one_way_udp.listen.address: contract port one-way-udp
 
   dfe-loader:
     multiplicity: single
@@ -575,6 +576,8 @@ apps:
       - config.memory
       - config.config_reload_secs
       - config.rest_client
+      - config.scaling
+      - config.version_check
     reload_paths:
       - config.output.routes
       - config.output.topic_suffix

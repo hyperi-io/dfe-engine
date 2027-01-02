@@ -23,11 +23,11 @@ whoever copies the fixture next.
 import asyncio
 import contextlib
 import errno
+import os
 import re
 import secrets
 import subprocess
 import threading
-import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import Literal
@@ -89,6 +89,8 @@ from tests.support.merge_commits import make_head_a_merge
 from tests.support.orgs import name_your_org
 from tests.support.present import present
 from tests.support.reauth import waive_reauth
+from tests.support.threads import join_or_fail, queued_for_turn, wait_until
+from tests.support.throttle_clock import freeze_throttle_clock
 
 MINTED_ADMIN = secrets.token_urlsafe(16)
 MINTED_BREAKGLASS = secrets.token_urlsafe(16)
@@ -229,8 +231,9 @@ class TestBreakglassSwitchAtLogin:
         ],
     )
     def test_the_switch_is_told_only_to_the_right_password(
-        self, tmp_path, enabled: bool, right: bool, status: int, counted: bool
+        self, tmp_path, monkeypatch, enabled: bool, right: bool, status: int, counted: bool
     ):
+        freeze_throttle_clock(monkeypatch)
         settings = _settings(tmp_path, gitops=True)
         # One failure is enough to make the next sign-in for the name wait.
         settings.auth.login_throttle = LoginThrottleSettings(username_failures=1)
@@ -758,6 +761,18 @@ class TestAReviewDeploymentRestarts:
         def unreadable(*args, **kwargs):
             raise GitopsRemoteError("no route to the forge")
 
+        begun: list[None] = []
+        ended: list[int] = []
+        settle = account_durability.settle_kept_passwords
+
+        def counted_pass(*args):
+            begun.append(None)
+            number = len(begun)
+            settle(*args)
+            ended.append(number)
+
+        monkeypatch.setattr(account_durability, "settle_kept_passwords", counted_pass)
+
         with monkeypatch.context() as away:
             away.setattr(GitopsRepo, "review_branch_files", unreadable)
             with _booted(settings) as (app, client):
@@ -768,14 +783,13 @@ class TestAReviewDeploymentRestarts:
                     self._close(app)
                 if "change" in steps:
                     _reset(client, _alice(app, settings), username, _SECOND)
-                time.sleep(0.5)
+                after = len(begun)
+                wait_until(lambda: ended and ended[-1] > after)
                 (warned,) = [e for e in audit_events if e.get("error") == "no route to the forge"]
                 assert (warned["account"], list(store.unsettled)) == (username, [username])
 
                 away.undo()
-                deadline = time.monotonic() + 20
-                while store.unsettled and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                wait_until(lambda: not store.unsettled)
 
                 shipped = MINTED_ADMIN if username == "admin" else MINTED_BREAKGLASS
                 works = [
@@ -1233,7 +1247,10 @@ class TestRecoveryTokens:
             pytest.param({"username_failures": 1}, 200, id="another-token-is-not-locked"),
         ],
     )
-    def test_a_refused_token_is_counted_against_the_address(self, tmp_path, throttle, status):
+    def test_a_refused_token_is_counted_against_the_address(
+        self, tmp_path, monkeypatch, throttle, status
+    ):
+        freeze_throttle_clock(monkeypatch)
         settings = _settings(tmp_path, gitops=True)
         settings.auth.login_throttle = LoginThrottleSettings(**throttle)
         with _booted(settings) as (app, client):
@@ -1552,8 +1569,11 @@ def _refuse_push(refspec: bytes) -> None:
 def _merge(clone: Path, branch: str) -> subprocess.CompletedProcess[str]:
     """``git merge`` of the review *branch* into the clone's main, as the operator runs it."""
     identity = ["-c", "user.name=op", "-c", "user.email=op@example.com"]
+    # The host's git config can ask for a signed commit, or run hooks.
+    alone = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     return subprocess.run(
         ["git", "-C", str(clone), *identity, "merge", "--no-ff", "-m", "review", branch],
+        env=alone,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1908,13 +1928,15 @@ class TestARecoveryThatFailsPartWay:
             leaving = threading.Thread(target=_sign_out)
 
             def _write_while_signing_out(*args):
+                queued = queued_for_turn(app)
                 leaving.start()
-                finished_early.append(signed_out.wait(1.0))
+                wait_until(lambda: queued_for_turn(app) > queued or signed_out.is_set())
+                finished_early.append(signed_out.is_set())
                 return write(*args)
 
             monkeypatch.setattr(recovery, "_write_admin", _write_while_signing_out)
             made = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
-            leaving.join(30)
+            join_or_fail(leaving, seconds=60)
 
         assert finished_early == [False]
         assert made.status_code == 200, made.text

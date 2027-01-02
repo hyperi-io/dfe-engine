@@ -12,12 +12,13 @@ bearer secrets match the answers.
 """
 
 import os
+import select
 import subprocess
 import sys
 import threading
-import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -337,7 +338,10 @@ def test_a_write_is_503_while_another_engine_holds_the_lock_and_lands_once_it_di
     ) as holder:
         try:
             assert holder.stdout is not None
-            assert holder.stdout.readline() == "held\n"
+            spoke, _, _ = select.select([holder.stdout], [], [], 60)
+            assert spoke, f"the holder said nothing in 60s, exit status {holder.poll()}"
+            line = holder.stdout.readline()
+            assert line == "held\n", f"the holder did not take the lock: {holder.wait(60)}"
 
             refused = write(client, admin_headers)
 
@@ -646,30 +650,41 @@ def test_a_lock_taken_on_a_replaced_file_is_taken_again(tmp_path, monkeypatch, g
         waiter.join(timeout=_JOIN_SECONDS)
 
 
-def test_one_deadline_covers_the_wait_for_this_engine_and_the_other(tmp_path):
+def test_one_deadline_covers_the_wait_for_this_engine_and_the_other(tmp_path, monkeypatch):
     path = tmp_path / ".lock"
     held = _Held(path)
     held.take()
     ours = CredentialLock(path, timeout_seconds=2)
-    busy = threading.Event()
+    now = [100.0]
 
-    def hold_ours() -> None:
-        with ours._thread:
-            busy.set()
-            time.sleep(1)
+    def advance(seconds: float) -> None:
+        now[0] += seconds
 
-    holder = threading.Thread(target=hold_ours)
-    holder.start()
-    assert busy.wait(timeout=_JOIN_SECONDS)
-    began = time.monotonic()
+    class _BusyForASecond:
+        def acquire(self, timeout: float) -> bool:
+            advance(1)
+            return True
+
+        def release(self) -> None:
+            pass
+
+    take = ours._take
+    deadlines: list[float] = []
+
+    def recorded(deadline: float) -> int:
+        deadlines.append(deadline)
+        return take(deadline)
+
+    clock = SimpleNamespace(monotonic=lambda: now[0], sleep=advance)
+    monkeypatch.setattr(credential_lock, "time", clock)
+    monkeypatch.setattr(ours, "_thread", _BusyForASecond())
+    monkeypatch.setattr(ours, "_take", recorded)
     with pytest.raises(CredentialLockError, match="another engine held"), ours:
         pass
-    waited = time.monotonic() - began
-    holder.join(timeout=_JOIN_SECONDS)
     held.release()
 
-    # A second deadline for the other engine's lock would make this 3 seconds.
-    assert waited < 2.7
+    # Set on entry: one set after the wait for this engine's thread would be 103.
+    assert deadlines == [102.0]
 
 
 def test_left_work_that_raises_does_not_stop_the_rest(client):

@@ -14,7 +14,6 @@ No source here is deployed, so apply and drift never need a table. What they do
 to a deployed one is proven in tests/integration/test_system_defaults_apply_ch.py.
 """
 
-import time
 from pathlib import Path
 
 import pytest
@@ -448,19 +447,26 @@ class TestDefaultDrift:
         assert "alpha" not in {item["source"] for item in resp.json()["items"]}
 
     def test_a_down_clickhouse_answers_503_within_the_interactive_budget(
-        self, refusing_clickhouse, admin_headers, app, client, tmp_path
+        self, refusing_clickhouse, admin_headers, app, client, tmp_path, monkeypatch
     ):
         _wire(app, tmp_path)
         _create_source(client, admin_headers, "alpha")
         _registries["source"].set_deployed_version("alpha", "1.0.0")
 
-        started = time.monotonic()
+        budgets: list[float] = []
+        bounded = ClickHouseManager.get_bounded_client
+
+        def recorded(manager, budget_seconds):
+            budgets.append(budget_seconds)
+            return bounded(manager, budget_seconds)
+
+        monkeypatch.setattr(ClickHouseManager, "get_bounded_client", recorded)
         resp = client.get(DRIFT, headers=admin_headers)
-        elapsed = time.monotonic() - started
 
         assert resp.status_code == 503, resp.text
         assert resp.json()["code"] == "clickhouse_unavailable"
-        assert elapsed < 15, f"drift took {elapsed:.1f}s against a refused connection"
+        # The interactive budget, not the data plane's 60 s.
+        assert budgets == [1.0]
 
     def test_search_and_page_the_drifted_sources(self, admin_headers, app, client, tmp_path):
         _wire(app, tmp_path)

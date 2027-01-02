@@ -12,8 +12,6 @@ receiver never received, because nothing pushed the compiled routing into the
 overlay Argo applies.
 """
 
-from __future__ import annotations
-
 import asyncio
 import copy
 import functools
@@ -38,6 +36,7 @@ from dfe_engine.source.deployment import SourceDeploymentStore
 from dfe_engine.yaml_utils import yaml_load
 from tests.support.deployed_source import mark_deployed
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.threads import queued_for_turn
 from tests.unit.test_hyperdx.fake_hyperdx import FakeHyperDX
 
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
@@ -917,8 +916,10 @@ class TestADirectDeleteIsFinishedByAPass:
             request = Request({"type": "http", "method": "PUT", "app": app, "headers": []})
             async with write_turn(request):
                 waiting = asyncio.create_task(sources_module.converge_merged_deploys(app))
-                # Long enough for a pass that did not wait its turn to have removed it.
-                await asyncio.wait([waiting], timeout=0.5)
+                async with asyncio.timeout(60):
+                    while not (queued_for_turn(app) or waiting.done()):
+                        await asyncio.sleep(0.01)
+                assert not waiting.done()
                 _registries["source"].create_source_from_write(_receiver_body("crates"))
             return await waiting
 

@@ -191,6 +191,16 @@ class TestDeleteConfig:
         finally:
             reg.close()
 
+    def test_an_instance_that_is_a_path_is_not_found(self, tmp_path, receiver_yaml):
+        (tmp_path / "receiver-a").mkdir()
+        (tmp_path / "receiver-a" / "b.yaml").write_text(receiver_yaml)
+        registry = ServiceConfigRegistry(config_directory=tmp_path, refresh_interval=0)
+        try:
+            with pytest.raises(ConfigNotFoundError, match="receiver/a/b"):
+                registry.get_config("receiver", "a/b")
+        finally:
+            registry.close()
+
     def test_delete_missing_config_is_noop(self, registry):
         """Deleting a non-existent config should not raise."""
         registry.delete_config("receiver", "nonexistent")  # Should not raise

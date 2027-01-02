@@ -81,7 +81,7 @@ LABEL org.opencontainers.image.created="${OCI_CREATED}"
 COPY --from=builder /opt/python /opt/python
 COPY --from=builder /app /app
 # The hyperi-ci container build adds /licenses/LICENSE and the Build's dist/THIRD-PARTY-NOTICES to this final stage.
-COPY LICENSE NOTICE /app/
+COPY LICENSE COMMERCIAL.md AI-TRAINING-POLICY.md NOTICE /app/
 ENV PATH="/app/.venv/bin:$PATH"
 
 # The relative secrets default resolves here, not under an unwritable /.

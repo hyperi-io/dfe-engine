@@ -13,8 +13,6 @@ lifespan over a local-only deploy repo, with a broker address nothing listens on
 """
 
 import secrets
-import socket
-import time
 from pathlib import Path
 
 from confluent_kafka.admin import AdminClient
@@ -40,22 +38,13 @@ from dfe_engine.settings import (
 )
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.core_sources import write_landing_definition
+from tests.support.threads import wait_until
 
-# How long TopicAdmin.list_topic_names, the sweep's first broker call, waits for an answer.
-LIST_TOPICS_TIMEOUT_SECONDS = 10.0
 NAME = "syslog"
 ADMIN_PASSWORD = secrets.token_urlsafe(16)
 
 
-def _dead_broker() -> str:
-    """An address on this host that nothing listens on."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    return f"127.0.0.1:{port}"
-
-
-def _settings(tmp_path: Path) -> DFESettings:
+def _settings(tmp_path: Path, broker: str) -> DFESettings:
     """A bus deployment with a deploy repo, whose broker never answers."""
     for sub in ("sources", "services", "rules", "hunts", "auth", "schemas", "secrets", "orgs"):
         (tmp_path / sub).mkdir()
@@ -64,7 +53,7 @@ def _settings(tmp_path: Path) -> DFESettings:
         env="dev",
         config_dir=str(tmp_path),
         clickhouse=ClickHouseSettings(bootstrap_tables=False),
-        kafka=KafkaSettings(bootstrap_servers=_dead_broker()),
+        kafka=KafkaSettings(bootstrap_servers=broker),
         source=SourceSettings(sources_dir=str(tmp_path / "sources")),
         services=ServicesSettings(config_yaml_dir=str(tmp_path / "services")),
         schemas=SchemasSettings(schemas_dir=str(tmp_path / "schemas")),
@@ -119,9 +108,9 @@ def _leave_a_dropped_transform(settings: DFESettings) -> None:
 
 
 def test_a_dead_broker_never_holds_startup_and_the_sweep_still_runs_once(
-    tmp_path: Path, audit_events, monkeypatch
+    tmp_path: Path, audit_events, monkeypatch, dead_broker, hold_topic_listing
 ) -> None:
-    settings = _settings(tmp_path)
+    settings = _settings(tmp_path, dead_broker)
     _leave_a_dropped_transform(settings)
     # The real librdkafka client in place of the unit tier's guard, so a call waits as it would.
     monkeypatch.setattr("dfe_engine.kafka.topics.AdminClient", AdminClient)
@@ -131,17 +120,16 @@ def test_a_dead_broker_never_holds_startup_and_the_sweep_still_runs_once(
 
     # The timed pass looks for stranded topics too, so only the startup sweep is left to count.
     monkeypatch.setattr("dfe_engine.api.v1.packs.converge_main", nothing_due)
+    held = hold_topic_listing()
     app = create_app(settings=settings)
     try:
-        began = time.monotonic()
         with TestClient(app, raise_server_exceptions=False) as client:
-            assert time.monotonic() - began < LIST_TOPICS_TIMEOUT_SECONDS / 2
             assert client.get("/livez").status_code == 200
             sweep = app.state.stranded_topic_sweep
-            deadline = time.monotonic() + 6 * LIST_TOPICS_TIMEOUT_SECONDS
-            while not sweep.done():
-                assert time.monotonic() < deadline, "the startup sweep never finished"
-                time.sleep(0.2)
+            wait_until(held.reached.is_set)
+            assert (sweep.done(), held.gave_up) == (False, [])
+            held.release.set()
+            wait_until(sweep.done)
             assert sweep.result() == ([], [])
     finally:
         _registries.clear()

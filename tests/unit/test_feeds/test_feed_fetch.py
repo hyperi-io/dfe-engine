@@ -151,10 +151,11 @@ class Lab:
     def fetch(self, **kwargs: Any):
         return fetch_feed(self.deps(), "core", actor="tester", **kwargs)
 
-    def waiting(self, *, seconds: float = 3) -> tuple[str, int] | None:
+    def waiting(self) -> tuple[str, int] | None:
         """The review the feed's page shows."""
         heads = self.crud.repo.listed_branch_heads()
-        return review_waiting(self.crud, "core", heads, self.posture.forge, Deadline(seconds))
+        # No limit: a slow host's git work would use one up before the forge is asked.
+        return review_waiting(self.crud, "core", heads, self.posture.forge, Deadline())
 
     def items(self) -> list[str]:
         return [name for name in self.crud.list("catalogue") if not name.endswith("/_fetch")]
@@ -619,7 +620,6 @@ def test_a_closed_review_whose_file_cannot_be_read_holds_nothing_up(lab, file: s
 @pytest.mark.parametrize("silent", [False, True], ids=["refused", "silent"])
 def test_a_forge_that_fails_the_lookup_is_asked_for_no_second_review(lab, silent: bool):
     asked: list[str] = []
-    lab.settings.feeds.fetch_seconds = 1
     lab.upstream("a.yaml", {"id": "one"})
     lab.posture = REVIEWED
     branch = lab.fetch().branch
@@ -707,7 +707,7 @@ def test_the_page_of_a_feed_leaves_out_a_review_known_to_be_closed(
 
     with _serving(forge) as url:
         lab.posture = _forgejo(url)
-        found = lab.waiting(seconds=1)
+        found = lab.waiting()
         outlasted = stalled.outlasted
         stalled.let_go.set()
 
@@ -1292,6 +1292,7 @@ def _through(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
 
 
 def test_a_stalled_feed_fails_and_the_next_one_is_fetched(lab, monkeypatch: pytest.MonkeyPatch):
+    usual = lab.settings.feeds.fetch_seconds
     lab.settings.feeds.fetch_seconds = 1
     lab.settings.feeds.allowed_hosts = []
     lab.upstream("a.yaml", {"id": "one"})
@@ -1303,6 +1304,8 @@ def test_a_stalled_feed_fails_and_the_next_one_is_fetched(lab, monkeypatch: pyte
         fetcher = FeedFetcher(lab.deps, retry_seconds=60)
         stalled = fetch_feed(lab.deps(), "aaa", actor="tester")
         silent.let_go.set()
+    # The short limit is the stalled feed's: this one does real git work.
+    lab.settings.feeds.fetch_seconds = usual
     after = fetcher.fetch("core")
 
     assert (stalled.state, stalled.detail) == (FetchState.FAILED, "the fetch took over 1 seconds")

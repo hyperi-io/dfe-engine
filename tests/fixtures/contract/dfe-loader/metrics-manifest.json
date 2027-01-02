@@ -2,10 +2,843 @@
   "schema_version": 1,
   "app": "dfe-loader",
   "namespace": "",
-  "version": "1.18.62",
+  "version": "1.18.79-rc.4",
   "commit": "unknown",
   "registered_at": "",
   "metrics": [
+    {
+      "name": "process_cpu_seconds_total",
+      "type": "gauge",
+      "description": "Total user and system CPU time spent in seconds",
+      "unit": "seconds",
+      "labels": [],
+      "group": "process"
+    },
+    {
+      "name": "process_resident_memory_bytes",
+      "type": "gauge",
+      "description": "Resident memory size in bytes",
+      "unit": "bytes",
+      "labels": [],
+      "group": "process"
+    },
+    {
+      "name": "process_virtual_memory_bytes",
+      "type": "gauge",
+      "description": "Virtual memory size in bytes",
+      "unit": "bytes",
+      "labels": [],
+      "group": "process"
+    },
+    {
+      "name": "process_open_fds",
+      "type": "gauge",
+      "description": "Number of open file descriptors",
+      "unit": "count",
+      "labels": [],
+      "group": "process"
+    },
+    {
+      "name": "process_max_fds",
+      "type": "gauge",
+      "description": "Most file descriptors the process may open",
+      "unit": "count",
+      "labels": [],
+      "group": "process"
+    },
+    {
+      "name": "process_start_time_seconds",
+      "type": "gauge",
+      "description": "Start time of the process since unix epoch in seconds",
+      "unit": "seconds",
+      "labels": [],
+      "group": "process"
+    },
+    {
+      "name": "container_memory_limit_bytes",
+      "type": "gauge",
+      "description": "Container memory limit in bytes",
+      "unit": "bytes",
+      "labels": [],
+      "group": "container"
+    },
+    {
+      "name": "container_memory_usage_bytes",
+      "type": "gauge",
+      "description": "Container memory usage in bytes",
+      "unit": "bytes",
+      "labels": [],
+      "group": "container"
+    },
+    {
+      "name": "container_cpu_limit_cores",
+      "type": "gauge",
+      "description": "Container CPU limit in cores",
+      "unit": "",
+      "labels": [],
+      "group": "container"
+    },
+    {
+      "name": "metrics_server_connections_refused_total",
+      "type": "counter",
+      "description": "Scrape connections closed unanswered because the server was at its connection cap",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "pod_eviction_received_total",
+      "type": "counter",
+      "description": "SIGTERMs or SIGINTs received while running in Kubernetes",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "config_reloads_total",
+      "type": "counter",
+      "description": "Config reload attempts",
+      "unit": "",
+      "labels": [
+        "result"
+      ],
+      "group": "app"
+    },
+    {
+      "name": "log_lines_dropped_total",
+      "type": "counter",
+      "description": "Log lines dropped because the log writer's queue was full",
+      "unit": "",
+      "labels": [
+        "level"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "log_write_errors_total",
+      "type": "counter",
+      "description": "Writes of log lines to stderr that failed",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "log_redactions_total",
+      "type": "counter",
+      "description": "Values the log scrubber masked, by the rule that found them",
+      "unit": "",
+      "labels": [
+        "rule"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_backend_start_failures_total",
+      "type": "counter",
+      "description": "DLQ backends that failed to start, by backend",
+      "unit": "",
+      "labels": [
+        "backend"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_pushed_total",
+      "type": "counter",
+      "description": "Dead letters the DLQ's background sink accepted",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_writes_total",
+      "type": "counter",
+      "description": "Batch writes the DLQ's background sink attempted",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_write_errors_total",
+      "type": "counter",
+      "description": "Batch writes of the DLQ's background sink that returned an error",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_pending",
+      "type": "gauge",
+      "description": "Dead letters queued in the DLQ's background sink",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_entries_total",
+      "type": "counter",
+      "description": "Dead letters the file backend wrote",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_entries_deleted_total",
+      "type": "counter",
+      "description": "Dead letters in rotated files the backend deleted, by the limit that did",
+      "unit": "",
+      "labels": [
+        "limit"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "dlq_entries_written",
+      "type": "gauge",
+      "description": "Lines the file backend's current file holds",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "worker_pool_min_threads",
+      "type": "gauge",
+      "description": "Configured minimum pool threads",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_grow_below",
+      "type": "gauge",
+      "description": "Configured utilisation below which the pool grows",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_shrink_above",
+      "type": "gauge",
+      "description": "Configured utilisation above which the pool shrinks",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_emergency_above",
+      "type": "gauge",
+      "description": "Configured utilisation above which the pool sheds to its minimum",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_memory_pressure_cap",
+      "type": "gauge",
+      "description": "Configured memory pressure above which the pool stops growing",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_scale_interval_secs",
+      "type": "gauge",
+      "description": "Configured seconds between scaling decisions",
+      "unit": "seconds",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_async_concurrency",
+      "type": "gauge",
+      "description": "Configured ceiling on async fan-out tasks in flight",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_health_saturation_timeout_secs",
+      "type": "gauge",
+      "description": "Configured seconds of saturation before the pool reports unhealthy",
+      "unit": "seconds",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "worker_pool_memory_psi_some",
+      "type": "gauge",
+      "description": "Share of recent time some task stalled on memory, from the kernel's pressure stall information",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "fanout_inflight",
+      "type": "gauge",
+      "description": "Async fan-out tasks in flight",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "fanout_timeout_total",
+      "type": "counter",
+      "description": "Fan-out tasks that hit their timeout",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "fanout_panic_total",
+      "type": "counter",
+      "description": "Fan-out tasks that panicked",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "fanout_batch_duration_seconds",
+      "type": "histogram",
+      "description": "Time one async fan-out batch took",
+      "unit": "seconds",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "file_writer_cut_bytes_total",
+      "type": "counter",
+      "description": "Bytes cut from a line to fit the writer's line ceiling",
+      "unit": "bytes",
+      "labels": [
+        "writer"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "file_writer_rotations_total",
+      "type": "counter",
+      "description": "File rotations, by writer and the trigger that fired",
+      "unit": "",
+      "labels": [
+        "writer",
+        "trigger"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "http_client_requests_total",
+      "type": "counter",
+      "description": "HTTP client requests, by method and response status",
+      "unit": "",
+      "labels": [
+        "method",
+        "status"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "http_client_retries_total",
+      "type": "counter",
+      "description": "HTTP client requests retried, by method",
+      "unit": "",
+      "labels": [
+        "method"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "http_client_duration_seconds",
+      "type": "histogram",
+      "description": "Time an HTTP client request took, by method",
+      "unit": "seconds",
+      "labels": [
+        "method"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "self_regulation_pressure_ratio",
+      "type": "gauge",
+      "description": "Combined self-regulation pressure level (0.0-1.0)",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "self_regulation_byte_budget",
+      "type": "gauge",
+      "description": "Current AIMD byte budget (inbound block size lever)",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "self_regulation_receive_saturation",
+      "type": "gauge",
+      "description": "How full the latest governed receive came back against its limits, 0 to 1",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "self_regulation_inbound_paused",
+      "type": "gauge",
+      "description": "1 while the inbound gate is holding under pressure, else 0 (per source)",
+      "unit": "",
+      "labels": [
+        "source"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "self_regulation_inbound_pauses_total",
+      "type": "counter",
+      "description": "Inbound gate pause (rising-edge) events (per source)",
+      "unit": "",
+      "labels": [
+        "source"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "self_regulation_max_hold_releases_total",
+      "type": "counter",
+      "description": "Inbound holds ended by max_hold with pressure above resume_below (per signal)",
+      "unit": "",
+      "labels": [
+        "signal"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rate_limited_total",
+      "type": "counter",
+      "description": "Calls a rate limiter delayed, by limiter",
+      "unit": "",
+      "labels": [
+        "limiter"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rate_limit_wait_seconds",
+      "type": "histogram",
+      "description": "Time a call waited on a rate limiter, by limiter",
+      "unit": "seconds",
+      "labels": [
+        "limiter"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "secrets_cache_hits_total",
+      "type": "counter",
+      "description": "Secret reads served from the cache",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "secrets_cache_misses_total",
+      "type": "counter",
+      "description": "Secret reads the cache could not serve",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "secrets_fetch_total",
+      "type": "counter",
+      "description": "Secrets fetched from a backend",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "sink_stack_retries_total",
+      "type": "counter",
+      "description": "Sends the sink stack retried after a transient failure",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "grippo_strmatch_regex_fallback_total",
+      "type": "counter",
+      "description": "Matches that fell back to the regex engine",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "tls_handshakes_total",
+      "type": "counter",
+      "description": "Completed server TLS handshakes, by protocol, key exchange (mlkem1024, post_quantum or classical) and TLS exception (its name, or none)",
+      "unit": "",
+      "labels": [
+        "protocol",
+        "key_exchange",
+        "exception"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "tls_client_handshakes_total",
+      "type": "counter",
+      "description": "Full client TLS handshakes whose server signature verified, by protocol and TLS exception (its name, public-web on that profile without one, or none). A resumed session is not counted",
+      "unit": "",
+      "labels": [
+        "protocol",
+        "exception"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "tls_handshake_failures_total",
+      "type": "counter",
+      "description": "Server TLS handshakes that failed, by reason",
+      "unit": "",
+      "labels": [
+        "reason"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "tls_certificate_reloads_total",
+      "type": "counter",
+      "description": "Server certificate reloads, by result",
+      "unit": "",
+      "labels": [
+        "result"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "tls_certificate_expiry_timestamp_seconds",
+      "type": "gauge",
+      "description": "Unix time the first of a listener's certificates expires, for the chain it serves (server) and its client CAs (client_ca)",
+      "unit": "seconds",
+      "labels": [
+        "listener",
+        "certificate"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "tls_tls12_handshakes_total",
+      "type": "counter",
+      "description": "TLS 1.2 handshakes, which only a TLS exception allows, by role and profile",
+      "unit": "",
+      "labels": [
+        "role",
+        "profile"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_filtered_total",
+      "type": "counter",
+      "description": "Records the transport filter dropped or sent to the DLQ, by direction and action",
+      "unit": "",
+      "labels": [
+        "direction",
+        "action"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_filter_evaluations_total",
+      "type": "counter",
+      "description": "Filter rules run against records, by direction and tier",
+      "unit": "",
+      "labels": [
+        "direction",
+        "tier"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_filter_msgpack_bypass_total",
+      "type": "counter",
+      "description": "MsgPack records the filters could not read, by direction",
+      "unit": "",
+      "labels": [
+        "direction"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_filter_cel_payload_skip_total",
+      "type": "counter",
+      "description": "Records a CEL filter skipped because the payload is over the size cap",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "transport_filter_cel_eval_errors_total",
+      "type": "counter",
+      "description": "Records a CEL filter could not evaluate: a missing field, a type mismatch or a non-bool result",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "transport_auth_refused_total",
+      "type": "counter",
+      "description": "Kafka requests a broker refused for credentials, by transport",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_producer_rebuilds_total",
+      "type": "counter",
+      "description": "Kafka producers rebuilt after a fatal error ended them, by transport",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_refusal_rebuilds_total",
+      "type": "counter",
+      "description": "Kafka clients rebuilt after a credential refusal, by transport",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_send_missing_topic_total",
+      "type": "counter",
+      "description": "Kafka sends refused because the destination names no topic, by transport",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "kafka_poll_duration_seconds",
+      "type": "histogram",
+      "description": "Time one Kafka poll took",
+      "unit": "seconds",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "kafka_tls_floor",
+      "type": "gauge",
+      "description": "1 on the state of the OpenSSL TLS floor file Kafka clients run on: written, operator, unset or failed",
+      "unit": "",
+      "labels": [
+        "state"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_global_msg_cnt",
+      "type": "gauge",
+      "description": "Messages in the client's producer queue",
+      "unit": "",
+      "labels": [
+        "client_id",
+        "client_type"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_global_msg_size_bytes",
+      "type": "gauge",
+      "description": "Bytes in the client's producer queue",
+      "unit": "bytes",
+      "labels": [
+        "client_id",
+        "client_type"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_broker_rtt_avg_seconds",
+      "type": "gauge",
+      "description": "Average round-trip time to a broker",
+      "unit": "seconds",
+      "labels": [
+        "client_id",
+        "client_type",
+        "broker"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_broker_outbuf_cnt",
+      "type": "gauge",
+      "description": "Requests queued to send to a broker",
+      "unit": "",
+      "labels": [
+        "client_id",
+        "client_type",
+        "broker"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_broker_waitresp_cnt",
+      "type": "gauge",
+      "description": "Requests sent to a broker and awaiting a response",
+      "unit": "",
+      "labels": [
+        "client_id",
+        "client_type",
+        "broker"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_topic_partition_consumer_lag",
+      "type": "gauge",
+      "description": "Records past the committed offset on a partition, from librdkafka's statistics",
+      "unit": "",
+      "labels": [
+        "client_id",
+        "client_type",
+        "topic",
+        "partition"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_topic_partition_committed_offset",
+      "type": "gauge",
+      "description": "Committed offset of a partition, from librdkafka's statistics",
+      "unit": "",
+      "labels": [
+        "client_id",
+        "client_type",
+        "topic",
+        "partition"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "rdkafka_consumer_rebalance_count",
+      "type": "gauge",
+      "description": "Rebalances the consumer group has run, from librdkafka's statistics",
+      "unit": "",
+      "labels": [
+        "client_id",
+        "client_type"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "kafka_partition_limited",
+      "type": "gauge",
+      "description": "1 while the consumer has more members than partitions to share, else 0",
+      "unit": "",
+      "labels": [],
+      "group": "platform"
+    },
+    {
+      "name": "self_regulation_kafka_gate_errors_total",
+      "type": "counter",
+      "description": "Kafka pause/resume actuator failures (brake degraded), by operation",
+      "unit": "",
+      "labels": [
+        "op"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "consumer_lag",
+      "type": "gauge",
+      "description": "Kafka consumer lag per group/topic/partition",
+      "unit": "",
+      "labels": [
+        "group_id",
+        "topic",
+        "partition"
+      ],
+      "group": "consumer"
+    },
+    {
+      "name": "consumer_partitions_assigned",
+      "type": "gauge",
+      "description": "Current assigned partition count per group",
+      "unit": "",
+      "labels": [
+        "group_id"
+      ],
+      "group": "consumer"
+    },
+    {
+      "name": "consumer_rebalance_total",
+      "type": "counter",
+      "description": "Consumer group rebalance events per group",
+      "unit": "",
+      "labels": [
+        "group_id"
+      ],
+      "group": "consumer"
+    },
+    {
+      "name": "transport_connections_closed_total",
+      "type": "counter",
+      "description": "Connections a transport's listener closed, by transport and reason",
+      "unit": "",
+      "labels": [
+        "transport",
+        "reason"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "http_server_connections_closed_total",
+      "type": "counter",
+      "description": "HTTP connections closed at accept, by server and reason",
+      "unit": "",
+      "labels": [
+        "server",
+        "reason"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_dropped_total",
+      "type": "counter",
+      "description": "Records a transport dropped before delivery, by reason",
+      "unit": "",
+      "labels": [
+        "transport",
+        "reason"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_proxy_refused_total",
+      "type": "counter",
+      "description": "CONNECT requests a proxy refused, by transport",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "usage_ingested_bytes_total",
+      "type": "counter",
+      "description": "Payload bytes accepted for delivery, by the org each record was stamped with",
+      "unit": "",
+      "labels": [
+        "org_id"
+      ],
+      "group": "usage"
+    },
     {
       "name": "transport_sent_total",
       "type": "counter",
@@ -101,7 +934,58 @@
     {
       "name": "transport_message_too_large_total",
       "type": "counter",
-      "description": "Records over a sender's size ceiling, refused before sending or by the receiver",
+      "description": "Records over a sender's or receiver's size ceiling, and OTLP requests over a limit, named by reason",
+      "unit": "",
+      "labels": [
+        "transport",
+        "reason"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_truncated_total",
+      "type": "counter",
+      "description": "Messages cut to a sender's size ceiling and sent",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_coalesced_calls_total",
+      "type": "counter",
+      "description": "gRPC RouteBatch calls that joined send_batch blocks",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_coalesced_blocks_total",
+      "type": "counter",
+      "description": "send_batch blocks the joined gRPC calls carried",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_coalesced_records_total",
+      "type": "counter",
+      "description": "Records the joined gRPC calls carried",
+      "unit": "",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_coalesced_timeouts_total",
+      "type": "counter",
+      "description": "gRPC send_batch blocks answered at send_timeout_ms before their joined call did",
       "unit": "",
       "labels": [
         "transport"
@@ -218,12 +1102,13 @@
     {
       "name": "pipeline_delivery_guarantee",
       "type": "gauge",
-      "description": "Delivery guarantee the pipeline gives (1 = active), with the reason, and the listener when the app names one",
+      "description": "Delivery guarantee the pipeline gives (1 = active), with the reason, and the listener and source when the app names them",
       "unit": "",
       "labels": [
         "guarantee",
         "reason",
-        "listener"
+        "listener",
+        "source"
       ],
       "group": "platform"
     },
@@ -250,8 +1135,18 @@
     {
       "name": "transport_ack_held_bytes",
       "type": "gauge",
-      "description": "Payload bytes whose source acknowledgement is held until delivery",
+      "description": "Record bytes whose source acknowledgement is held until delivery",
       "unit": "bytes",
+      "labels": [
+        "transport"
+      ],
+      "group": "platform"
+    },
+    {
+      "name": "transport_ack_oldest_held_seconds",
+      "type": "gauge",
+      "description": "Age of the oldest record whose source acknowledgement is held, 0 with none",
+      "unit": "seconds",
       "labels": [
         "transport"
       ],
@@ -416,7 +1311,7 @@
     {
       "name": "dlq_payload_truncated_total",
       "type": "counter",
-      "description": "Dead letters whose payload was cut to max_payload_bytes",
+      "description": "Dead letter writes whose payload was cut to max_payload_bytes or for Kafka",
       "unit": "",
       "labels": [],
       "group": "platform"
@@ -458,16 +1353,6 @@
       "description": "Unix timestamp of process start",
       "unit": "",
       "labels": [],
-      "group": "app"
-    },
-    {
-      "name": "config_reloads_total",
-      "type": "counter",
-      "description": "Config reload attempts",
-      "unit": "",
-      "labels": [
-        "result"
-      ],
       "group": "app"
     },
     {
@@ -649,65 +1534,17 @@
       "group": "custom"
     },
     {
-      "name": "batch_engine_messages_dlq_total",
+      "name": "engine_filter_dlq_discarded_total",
       "type": "counter",
-      "description": "Messages routed to DLQ",
+      "description": "DLQ entries discarded under FilterDlqPolicy::DiscardWithMetric",
       "unit": "",
       "labels": [],
       "group": "custom"
     },
     {
-      "name": "batch_engine_parse_errors_total",
-      "type": "counter",
-      "description": "Parse failures",
-      "unit": "",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "batch_engine_parse_duration_seconds",
-      "type": "histogram",
-      "description": "SIMD parse time per chunk",
-      "unit": "seconds",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "batch_engine_transform_duration_seconds",
-      "type": "histogram",
-      "description": "App transform time per chunk",
-      "unit": "seconds",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "batch_engine_chunk_size",
-      "type": "histogram",
-      "description": "Actual items per chunk",
-      "unit": "seconds",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "batch_engine_pre_route_duration_seconds",
-      "type": "histogram",
-      "description": "Pre-route extraction time per chunk",
-      "unit": "seconds",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "batch_engine_intern_table_size",
+      "name": "batch_engine_max_chunk_size",
       "type": "gauge",
-      "description": "Interned field name count",
-      "unit": "",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "self_regulation_byte_budget",
-      "type": "gauge",
-      "description": "Current AIMD byte budget (inbound block size lever)",
+      "description": "Configured batch_processing.max_chunk_size",
       "unit": "",
       "labels": [],
       "group": "custom"
@@ -716,46 +1553,6 @@
       "name": "self_regulation_recv_block_bytes",
       "type": "gauge",
       "description": "Bytes in the most recent received block (vs the byte budget)",
-      "unit": "",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "self_regulation_pressure_ratio",
-      "type": "gauge",
-      "description": "Combined self-regulation pressure level (0.0-1.0)",
-      "unit": "",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "self_regulation_inbound_paused",
-      "type": "gauge",
-      "description": "1 while the inbound gate is holding under pressure, else 0 (per source)",
-      "unit": "",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "self_regulation_inbound_pauses_total",
-      "type": "counter",
-      "description": "Inbound gate pause (rising-edge) events (per source)",
-      "unit": "",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "self_regulation_kafka_gate_errors_total",
-      "type": "counter",
-      "description": "Kafka pause/resume actuator failures (brake degraded)",
-      "unit": "",
-      "labels": [],
-      "group": "custom"
-    },
-    {
-      "name": "self_regulation_max_hold_releases_total",
-      "type": "counter",
-      "description": "Inbound holds ended by max_hold with pressure above resume_below (per signal)",
       "unit": "",
       "labels": [],
       "group": "custom"
@@ -777,9 +1574,66 @@
       "group": "custom"
     },
     {
+      "name": "loader_external_org_id_replaced_total",
+      "type": "counter",
+      "description": "Records on an external-pipeline topic whose _org_id was replaced with the source's own, by topic",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "loader_external_source_replaced_total",
+      "type": "counter",
+      "description": "Records on an external-pipeline topic whose _source was replaced with the source's own, by topic",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
       "name": "dfe_loader_fields_unstored_total",
       "type": "counter",
       "description": "Payload fields that matched no column, in a table with no _json column to keep them",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "dfe_loader_timestamp_replaced_total",
+      "type": "counter",
+      "description": "Date-time values replaced with the ingest time (_timestamp) or left out (other columns), by reason (unparseable, out_of_bounds) and column",
+      "unit": "",
+      "labels": [
+        "reason",
+        "column"
+      ],
+      "group": "transform"
+    },
+    {
+      "name": "dfe_loader_computed_eval_failures_total",
+      "type": "counter",
+      "description": "Computed columns left unset because their CEL expression failed, by table, column and stage",
+      "unit": "",
+      "labels": [
+        "table",
+        "column",
+        "stage"
+      ],
+      "group": "transform"
+    },
+    {
+      "name": "dfe_loader_autoparse_hits_total",
+      "type": "counter",
+      "description": "External-topic records an autoparse format took and loaded as its fields, by format",
+      "unit": "",
+      "labels": [
+        "format"
+      ],
+      "group": "transform"
+    },
+    {
+      "name": "dfe_loader_kafka_fetch_max_bytes",
+      "type": "gauge",
+      "description": "The most bytes one Kafka fetch asks for, smaller after a run that did not stop cleanly",
       "unit": "",
       "labels": [],
       "group": "custom"
@@ -837,38 +1691,6 @@
         1.0,
         5.0
       ]
-    },
-    {
-      "name": "consumer_lag",
-      "type": "gauge",
-      "description": "Kafka consumer lag per group/topic/partition",
-      "unit": "",
-      "labels": [
-        "group_id",
-        "topic",
-        "partition"
-      ],
-      "group": "consumer"
-    },
-    {
-      "name": "consumer_partitions_assigned",
-      "type": "gauge",
-      "description": "Current assigned partition count per group",
-      "unit": "",
-      "labels": [
-        "group_id"
-      ],
-      "group": "consumer"
-    },
-    {
-      "name": "consumer_rebalance_total",
-      "type": "counter",
-      "description": "Consumer group rebalance events per group",
-      "unit": "",
-      "labels": [
-        "group_id"
-      ],
-      "group": "consumer"
     },
     {
       "name": "consumer_poll_duration_seconds",
@@ -1290,6 +2112,30 @@
       "name": "dfe_loader_batched_ndjson_records_total",
       "type": "counter",
       "description": "Records split out of newline-separated messages",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "dfe_loader_autoparse_misses_total",
+      "type": "counter",
+      "description": "External-topic records with autoparse on that no format took, left as they came",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "dfe_loader_over_record_cap_total",
+      "type": "counter",
+      "description": "Messages dead-lettered for holding more records than one message may",
+      "unit": "",
+      "labels": [],
+      "group": "custom"
+    },
+    {
+      "name": "dfe_loader_over_memory_bound_total",
+      "type": "counter",
+      "description": "Records dead-lettered for the memory they would take parsed",
       "unit": "",
       "labels": [],
       "group": "custom"

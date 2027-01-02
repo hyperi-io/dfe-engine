@@ -18,6 +18,7 @@ from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS
 from dfe_engine.auth.jit import JitProvisioner
 from dfe_engine.auth.oidc.rp import NormalizedIdentity
 from tests.support.oidc import ManyOidcRp, serve_provider
+from tests.support.throttle_clock import freeze_throttle_clock
 from tests.unit.test_api.scim_payloads import (
     CONNECTORS,
     NEW,
@@ -91,6 +92,12 @@ class Idp:
         bearer = {"Authorization": f"Bearer {answer.json()['access_token']}"}
         self._client.cookies.clear()
         return self._client.get("/api/v1/auth/accounts/me", headers=bearer).json()
+
+
+@pytest.fixture(autouse=True)
+def _frozen_throttle_clock(monkeypatch):
+    """Stop the throttle's clock, so a 2 s wait can't run out partway through a test."""
+    freeze_throttle_clock(monkeypatch)
 
 
 @pytest.fixture

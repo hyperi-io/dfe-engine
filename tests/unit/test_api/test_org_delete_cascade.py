@@ -22,9 +22,11 @@ from dfe_engine.api.v1 import orgs as orgs_routes
 from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.oidc.models import OIDCProvider
+from dfe_engine.orgs.credential_lock import CredentialLock
 from dfe_engine.settings import DFESettings, SeedOrg
 from tests.support.present import present
 from tests.support.reauth import create_app_without_reauth
+from tests.support.threads import join_or_fail, wait_until
 
 ORGS = "/api/v1/orgs"
 PASSWORD = "Correct-Horse-Battery-9"
@@ -123,21 +125,38 @@ class TestOrgDelete:
     ):
         store = app.state.api_key_store
         key, _ = store.create("both", groups=["dfe-viewers", "globex-viewers"])
-        real = APIKeyStore._write
-        revoker = threading.Thread(target=store.revoke, args=(key.short_token,))
+        real, enter = APIKeyStore._write, CredentialLock.__enter__
+        reached = threading.Event()
+        found_held: list[bool] = []
+        revoked: list[None] = []
+
+        def revoke() -> None:
+            store.revoke(key.short_token)
+            revoked.append(None)
+
+        revoker = threading.Thread(target=revoke)
+
+        def entered(lock):
+            if threading.current_thread() is revoker:
+                free = lock._thread.acquire(blocking=False)
+                if free:
+                    lock._thread.release()
+                found_held.append(not free)
+                reached.set()
+            return enter(lock)
 
         def write(self, meta):
             if meta.name == "both" and revoker.ident is None:
                 revoker.start()
-                # A revoke that has to wait is still waiting when this gives up.
-                revoker.join(1)
+                wait_until(lambda: reached.is_set() or not revoker.is_alive())
             return real(self, meta)
 
+        monkeypatch.setattr(CredentialLock, "__enter__", entered)
         monkeypatch.setattr(APIKeyStore, "_write", write)
         assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
-        revoker.join(5)
+        join_or_fail(revoker, seconds=60)
 
-        assert (revoker.ident is not None, store.get("both")) == (True, None)
+        assert (found_held, revoked, store.get("both")) == ([True], [None], None)
 
     def test_keeps_a_key_naming_a_group_whose_file_does_not_load(
         self,
