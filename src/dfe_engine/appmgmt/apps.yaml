@@ -306,6 +306,9 @@ apps:
       - config.gelf
       - config.flow
       - config.webhook
+      - config.one_way_udp
+      - config.kafka_in
+      - config.relay
       # The listeners read their rows once, so a changed row rolls the pods.
       - config.wec
       - config.scaling

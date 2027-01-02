@@ -1311,6 +1311,9 @@ class TestWhatTakingTheChangeCosts:
             ("config.otlp.auth.mode", "bearer", True),
             ("config.grpc.auth.bearer.refresh_interval_secs", 5, False),
             ("config.health.enabled", False, True),
+            ("config.one_way_udp.enabled", True, True),
+            ("config.kafka_in.topics", ["events"], True),
+            ("config.relay.path", "/var/spool/relay", True),
         ],
     )
     def test_a_listener_setting_restarts_the_receiver_only_where_it_binds_it(

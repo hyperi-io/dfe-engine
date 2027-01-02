@@ -14,10 +14,10 @@ on:
       - "openapi/openapi.e2e.json"
   workflow_dispatch:
 
-# A newer commit replaces a run still going, so the newest spec is the one left open.
+# One run at a time, and the newest of those waiting goes next.
 concurrency:
   group: sync-dfe-engine-types
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   push-to-dfe-ui:
