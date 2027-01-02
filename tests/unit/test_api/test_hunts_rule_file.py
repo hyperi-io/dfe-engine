@@ -43,6 +43,7 @@ _RULE = {
     "name": "certutil",
     "display_name": "Certutil Abuse",
     "severity": "high",
+    "description": "Looks for certutil",
     "source": "main",
     "where_clause": "severity = 'high'",
 }
@@ -72,13 +73,14 @@ def test_a_hunt_naming_a_stored_rule_finds_its_yaml(
     assert _missing_warnings(audit_events) == []
 
 
-def test_hunt_detail_rules_include_the_stored_description(client, admin_headers):
+def test_hunt_detail_rules_include_what_the_stored_rule_says(client, admin_headers):
     created = client.post(
         "/api/v1/rules-v2",
         json={
             "name": "certutil",
             "display_name": "Certutil Abuse",
             "description": "Looks for certutil",
+            "severity": "high",
             "where_clause": "severity = 'high'",
         },
         headers=admin_headers,
@@ -88,8 +90,11 @@ def test_hunt_detail_rules_include_the_stored_description(client, admin_headers)
 
     detail = client.get("/api/v1/hunts/windows_hunt", headers=admin_headers).json()
 
-    assert detail["rules"][0]["rule_name"] == "certutil"
-    assert detail["rules"][0]["description"] == "Looks for certutil"
+    [rule] = detail["rules"]
+    assert rule["rule_name"] == "certutil"
+    assert rule["display_name"] == "Certutil Abuse"
+    assert rule["severity"] == "high"
+    assert rule["description"] == "Looks for certutil"
 
 
 def test_a_hunt_naming_a_missing_rule_is_refused_by_name(client, admin_headers, api_settings):
@@ -130,7 +135,8 @@ def test_a_hunt_shows_an_error_once_its_rule_is_deleted(client, admin_headers, a
     (Path(api_settings.hunts.rules_dir) / "certutil.yaml").unlink()
 
     detail = client.get("/api/v1/hunts/windows_hunt", headers=admin_headers).json()
-    assert detail["rules"][0]["description"] is None
+    [rule] = detail["rules"]
+    assert (rule["display_name"], rule["severity"], rule["description"]) == (None, None, None)
     [listed] = client.get("/api/v1/hunts", headers=admin_headers).json()["items"]
     for shown in (detail, listed):
         assert shown["missing_rules"] == ["certutil"]
