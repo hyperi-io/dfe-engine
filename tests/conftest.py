@@ -67,10 +67,8 @@ for _prefix in ("DFE_ENGINE_API_", "DFE_ENGINE_"):
 scalo_settings.set("version_check.enabled", False)
 
 # --------------------------------------------------------------------------
-# Set the engine's logger up once a session. Loguru's default sink prints the message alone,
-# so a failure loses `error=` and every other field, and it scrubs nothing. The writer thread
-# is off so a line lands in the capture of the test that logged it. The scrubber is off: it
-# rewrites the record a test's own sink then reads, so a test couldn't check what was logged.
+# Loguru's default sink drops a line's fields, so the engine's own is set up. No writer thread, so
+# a line lands in its own test's capture. No scrubber, which rewrites what a test's sink reads.
 os.environ.setdefault("LOG_ENQUEUE", "0")
 setup(log_format="text", mask_sensitive=False, otel_tracing=False)
 
@@ -186,10 +184,8 @@ _WATCHDOG_DEADLINE = pytest.StashKey[float]()
 
 
 # --------------------------------------------------------------------------
-# Test-session guard: a second TestClient of a running app shares its event loop.
-#
-# An engine has one loop. A client on a loop of its own is never woken by a lock that the
-# app's loop hands over (api/write_turn.py), so its request waits until the test times out.
+# A second TestClient of a running app shares its event loop: on a loop of its own, a lock the
+# app's loop hands over (api/write_turn.py) never wakes it.
 _running_clients: WeakValueDictionary[int, TestClient] = WeakValueDictionary()
 _enter_client = TestClient.__enter__
 _own_portal = TestClient._portal_factory

@@ -185,7 +185,7 @@ parameters:
 - A file is at most 1 MiB, a pack 8 MiB, and nothing nests more than 64 deep.
 - Rule feeds go in `feeds/` and rule groups in `rule_groups/`. A group names a feed of the deploy repo, the pack's own or another.
 
-## Apps, console content and parameters
+## Apps and console content
 
 ### Apps
 
@@ -212,7 +212,7 @@ whereLanguage: lucene
 - A dashboard has a list of `tiles`. A tile can't have an alert: a pack alerts through its hunts.
 - Where DFE runs without a console, the response has a warning. The content is checked all the same.
 
-### Parameters
+## Parameters
 
 A parameter is a `string`, `integer`, `number`, `boolean`, `list` of strings or `org`. One with no `default` must be given.
 

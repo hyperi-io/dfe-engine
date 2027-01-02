@@ -7968,7 +7968,7 @@
           "Ingest credentials"
         ],
         "summary": "Rotate Ingest Credential",
-        "description": "Mint a new token for an ingest credential. The old one stops working and the binding stays.\n\nThe new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses before the record holds the\nnew token answers 503 and leaves the old token working. One another write got to\nfirst answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and\nchanges nothing. Once the record holds the new token the rotate answers 200 with it,\nand ``apps_sync_error`` says so where the bearer secrets were not rewritten. One that\nsigns Windows hosts in has no token to rotate and answers 409 ``no_token``. It takes\n``org:ingest_credentials:write`` at every org the credential covers, and one with\n``relay`` at every org, else it answers 404.\n\n``keep_previous`` leaves the old token working, so a remote site can change over with no\ngap. It answers 422 on a credential with no ``relay``, and 409 ``previous_token_live``\nwhile an earlier rotate's old token still works. A rotate without it ends both.",
+        "description": "Mint a new token for an ingest credential, which ends the old one unless it is kept.\n\nThe binding stays. The new token comes back in this response and never again. ``If-Match`` is\nhonoured when sent. A rotate the secrets backend refuses before the record holds the\nnew token answers 503 and leaves the old token working. One another write got to\nfirst answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and\nchanges nothing. Once the record holds the new token the rotate answers 200 with it,\nand ``apps_sync_error`` says so where the bearer secrets were not rewritten. One that\nsigns Windows hosts in has no token to rotate and answers 409 ``no_token``. It takes\n``org:ingest_credentials:write`` at every org the credential covers, and one with\n``relay`` at every org, else it answers 404.\n\n``keep_previous`` leaves the old token working, so a remote site can change over with no\ngap. It answers 422 on a credential with no ``relay``, and 409 ``previous_token_live``\nwhile an earlier rotate's old token still works. A rotate without it ends both.",
         "operationId": "orgs.ingest-credentials.rotate",
         "parameters": [
           {
@@ -8318,7 +8318,7 @@
           "Sources"
         ],
         "summary": "List Sources",
-        "description": "List the sources: the kinds of data held, each with its own table of events.\n\nThe landing source (``main``), where events arrive first, is listed first. A\ncaller held to its orgs doesn't see a source bound to another org. The full form\nadds ``objects``, a folder tree of every match on top of the page. The basic form\nleaves it empty, which is enough to find a source.",
+        "description": "List the sources: the kinds of data held, and how each one is stored.\n\nA source may share the landing table with others. The landing source (``main``),\nwhere events arrive first, is listed first unless a filter leaves it out. A\ncaller held to its orgs doesn't see a source bound to another org. The full form\nadds ``objects``, a folder tree of every match on top of the page. The basic form\nleaves it empty, which is enough to find a source.",
         "operationId": "sources.list",
         "parameters": [
           {
@@ -25109,7 +25109,7 @@
           "schemas"
         ],
         "summary": "Sample Source Rows",
-        "description": "Return a few random rows of a source's real data, to see what its fields hold.\n\n``table`` names the table they came from: the source's own once its version is\ndeployed, else the landing table, filtered by the source's match rule.\n\nA caller without ``schema:read`` across the whole deployment gets only its own\norgs' rows, and 403 on a table that can't be split by org.",
+        "description": "Return a few random rows of a source's real data, to see what its fields hold.\n\n``table`` names the table they came from: the source's own once its version is\ndeployed and the table exists, else the landing table, filtered by the source's\nmatch rule.\n\nA caller without ``schema:read`` across the whole deployment gets only its own\norgs' rows, and 403 on a table that can't be split by org.",
         "operationId": "schemas.sample-rows",
         "parameters": [
           {
@@ -60670,7 +60670,7 @@
           "table": {
             "type": "string",
             "title": "Table",
-            "description": "Fully-qualified ClickHouse table actually sampled ('db.table'). The source's own table when the selected version has a meta_schema, otherwise the shared catch-all landing table."
+            "description": "The ClickHouse table sampled, as 'db.table': the source's own once the version is deployed and the table exists, else the landing table."
           },
           "match_field": {
             "anyOf": [
@@ -64936,7 +64936,7 @@
         },
         "type": "object",
         "title": "SourceView",
-        "description": "A naming-standard view this source exposes (sigma, ecs, cim, ocsf).\n\nCollapses the former ``mapping_standards`` + ``sigma`` + ``field_mappings``\ntrio into one generic entry per standard. Inline ``custom_mappings`` WIN\nover the registry ``field_map`` when both are present."
+        "description": "A naming-standard view this source exposes (sigma, ecs, cim, ocsf).\n\nInline ``custom_mappings`` win over the registry's ``field_map`` where both name a field."
       },
       "SourceWriteRequest": {
         "properties": {

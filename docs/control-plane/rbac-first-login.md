@@ -28,7 +28,7 @@ breakglass:
 
 When `governance/settings/auth.yaml` doesn't load, the engine takes these settings and the retirement of `admin` from the last version before it that does. A merge can leave several such versions, and the strictest setting wins: off or retired if one says so, and a hash only if they all have it. When no version loads, the engine still starts, names the file in its log and holds `admin`'s sign-in until the file is fixed. A `breakglass` password change answers `503 service_unavailable` until the file is fixed. So do recovery-token sign-in, token sessions and the token routes, because an earlier version could bring a spent token back. A `governance/settings/recovery_token_use.yaml` that doesn't load or can't be written back stops them the same way.
 
-On the deploy repo's forge, turn on merge commits or squash merges and turn off every other merge method. Require a reviewer from people for every change to `governance/settings/auth.yaml`. Exempt the engine's git identity: it must be able to push `auth.yaml` and `recovery_token_use.yaml` to main, production with `DFE_ENGINE_GITOPS_MODE=team` included, and a refused push answers `503`.
+On the deploy repo's forge, turn on merge commits or squash merges and turn off every other merge method. Require a reviewer from people for every change to `governance/settings/auth.yaml`. Exempt the engine's git identity: it must be able to push `auth.yaml` and `recovery_token_use.yaml` to main, production with `DFE_ENGINE_GITOPS_MODE=team` included, and a rejected push answers `503`.
 
 ## The recovery session
 
@@ -41,9 +41,11 @@ Every other authenticated route answers `403 recovery_session`, and an ordinary 
 
 The route checks everything, binds the session to the username, makes the admin and then ends every session of the credential, so each admin is one sign-in and one `auth.recovery.admin` audit event (warning). The `auth.recovery.session_end` event that follows has `end_published`, which says whether the deploy repo holds that end. A leaked password buys that event, not standing access.
 
-A refused request writes nothing, so the session still works. That covers a name that differs from an account or a recovery account only in letter case (`conflict`, `protected_account`), one ending in `-deleted` (422), an account file that doesn't load (`conflict`), an account of a disabled organisation (`org_disabled`) or of another organisation (`not_a_local_admin`) and a `dfe-admins` group that doesn't load with the `admin` role (503).
+A rejected request writes nothing, so the session still works. That covers a name that differs from an account or a recovery account only in letter case (`conflict`, `protected_account`), one ending in `-deleted` (422), an account file that doesn't load (`conflict`), an account of a disabled organisation (`org_disabled`) or of another organisation (`not_a_local_admin`) and a `dfe-admins` group that doesn't load with the `admin` role (503).
 
 A write that fails part way can be sent again for the bound name, and another name answers `409 session_bound`. If the session can't be ended after the admin is made, it can set that admin's password again until it expires, and each time is audited.
+
+## Where the session is bound
 
 A recovery-token session is bound in `recovery_token_use.yaml`, in a commit that must land, so a replica that can't push makes no admin.
 
@@ -79,6 +81,8 @@ Signing in or out writes that file alone, so neither can put a waiting set's rev
 
 `POST /api/v1/auth/recovery/login` with `token` opens the same recovery session break-glass opens, answering `remaining`, the other tokens left. The token is spent when that session binds an admin to it. Until then it signs in again and the newer session stops the older, so a `503` costs no token. The sign-in and the binding are commits conditional on the revision read, so one token makes one admin across every replica. When the answer to a push is lost, the engine asks the forge whether it holds the commit and goes ahead if it does. While the repo can't be used, sign-in answers `503` without its address. A malformed, unknown, wrong, spent or revoked token answers `401 invalid_recovery_token`, counted against the caller's address by the sign-in throttle. Every attempt logs `auth.recovery_token.login` (warning) with the token's id, throttled and failed ones too. A token over 128 characters answers 422 and isn't logged. With gitops off, or with a remote and `gitops.push` off, there are no tokens: issuing answers `409 recovery_tokens_unavailable`.
 
+## Issuing and replacing a set
+
 Issuing a new set revokes the old one, unspent tokens and open sessions alike. Signing out doesn't spend a token, so replace one you no longer trust by issuing a new set. The admin who issues it is signed in and can issue again if the printout is lost. A token makes an admin, so issuing needs the `admin` role itself (`account:write` alone answers 403) and a re-auth grant for the setting `recovery-tokens` (`POST /api/v1/auth/reauth`, else `403 reauth_required`). An API key can't issue a set. `GET /api/v1/auth/recovery/tokens` (`account:read`) reports `issued_at`, `issued_by`, `issued` and `remaining`, the tokens that have made no admin. A recovery session can do neither, so a leaked token can't replace the set.
 
 The set is routed as a break-glass hash change is: on main at once in dev, solo and auto-merge, a review in production with `DFE_ENGINE_GITOPS_MODE=team`. The response says which: `live: true` when the tokens work now, `live: false` with `git.pending` naming the review, and the old set working until it merges. While it waits, `GET /api/v1/auth/recovery/tokens` names it in `pending`. A forge that won't open the pull request fails the issue with `503`, and the engine deletes the branch. If the delete fails too, the answer names the branch to delete. When a push goes unanswered and the forge can't confirm it, the `503` says it isn't known whether the set was issued and names a review branch that may be left. Look at `issued_at` and `pending` before issuing again. Every write of tokens, the break-glass hash and switch, or retirement is a commit conditional on the revision it read, retried up to three times on a moved head (`GitCrud.retry_on_conflict`), so no writer puts an older file back over another's. A write that loses every attempt answers `503 deploy_repo_busy`.
@@ -101,7 +105,7 @@ setup-status reports `deploy_kind` (`docker`, `kubernetes` or `local`, from `DFE
 
 A docker install published as one compose file has no checkout and so no `make`. Its deployer names the command in `DFE_ENGINE_DEPLOYMENT_CREDENTIAL_COMMAND` and that wins. Both survive setup completion, because that is when an operator has lost the password.
 
-## Changing and rotating passwords
+## Changing passwords
 
 `POST /auth/accounts/{username}/reset-password` changes either password on every deployment, and is the console's one password action for each. The changed password works at the next sign-in, and the engine keeps it where that account's password lives so a restart does not undo it:
 
@@ -113,6 +117,8 @@ A deployment that commits straight to main (dev, solo, auto-merge) is done at on
 The new password holds across a restart while the review is open, which is until it merges or its branch is deleted. From then on main's hash applies at the next start, whether merged, edited by hand or put back by a `git revert`. A revert also overrides a review opened before it. So does merging a branch that changed the hash and put it back, or setting a file merged with conflict markers to the hash that merge brought in. Merging another review but keeping main's hash isn't a revert. An engine started on an empty auth directory takes main's copy.
 
 An engine that can't read the deploy repo or the account's file on main at its start keeps the live password and logs a warning with the account. It checks again every `DFE_ENGINE_GITOPS_CONVERGE_INTERVAL_SECONDS` (60 by default) until it can. A file that doesn't load on a review branch or in an older commit is logged and skipped.
+
+## Rotating and retiring admin
 
 `POST /auth/accounts/{admin}/rotate-password` changes the value the deployment injects, not the live password. It writes the deployment's secret store when `DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD_SECRET_PATH` is set. Otherwise it answers 501 with the command that changes it where the deployment keeps it (`store_command`):
 

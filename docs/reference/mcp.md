@@ -124,7 +124,7 @@ Every caller is listed every tool. A call needs the permission beside it. `dfe_q
 | `dfe_queries_views_get` | Get one query view: its SQL, and each parameter's name, type and allowed values. | `query:read` |
 | `dfe_schemas_vocabulary` | Get what a column's type, use case and attribute values mean, and every value each may take. | `schema:read` |
 | `dfe_sources_columns_list` | List the columns of a source's table, each with its type, use case and description. | `source:read` |
-| `dfe_sources_list` | List the sources: the kinds of data held, each with its own table of events. | `source:read` |
+| `dfe_sources_list` | List the sources: the kinds of data held, and how each one is stored. | `source:read` |
 | `dfe_sources_sample_rows` | Return a few random rows of a source's real data, to see what its fields hold. | `schema:read` |
 
 No tool changes anything. The engine refuses to start if an operation that writes is offered as one.

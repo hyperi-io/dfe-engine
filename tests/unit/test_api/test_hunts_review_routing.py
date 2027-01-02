@@ -25,6 +25,7 @@ from scalo.secrets import SecretsError
 
 from dfe_engine import yaml_utils
 from dfe_engine.api.deps import _registries, get_hunt_config_registry, get_rule_registry
+from dfe_engine.api.v1 import hunts as hunts_module
 from dfe_engine.auth import api_keys
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
@@ -342,16 +343,25 @@ class TestProductionTeamWritesReportReview:
         with porcelain.open_repo_closing(str(deploy_repo.repo_path)) as repo:
             assert repo.get_parents(repo.head()) == [before.encode()]
 
-    def test_a_destination_delete_keeps_a_hunt_edit_that_lands_while_it_reads(
-        self, client, admin_headers, deploy_repo, monkeypatch
+    @pytest.mark.parametrize(
+        ("edit", "status", "left"),
+        [({"cron": "7 * * * *"}, 204, []), ({"customers": ["org_b"]}, 403, ["oncall"])],
+        ids=["another-cron", "another-org"],
+    )
+    def test_a_destination_delete_reads_a_hunt_edit_that_lands_while_it_runs(
+        self, app, client, api_settings, deploy_repo, monkeypatch, edit, status, left
     ):
+        define_role(app, "alert_editor", ["alert:*", "hunt:*"], scoped=True)
+        caller = caller_in_group(
+            app, api_settings, "editor", roles=["alert_editor"], org_ids=["org_a"]
+        )
         destinations = AlertDestinationRegistry()
         _registries["alert_destinations"] = destinations
         destinations.add(AlertDestination(name="oncall", url="slack://token"))
         named = {**_HUNT, "alerts": {"destinations": ["oncall"]}}
         deploy_repo.put("hunts", "edited", named, "seed")
         _rebind(deploy_repo, environment="dev", mode="team", forge=_RecordingForge())
-        read, edits = HuntConfigRegistry._without_destination, [{**named, "cron": "7 * * * *"}]
+        read, edits = HuntConfigRegistry._without_destination, [named | edit]
 
         def beaten(self, name):
             found = read(self, name)
@@ -361,11 +371,45 @@ class TestProductionTeamWritesReportReview:
 
         monkeypatch.setattr(HuntConfigRegistry, "_without_destination", beaten)
 
-        resp = client.delete("/api/v1/alerts/destinations/oncall", headers=admin_headers)
+        resp = caller.delete("/api/v1/alerts/destinations/oncall")
 
-        assert resp.status_code == 204, resp.text
-        stored = deploy_repo.get("hunts", "edited")
-        assert (stored["cron"], stored["alerts"]["destinations"]) == ("7 * * * *", [])
+        assert resp.status_code == status, resp.text
+        assert deploy_repo.get("hunts", "edited") == named | edit | {
+            "alerts": {"destinations": left}
+        }
+        assert ("oncall" in destinations) is (status == 403)
+
+    @pytest.mark.parametrize(
+        ("method", "helper", "named"),
+        [
+            ("put", "add_destination_to_hunt", []),
+            ("delete", "remove_destination_from_hunt", ["oncall"]),
+        ],
+    )
+    def test_a_destination_change_is_to_the_hunt_the_request_read(
+        self, client, admin_headers, deploy_repo, monkeypatch, method, helper, named
+    ):
+        destinations = AlertDestinationRegistry()
+        _registries["alert_destinations"] = destinations
+        destinations.add(AlertDestination(name="oncall", url="slack://token"))
+        hunt = {**_HUNT, "alerts": {"destinations": named}}
+        deploy_repo.put("hunts", "windows_hunt", hunt, "seed")
+        _rebind(deploy_repo, environment="dev", mode="solo")
+        edited = {**hunt, "customers": ["org_b"]}
+        write = getattr(hunts_module, helper)
+
+        def beaten(*args, **kwargs):
+            deploy_repo.put("hunts", "windows_hunt", edited, "another replica")
+            return write(*args, **kwargs)
+
+        monkeypatch.setattr(hunts_module, helper, beaten)
+
+        resp = client.request(
+            method, "/api/v1/hunts/windows_hunt/alert-destinations/oncall", headers=admin_headers
+        )
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "conflict")
+        assert deploy_repo.get("hunts", "windows_hunt") == edited
 
     @pytest.mark.parametrize("held", [True, False], ids=["held-for-review", "direct"])
     def test_a_destination_is_linked_to_one_hunt_and_the_list_says_what_waits(

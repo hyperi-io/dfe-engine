@@ -304,7 +304,7 @@ class TestBreakglassOnADirectCommitDeployment:
             assert (resp.json()["enabled"], resp.json()["merged"]) == (True, True)
 
     def test_breakglass_cannot_change_its_own_password(self, tmp_path):
-        """A leaked break-glass password must not let its holder lock the operator out (#347)."""
+        """A leaked break-glass password must not let its holder lock the operator out."""
         settings = _settings(tmp_path, gitops=True)
         new = secrets.token_urlsafe(16)
         with _booted(settings) as (app, client):
@@ -1029,7 +1029,7 @@ def _make_admin(client: TestClient, headers: dict[str, str], username: str, pass
 
 
 class TestARecoverySessionIsNarrow:
-    """Break-glass and a recovery token buy one admin, never the deployment (#347)."""
+    """Break-glass and a recovery token buy one admin, never the deployment."""
 
     def test_a_breakglass_login_is_a_recovery_session_with_no_standing(self, tmp_path):
         settings = _settings(tmp_path, gitops=True)
@@ -1176,7 +1176,7 @@ _NO_SUCH_TOKEN = "dfe_rt_00000000_" + "0" * 64
 
 
 class TestRecoveryTokens:
-    """A set issued at the end of setup, each token good for one recovery session (#347)."""
+    """A set issued at the end of setup, each token good for one recovery session."""
 
     def test_a_set_is_shown_once_and_only_its_hashes_are_committed(self, tmp_path):
         settings = _settings(tmp_path, gitops=True)
@@ -1341,7 +1341,7 @@ class TestRecoveryTokens:
 
 
 class TestIssuingATokenSet:
-    """Issuing a set mints a way to make an admin, so it is held as an admin change is (#347)."""
+    """Issuing a set mints a way to make an admin, so it is held as an admin change is."""
 
     def test_issuing_needs_a_reauth_grant(self, tmp_path):
         settings = _settings(tmp_path, gitops=True)

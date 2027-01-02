@@ -116,9 +116,9 @@ DFE_RECEIVER = Producer(
 )
 SCALO_RS = Producer(
     repo="scalo-rs",
-    ref="v2.15.1",
+    ref="v2.15.7",
     dir_env="SCALO_RS_DIR",
-    files=("tests/fixtures/cel_classifier_parity.json",),
+    files=("crates/scalo/tests/fixtures/cel_classifier_parity.json",),
 )
 DFE_TRANSFORM_VRL = Producer(
     repo="dfe-transform-vrl",

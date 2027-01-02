@@ -14,10 +14,10 @@ topics on first produce, which is the anti-pattern ``dfe kafka topics`` exists
 to replace - so nothing in the engine may depend on it.
 
 The whole contract lives here: ensure on deploy, converge (config alter and
-partition widening) on update, status and drift for a read, remove on delete,
-and one pass over every enabled source at startup. A partition DECREASE is
-refused rather than attempted - Kafka has no such operation, and the records
-already assigned to the partitions it would drop have nowhere to go.
+partition widening) on update, status and drift for a read, and remove on
+delete. A partition DECREASE is refused rather than attempted - Kafka has no such
+operation, and the records already assigned to the partitions it would drop have
+nowhere to go.
 
 Every source needs ``<label>_land`` (raw, receiver -> Kafka). A source with a
 transform also needs ``<source>_load`` (transformed, transform -> loader). That
@@ -39,12 +39,10 @@ the provider DERIVES security.protocol and sasl.mechanism. Building it any other
 way loses SASL and fails against every DFE-owned broker, which is SCRAM by
 standard.
 
-``scalo.kafka.admin.KafkaAdmin`` is the published admin primitive, but as of the
-scalo pin here it exposes only config-alter operations on topics that already
-exist - not create/delete/list. This module fills that gap against the same
-underlying ``confluent_kafka`` AdminClient, built through scalo's ``build_client``
-so the process's TLS floor holds. Collapse onto KafkaAdmin once scalo grows that
-surface. scalo's
+This module uses the ``confluent_kafka`` AdminClient, built through scalo's
+``build_client`` so the process's TLS floor holds. ``scalo.kafka.admin.KafkaAdmin``
+creates, deletes and lists topics, but it doesn't read a topic's partitions and
+replicas or its watermarks. scalo's
 ``KafkaClient.get_consumer_lag`` reads one named group, and a stranded topic is
 judged on every group that reads it, so that read is here as well, beside the
 consumer-group describe that says whether its transform still runs.

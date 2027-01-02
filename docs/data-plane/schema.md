@@ -490,7 +490,7 @@ at validation time with a clear error.
 
 You don't need to know this to use the schema system. This section is for
 engine developers and anyone curious about what happens behind the scenes. It
-is what the engine emits today, on the ClickHouse the stack pins -- not part of the
+is what the engine emits, on the ClickHouse the stack pins -- not part of the
 vocabulary.
 
 The table gives the index each use case generates and its granularity.

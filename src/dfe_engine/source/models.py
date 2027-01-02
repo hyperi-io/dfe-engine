@@ -1435,9 +1435,7 @@ class LogSource(BaseModel):
 class SourceView(BaseModel):
     """A naming-standard view this source exposes (sigma, ecs, cim, ocsf).
 
-    Collapses the former ``mapping_standards`` + ``sigma`` + ``field_mappings``
-    trio into one generic entry per standard. Inline ``custom_mappings`` WIN
-    over the registry ``field_map`` when both are present.
+    Inline ``custom_mappings`` win over the registry's ``field_map`` where both name a field.
     """
 
     standard: str | None = Field(

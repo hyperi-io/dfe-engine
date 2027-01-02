@@ -31,7 +31,8 @@ dependencies = [
     "tabulate>=0.10.0",
     "dulwich>=1.2.7",
     "bcrypt>=5.0.0",
-    "authlib>=1.9.4",
+    # Held below 1.10: its ID token errors stop saying which check failed, which the sign-in audit records.
+    "authlib>=1.9.4,<1.10",
     "httpx2>=2.18.4",
     # Starlette's SessionMiddleware signs the OIDC session cookie with it and does not install it.
     "itsdangerous>=2.2.0",
@@ -91,7 +92,6 @@ dev = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
     "pytest-asyncio>=1.4.0",
-    "pytest-benchmark>=5.2.3",
     "pytest-xdist>=3.8.0",
     "coverage>=7.14.3",
     "moto[s3,secretsmanager]>=5.2.4",
@@ -125,8 +125,6 @@ asyncio_default_fixture_loop_scope = "function"
 timeout = 300
 timeout_method = "thread"
 filterwarnings = [
-    # Benchmarks need -p no:xdist.
-    "ignore:Benchmarks are automatically disabled because xdist plugin is active",
     # A test reports the {customer_filters} spacing limit on purpose.
     "ignore:LIMITATION DETECTED",
 ]

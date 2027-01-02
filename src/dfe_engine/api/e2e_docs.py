@@ -24,6 +24,8 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, JSONResponse
 
+from dfe_engine.fastapi_telemetry import FASTAPI_TELEMETRY
+
 E2E_OPENAPI_PATH = "/openapi.e2e.json"
 E2E_PATH_PREFIX = "/api/e2e"
 E2E_TAG_NAME = "E2E"
@@ -73,6 +75,7 @@ def build_e2e_spec(*, version: str) -> dict[str, Any]:
         ),
         version=version,
         openapi_tags=[E2E_OPENAPI_TAG],
+        telemetry=FASTAPI_TELEMETRY,
     )
     app.include_router(e2e_router, prefix="/api")
     return get_openapi(

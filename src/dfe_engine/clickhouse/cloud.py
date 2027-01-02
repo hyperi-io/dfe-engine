@@ -12,8 +12,7 @@ Status / start / stop / wait-running for a CH Cloud service through
 back-off, observability) - NOT urllib/httpx2 directly (scalo policy). This is the
 CONTROL plane and a BILLABLE lever: it is SEPARATE from the SQL data-plane
 connection (the regular ``clickhouse.*`` block pointed at a ``*.clickhouse.cloud``
-host). Wraps the "EV start button for a dev CH Cloud service": see it, start it,
-stop it - manually via the API/CLI, or opt-in auto-wake (Phase 2).
+host).
 
 Control-plane permissions the api key needs (least-privilege):
   - GET  /v1/organizations                              (discover the org)

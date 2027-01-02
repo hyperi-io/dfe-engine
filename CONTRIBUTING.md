@@ -128,7 +128,7 @@ moves.
 |---|---|
 | dfe-infra | Deploys this engine, and owns `apps.yaml` -- a byte copy sits here at `src/dfe_engine/appmgmt/apps.yaml`, read when `DFE_ENGINE_APP_CATALOGUE_FILE` names no other file. Lockstep: a catalogue entry the engine does not carry is not reflected by its management API. |
 | dfe-schemas | Ships the schema and DDL trees as a PACKAGE, not a submodule. Read out of the installed wheel unless `DFE_ENGINE_SCHEMAS_DIR` points elsewhere. |
-| scalo-py | The shared Python library, plus a contract guard: this repo sets scalo's runtime base image as a literal, and a test here fails when the committed Dockerfile stops matching. |
+| scalo-py | The shared Python library, plus a contract guard: `deployment_contract.py` names the runtime base image, and a test here fails when the Dockerfile's `BASE_IMAGE` default stops matching it. |
 | the Rust apps | Each emits its config schema (`<app> config-schema`), and the deployment mounts it at `DFE_ENGINE_APP_CONTRACT_DIR`. `/api/v1/services` takes every default and type from it, so nothing of an app's config is restated here. |
 | logreducer | A declared dependency (`logreducer[enhanced]`). The sampler's `smart` mode, its default, and `anomaly` mode run it, imported lazily so the scikit-learn stack loads only when one of them does. |
 

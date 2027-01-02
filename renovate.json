@@ -26,6 +26,12 @@
       "allowedVersions": "<2"
     },
     {
+      "description": "Held below 1.10: its ID token errors stop saying which check failed, which the sign-in audit records. Patch updates on 1.9 still arrive.",
+      "matchPackageNames": ["authlib"],
+      "minimumReleaseAge": "7 days",
+      "allowedVersions": "<1.10"
+    },
+    {
       "description": "Held on 0.6 until after GA: later 0.x minors change the SCIM models' API. Patch updates on 0.6 still arrive.",
       "matchPackageNames": ["scim2-models"],
       "minimumReleaseAge": "7 days",

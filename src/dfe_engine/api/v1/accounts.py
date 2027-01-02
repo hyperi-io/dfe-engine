@@ -724,7 +724,7 @@ def _email_taken(*, email: str, request: Request, username: str) -> bool:
     # A damaged account that still shows this address holds it once it is restored.
     return any(
         name != username
-        and ascii_fold(held.strip()) == ascii_fold(email)
+        and ascii_fold(held.strip()) == ascii_fold(email.strip())
         and not store.protected.is_protected(name)
         for name, held in store.damaged().items()
         if held

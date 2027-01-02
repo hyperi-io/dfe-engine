@@ -1,13 +1,13 @@
 #  Project:      dfe-engine
 #  File:         tests/integration/test_sigma_clickhouse.py
-#  Purpose:      Real SigmaHQ rules, converted as propagation converts them, match known rows
+#  Purpose:      Real SigmaHQ rules, converted as a rule feed's pass converts them, match known rows
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """SigmaHQ rules run on real ClickHouse, over the landing table hunts read.
 
-Each rule is converted by ``convert_detection_to_where``, the call propagation makes. The
+Each rule is converted by ``convert_detection_to_where``, the call a rule feed's pass makes. The
 landed rows are Sysmon's JSON, with its own names and with Elastic's, so a rule only
 matches if the generated SQL means in ClickHouse what the Sigma rule means.
 
@@ -193,7 +193,7 @@ def _bound_rule(rule_id: str, converted: Converted, database: str) -> Rule:
 
 
 def _where_for(fixture: str, standard: str = "sigma") -> str:
-    """The WHERE condition propagation generates for a vendored rule."""
+    """The WHERE condition the engine generates for a vendored rule."""
     return _converted(fixture, standard).where
 
 

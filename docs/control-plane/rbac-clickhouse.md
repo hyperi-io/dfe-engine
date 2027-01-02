@@ -113,6 +113,8 @@ A platform identity does not hold the tenant role, so no policy targets it and i
 
 A tenant-reachable table with no `_org_id` column gets a `USING 0` policy, so a tenant reads nothing from it. A materialized view and the inner table it stores in count as tables here, and so does a plain view with `SQL SECURITY DEFINER` or `NONE`. The tables come from `system.tables`, and `system.columns` says which of them have `_org_id`. After a rename of the tenant role, each policy names both roles until every holder of the old one has the new one, and the reconcile then drops the old role.
 
+## What a reconcile changes
+
 The tenant setting keeps its name while any ClickHouse user is pinned to it. With a new name in the schema tree, the reconcile and a deploy's fence only give each table without a policy a `USING 0` one, and the reconcile still drops the users of removed orgs and groups. Each remaining user still gets its current ids, roles and password, with the ids under the old name. A new org or group gets no user until the rename is settled. The error gives both names. Put the old name back, or drop the pinned users and reconcile to create them again.
 
 Adding an org adds one pinned user. The policy set does not change.
@@ -121,7 +123,7 @@ Each reconcile replaces a pinned or group user's whole role set, so a group that
 
 It replaces each tier, service and tenant role's privileges with the ones configured as well, so a grant dropped from a tier is revoked. Where ClickHouse turns the list down, the role is cleared and given each entry it accepts.
 
-#### A Hunt Rule Runs Under The Same Policies
+## A Hunt Rule Runs Under The Same Policies
 
 A hunt's compiled statement names its orgs, and ClickHouse holds it to them as well. The statement runs under `dfe_hunt_rule_role` with `SQL_current_tenant_id` set to the hunt's tenant ids (`src/dfe_engine/hunts/org_fence.py`).
 
@@ -130,7 +132,7 @@ A hunt's compiled statement names its orgs, and ClickHouse holds it to them as w
 - A rule's condition may hold no `SETTINGS` clause and may not name the tenant setting (`src/dfe_engine/hunts/rule_guard.py`). The count a capped rule takes and the cost preview are also sent with `readonly=1`.
 - It is a non-default role of `dfe_hunt_runner`. The runner's bookkeeping keeps its default role and reads every org.
 - A rule's query check, `_json` path check, preview and on-demand run go out as `dfe_hunt_runner` the same way. The two checks skip a table with no policy yet. A caller who may read every org is the exception: that read runs as the engine, with no policy.
-- A hunt carrying a direct `query` is trusted SQL and does not run under the role.
+- A hunt carrying a direct `query` is trusted SQL and doesn't run under the role.
 - The reconcile grants the role with tenant isolation on or off. A runner that starts first waits for it. One connecting as a user of your own needs `GRANT dfe_hunt_rule_role TO <user>` and `ALTER USER <user> DEFAULT ROLE ALL EXCEPT dfe_hunt_rule_role`.
 
 ## 5.2 Who Reads As Whom

@@ -1855,7 +1855,7 @@ class TestDeleteAccount:
 
 
 class TestBreakglassDoesNotHoldTheAdminFloor:
-    """A usable break-glass account does not let the last real admin be cut off (#347)."""
+    """A usable break-glass account does not let the last real admin be cut off."""
 
     @pytest.mark.parametrize(
         ("method", "body"),

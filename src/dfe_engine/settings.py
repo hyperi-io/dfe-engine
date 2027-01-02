@@ -3008,13 +3008,7 @@ class DFESettings(BaseModel):
         if not is_prod:
             return self
 
-        # `auth.enabled: False` is not "no auth configured yet" -- api/deps.py
-        # hands an unauthenticated request roles=["admin"], and authorize()
-        # short-circuits to allowed=True. `env` defaults to "production" and
-        # `auth.enabled` defaults to False, so this pairing was the default one:
-        # anonymous admin, with nothing logged and no other validator covering it
-        # (the jwt_secret check below is itself gated on auth.enabled, so it could
-        # never fire for this case).
+        # With auth off every request holds the admin role, so production doesn't start.
         if not self.auth.enabled:
             raise ValueError(
                 f"auth.enabled is False but env is '{self.env}': that grants every "

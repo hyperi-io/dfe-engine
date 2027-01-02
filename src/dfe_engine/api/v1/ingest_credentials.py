@@ -1653,9 +1653,9 @@ async def rotate_ingest_credential(
         "previous-token. Only on a credential with relay",
     ),
 ) -> IngestCredentialWriteResponse:
-    """Mint a new token for an ingest credential. The old one stops working and the binding stays.
+    """Mint a new token for an ingest credential, which ends the old one unless it is kept.
 
-    The new token comes back in this response and never again. ``If-Match`` is
+    The binding stays. The new token comes back in this response and never again. ``If-Match`` is
     honoured when sent. A rotate the secrets backend refuses before the record holds the
     new token answers 503 and leaves the old token working. One another write got to
     first answers 412 where its ``If-Match`` no longer holds, else 409 ``conflict``, and

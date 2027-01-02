@@ -3,7 +3,7 @@
 How dfe-engine and the DFE repos it ships beside pin dependencies. Choose the
 latest version that passes the supply-chain rules, then pin it by SHA or digest.
 
-1. Pick the version by the /deps supply-chain rules:
+1. Pick the version by these rules:
    - A 7-day release-age cooldown: never adopt an external release less than 7
      days old. When the newest is younger, step back to the most recent one at
      least 7 days old.
@@ -28,7 +28,7 @@ What each kind of artefact is pinned by:
 
 A chart or operator without a digest is pinned to the version the same rules chose.
 
-The committed `uv.lock` is the PyPI pin, with the floors at the pinned version. The one GitHub Action exception is the hyperi-ci reusable workflow, which stays on `@main`.
+The committed `uv.lock` is the PyPI pin. The floors in `pyproject.toml` are the oldest versions that may be resolved. The one GitHub Action exception is the hyperi-ci reusable workflow, which stays on `@main`.
 
 ## Where each repo stands
 

@@ -429,7 +429,7 @@ class FieldMapRegistry:
         name = source if source else DEFAULT_MAP_NAME
         # The store reads either suffix, so a delete takes both.
         paths = [self._directory / standard / f"{name}{end}" for end in (".yaml", ".yml")]
-        found = [path for path in paths if path.exists()]
+        found = [path for path in paths if path.is_file()]
 
         if not found:
             logger.warning(f"Field map file does not exist: {paths[0]}")

@@ -408,9 +408,8 @@ class SampleRowsResponse(BaseModel):
     source_name: str = Field(description="The source these rows were sampled for.")
     table: str = Field(
         description=(
-            "Fully-qualified ClickHouse table actually sampled ('db.table'). The source's "
-            "own table when the selected version has a meta_schema, otherwise the shared "
-            "catch-all landing table."
+            "The ClickHouse table sampled, as 'db.table': the source's own once the version is "
+            "deployed and the table exists, else the landing table."
         )
     )
     match_field: str | None = Field(
@@ -1925,7 +1924,8 @@ def sample_source_rows(
     """Return a few random rows of a source's real data, to see what its fields hold.
 
     ``table`` names the table they came from: the source's own once its version is
-    deployed, else the landing table, filtered by the source's match rule.
+    deployed and the table exists, else the landing table, filtered by the source's
+    match rule.
 
     A caller without ``schema:read`` across the whole deployment gets only its own
     orgs' rows, and 403 on a table that can't be split by org.

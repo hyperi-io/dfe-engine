@@ -10,9 +10,9 @@
 
 A match is a row in a ClickHouse table. When the hunt names an alert destination, the runner sends one message as well for each fire that matched.
 
-The hunt runner runs each rule of a hunt on the hunt's schedule. Every row the rule matches is written, in full, to the hunt's target table. The default is `detection` in the data database (`<data database>.detection`). A hunt or one of its rules can name another table.
+The hunt runner runs each rule of a hunt on the hunt's schedule. Each row the rule matches is written, in full, to the hunt's target table, up to a cap. The default is `detection` in the data database (`<data database>.detection`). A hunt or one of its rules can name another table.
 
-Each run is capped at `hunts.max_detections_per_run` rows per rule (`DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN`), and a rule hitting its cap is logged and counted in the `detections_capped` metric. The runner is described in [hunt-runner-scaling.md](hunt-runner-scaling.md) and the rules in [source-detections.md](source-detections.md).
+Each run is capped at `hunts.max_detections_per_run` rows per rule (`DFE_ENGINE_HUNTS_MAX_DETECTIONS_PER_RUN`), or per rule and tenant id where the rules [run in batches](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches). A rule hitting its cap is logged and counted in the `detections_capped` metric. The runner is described in [hunt-runner-scaling.md](hunt-runner-scaling.md) and the rules in [source-detections.md](source-detections.md).
 
 A person finds a match by searching the detection table in Observe, embedded in the console, or through the [query API](query-api.md). Observe's alerting is switched off for DFE rules, so its webhooks and alert history stay empty.
 

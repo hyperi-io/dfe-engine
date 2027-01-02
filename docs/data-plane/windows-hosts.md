@@ -23,7 +23,7 @@ dfe-receiver can take Windows Event Forwarding, and a Windows host presents no t
 }
 ```
 
-- `passwords_secret` is a reference the receiver resolves. A literal password is rejected, and the answer does not repeat it.
+- `passwords_secret` is a reference the receiver resolves. A literal password is rejected, and the answer doesn't repeat it.
 - With certificates, `ca_files` takes the place of `kerberos`: paths of PEM files in the receiver's container. A file in dfe-receiver's `wec` file set is `/etc/dfe-receiver-wec/<name>`, on Compose too, where the engine writes the path it renders the file at into the config.
 - `names` lists the hosts it takes and `denied` the ones it rejects all the same. A row whose hosts the receiver could not tell from another's is rejected with 409 `wec_hosts_taken`, which names the other and its org.
 

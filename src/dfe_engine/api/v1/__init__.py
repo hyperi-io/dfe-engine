@@ -75,8 +75,7 @@ async def _attribution_scope(request: Request):
     ``system.query_log`` and the query_log_archive cost leaderboard attribute cost
     per endpoint. It is the template, never the path, so no login or other value in
     the path is stored with the query.
-    Auth-agnostic (no user dependency) so it runs on public routes
-    too. User/tenant enrichment is a follow-up needing the per-route auth context.
+    It takes no user dependency, so it runs on public routes too.
     """
     with tags_context(feature=route_template(request.scope)):
         yield

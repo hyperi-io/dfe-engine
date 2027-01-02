@@ -74,11 +74,12 @@ def hunts(request, tmp_path):
     else:
         registry = HuntConfigRegistry(hunts_directory=tmp_path, writable=True, refresh_interval=0)
 
-    def write(name: str, text: str) -> None:
+    def write(name: str, text: str, encoding: str = "utf-8") -> None:
         if request.param == "deploy":
             repo.publish({f"config/hunts/{name}.yaml": text}, "by hand")
+            (registry.directory / f"{name}.yaml").write_text(text, encoding=encoding)
         else:
-            (tmp_path / f"{name}.yaml").write_text(text, encoding="utf-8")
+            (tmp_path / f"{name}.yaml").write_text(text, encoding=encoding)
             registry._require_store().refresh()
 
     yield registry, write
@@ -113,9 +114,12 @@ def test_a_deleted_hunts_destination_stays_while_a_hunt_is_unread(hunts):
     assert destinations.get("soc").name == "soc"
 
 
-def test_a_hunt_file_that_does_not_load_holds_the_tenant_ids_in_it(hunts):
+@pytest.mark.parametrize(
+    ("close", "encoding"), [("", "utf-8"), ("}  # café", "latin-1")], ids=["yaml", "utf-8"]
+)
+def test_a_hunt_file_that_does_not_load_holds_the_tenant_ids_in_it(hunts, close, encoding):
     registry, write = hunts
-    write("torn", "customers: [acme]\ncustomer_tenant_ids: {acme: [t1, 't2']\n")
+    write("torn", f"customers: [acme]\ncustomer_tenant_ids: {{acme: [t1, 't2']{close}\n", encoding)
 
     def held(org: str, *ids: str) -> list[list[str]]:
         return [each.tenant_ids for each in registry.tenant_id_holders(org, ids)]

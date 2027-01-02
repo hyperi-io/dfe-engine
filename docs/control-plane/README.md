@@ -279,24 +279,24 @@ config:
 ---
 flowchart LR
   accTitle: L4 Detail -- openapi.json and its consumers
-  accDescr: The FastAPI routes generate openapi.json and feed the dfe CLI and Swagger UI directly. dfe-ui types and the Prism mock read the committed file.
+  accDescr: The FastAPI routes generate openapi.json and feed Swagger UI directly. The dfe CLI, dfe-ui types and the Prism mock read the committed file.
 
   routes["<b>FastAPI routes</b>"]
 
   subgraph fromroutes["From the routes"]
     spec[("<b>openapi.json</b>")]
-    cli["<b>dfe CLI</b>"]
     swagger["<b>Swagger UI</b>"]
   end
 
   subgraph fromspec["From openapi.json"]
+    cli["<b>dfe CLI</b>"]
     ui["<b>dfe-ui types</b>"]
     mock["<b>Prism mock</b>"]
   end
 
   routes -->|generate| spec
-  routes -->|app factory| cli
   routes -->|served| swagger
+  spec -->|read at start| cli
   spec -->|sync PR| ui
   spec -->|mounted| mock
   class spec store
@@ -320,7 +320,7 @@ flowchart LR
 
 *Figure 3. L4 Detail -- openapi.json and its consumers.* Up: [L2 Services -- dfe-engine](../architecture.md).
 
-- The `dfe` CLI builds its whole command tree at runtime from the installed engine's app factory, so an endpoint becomes a command with no CLI code. An endpoint opts out with `x-scalo.cli.hidden`.
+- The `dfe` CLI builds its whole command tree at runtime from the `openapi.json` beside it, or from the app where an install has no copy. An endpoint becomes a command with no CLI code once the spec is regenerated. An endpoint opts out with `x-scalo.cli.hidden`.
 - dfe-ui copies both specs into its `@repo/dfe-engine-types` package through a PR the [sync workflow](type-safety-sync.md) opens, and generates its types from them.
 - `docker-compose.dev.yaml` mounts `./openapi` into Prism. Swagger UI is served at `/docs` when `DFE_ENGINE_API_DOCS_ENABLED` allows it.
 

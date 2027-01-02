@@ -191,10 +191,11 @@ def set_stored(crud: GitCrud, days: int | None, actor: str) -> PublishResult | N
     nothing and returns None.
 
     Raises:
+        RetentionUnreadable: The override to clear can't be read.
         ValueError: *days* is negative or above :data:`MAX_DEFAULT_TTL_DAYS`.
     """
     if days is None:
-        if stored_days(crud) is None:
+        if read_stored_days(crud) is None:
             return None
         msg = build_message(
             CommitContext(

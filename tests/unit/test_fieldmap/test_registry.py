@@ -165,6 +165,14 @@ class TestCRUD:
 
         assert not registry.operator_map_exists("sigma", "windows-audit")
 
+    def test_delete_passes_over_a_folder_named_like_a_map(self, registry):
+        registry.save_map(_make_field_map(source="windows-audit"))
+        (registry._directory / "sigma" / "windows-audit.yml").mkdir()
+
+        registry.delete_map("sigma", "windows-audit")
+
+        assert not (registry._directory / "sigma" / "windows-audit.yaml").exists()
+
     def test_delete_default(self, registry):
         fm = _make_field_map(mappings={"User": "user_name"})
         registry.save_map(fm)

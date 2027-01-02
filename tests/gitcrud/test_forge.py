@@ -556,13 +556,7 @@ class TestBuildForge:
         assert forge._base == "https://ghe.corp/api/v3"
 
     def test_selfhosted_api_base_keeps_the_remote_port(self):
-        # REGRESSION (live 2026-07-17): the api_base was built from urlsplit().hostname,
-        # which drops the port, so the in-cluster Forgejo remote became
-        # http://dfe-forgejo...  -> :80, nothing listening. The PR POST hung for the
-        # full 15s client timeout and surfaced as "forgejo PR request error: timed out",
-        # i.e. review PRs could never work on ANY self-hosted forge on a non-default
-        # port. Worse, the blocking call sat in an async endpoint, so it starved the
-        # event loop until the health probes failed and the engine was killed.
+        # Without the port the PR request dials :80 and times out.
         forge = build_forge(
             self._gs(
                 repo_url="http://dfe-forgejo.forgejo.svc.cluster.local:3000/dfe-admin/deploy.git"
