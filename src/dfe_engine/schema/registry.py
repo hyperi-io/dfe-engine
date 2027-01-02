@@ -398,8 +398,6 @@ class SchemaRegistry:
         key = canonical_schema_path(path)
         actor = created_by or "engine"
         commit_message = f"{message} (by {created_by})" if created_by else message
-        if self._posture is None:
-            self._posture = WritePosture.from_loaded_settings()
         writes = GovernedWrites(crud, posture=self._posture)
         writes(
             META_CLASS,

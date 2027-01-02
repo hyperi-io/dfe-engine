@@ -891,6 +891,12 @@ def _held() -> GitopsUnavailableError:
     return held
 
 
+def _unanswered(kind: type[GitopsRemoteError]) -> GitopsRemoteError:
+    lost = kind("no answer to the push")
+    lost.unconfirmed = True
+    return lost
+
+
 REFUSALS = pytest.mark.parametrize(
     ("failure", "said", "retry_after"),
     [
@@ -1030,7 +1036,15 @@ def _disable_with_new_ids(client, headers):
 class TestAListenerStaysClosed:
     """Closed after its last credential goes, and open again only when an operator says."""
 
-    @REFUSALS
+    @pytest.mark.parametrize(
+        ("failure", "said", "retry_after"),
+        [
+            *REFUSALS.args[1],
+            (_unanswered(GitopsUnavailableError), "didn't confirm that the listeners", "1"),
+            (_unanswered(GitopsRemoteError), "didn't confirm that the listeners", "1"),
+        ],
+        ids=[*REFUSALS.kwargs["ids"], "no-answer", "no-answer-other"],
+    )
     @pytest.mark.parametrize(
         "revoke",
         [_delete, _edit_off, _disable, _delete_org],

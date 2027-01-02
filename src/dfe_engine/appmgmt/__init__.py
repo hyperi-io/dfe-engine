@@ -42,7 +42,6 @@ from .files import AppFile, FileNotInSetError, InvalidContentError, InvalidFilen
 from .instances import (
     HELMVARS_CLASS,
     AppInstance,
-    InstanceExistsError,
     InvalidInstanceError,
     additional_instance_allowed,
     initial_overlay,
@@ -101,7 +100,6 @@ __all__ = [
     "Encoding",
     "EventOutcome",
     "FileNotInSetError",
-    "InstanceExistsError",
     "InvalidArtifactError",
     "InvalidContentError",
     "InvalidDialError",

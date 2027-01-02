@@ -61,6 +61,7 @@ class ErrorCode:
     UNRESOLVED_REFERENCE = "unresolved_reference"
     TOO_MANY_TASKS = "too_many_tasks"
     DEPLOY_REPO_BUSY = "deploy_repo_busy"
+    CHANGE_UNCONFIRMED = "change_unconfirmed"
     CREDENTIALS_BUSY = "credentials_busy"
     SETTING_REFUSED = "setting_refused"
 
@@ -104,11 +105,18 @@ GITOPS_UNRECOVERED_MESSAGE = (
     "The engine hasn't finished undoing an earlier change to the deploy repo that failed, retry "
     "in {seconds}s. If this lasts, the engine log gives the reason"
 )
+CHANGE_UNCONFIRMED_WHY = "The git server didn't confirm the change."
+CHANGE_UNCONFIRMED_MESSAGE = (
+    f"{CHANGE_UNCONFIRMED_WHY} It may have landed, so read it again before sending it again"
+)
 DEPLOY_REPO_CHANGED_MESSAGE = (
     "The deploy repo changed while this was being saved, so it wasn't saved. Send the request again"
 )
 LISTENERS_NOT_STORED_MESSAGE = (
-    "Nothing was changed, and any token this request would revoke stays live."
+    "The credentials are unchanged, and any token this request would revoke stays live."
+)
+LISTENERS_UNCONFIRMED_MESSAGE = (
+    "The git server didn't confirm that the listeners now need a token, so send the request again"
 )
 LISTENERS_UNREADABLE_MESSAGE = (
     "The closed-listener list cannot be read, so fix governance/settings/ingest_listeners.yaml"
@@ -154,6 +162,9 @@ def listener_list_failure(exc: BaseException | None) -> tuple[str, int | None]:
     if isinstance(exc, GitopsRefusedError):
         return LIST_WRITE_REFUSED_MESSAGE, None
     if isinstance(exc, GitopsRemoteError):
+        # Closing a listener twice changes nothing, so this one is safe to send again.
+        if exc.unconfirmed:
+            return LISTENERS_UNCONFIRMED_MESSAGE, getattr(exc, "retry_after_seconds", 1)
         if not exc.transient:
             return DEPLOY_REPO_FAILED_MESSAGE, None
         if isinstance(exc, GitopsUnavailableError) and exc.unrecovered:
@@ -501,9 +512,21 @@ def install_exception_handlers(app: FastAPI) -> None:
         )
         return _answer(503, ErrorCode.SERVICE_UNAVAILABLE, message, service="gitops")
 
+    def push_unconfirmed(request: Request, exc: GitopsRemoteError) -> JSONResponse:
+        """503 with no ``Retry-After``, because a client would resend without reading first."""
+        message = hide_backend_text(
+            CHANGE_UNCONFIRMED_MESSAGE,
+            exc,
+            event="deploy repo push not confirmed",
+            route=route_template(request.scope),
+        )
+        return _answer(503, ErrorCode.CHANGE_UNCONFIRMED, message, service="gitops")
+
     # Any other failure to use the remote: rejected credentials, a missing repo, a diverged clone.
     @app.exception_handler(GitopsRemoteError)
     async def gitops_remote_failed(request: Request, exc: GitopsRemoteError):
+        if exc.unconfirmed:
+            return push_unconfirmed(request, exc)
         message = hide_backend_text(
             "The engine can't use the deploy repo. The engine log says why.",
             exc,
@@ -515,6 +538,8 @@ def install_exception_handlers(app: FastAPI) -> None:
     # Starlette matches the most derived handler, so this wins over ServiceUnavailable.
     @app.exception_handler(GitopsUnavailableError)
     async def gitops_unavailable(request: Request, exc: GitopsUnavailableError):
+        if exc.unconfirmed:
+            return push_unconfirmed(request, exc)
         told = GITOPS_HELD_MESSAGE if exc.cloned else GITOPS_UNAVAILABLE_MESSAGE
         if exc.unrecovered:
             told = GITOPS_UNRECOVERED_MESSAGE

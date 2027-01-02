@@ -34,6 +34,7 @@ from urllib.parse import SplitResult, unquote, urljoin, urlsplit
 import httpx2
 from scalo.http import AsyncHttpClient
 
+from dfe_engine.feeds.models import ambiguous_address
 from dfe_engine.feeds.pack_bounds import PackTooLargeError, check_pack
 from dfe_engine.gitops.dulwich_auth import authed_https_url
 from dfe_engine.gitops.dulwich_transport import as_path_bytes, pool_manager, tls_context
@@ -57,6 +58,8 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Characters JSON leaves bare that YAML reads as a line break or refuses.
 _YAML_UNSAFE = re.compile("[\x7f-\x9f\u2028\u2029]")
 _NOT_RULES = "Valhalla answered with something that isn't a set of rules"
+# What the content type of every smart HTTP answer starts with.
+_SMART_KIND = "application/x-git-"
 # How dulwich words a status it has no class for.
 _GIT_STATUS = re.compile(r"unexpected http resp (\d{3})\b")
 _PLAIN_HOST = re.compile(r"[a-z0-9._-]+|[0-9a-f:.]+")
@@ -334,8 +337,25 @@ def _same_place(url: str, target: str) -> None:
         _DEFAULT_PORTS["https"],
     )
     moved = given.hostname != asked.hostname or not (stepped_up or _port(given) == _port(asked))
-    if given.scheme not in ("http", "https") or moved or downgraded:
+    unclear = ambiguous_address(target)
+    if given.scheme not in ("http", "https") or moved or downgraded or unclear:
         raise UpstreamError("it redirects to another address, which isn't followed")
+
+
+def _smart_only(response: Any) -> None:
+    """Close and refuse a good answer that isn't git's smart protocol.
+
+    dulwich reads any other as a dumb server's, whose objects no bound here covers.
+
+    Raises:
+        GitProtocolError: Its content type isn't git's.
+    """
+    from dulwich.errors import GitProtocolError
+
+    kind = response.headers.get("content-type", "")
+    if response.status == 200 and not kind.startswith(_SMART_KIND):
+        response.close()
+        raise GitProtocolError("the answer isn't git's smart protocol")
 
 
 def _hold_replies(manager: Any, most: int, deadline: Deadline) -> None:
@@ -349,10 +369,12 @@ def _hold_replies(manager: Any, most: int, deadline: Deadline) -> None:
     def counting(response: Any) -> Any:
         read = response.read
 
-        def counted(*read_args: Any, **read_kwargs: Any) -> bytes:
+        def counted(amt: int | None = None) -> bytes:
             nonlocal received
             deadline.check()
-            data = read(*read_args, **read_kwargs)
+            # urllib3 inflates no further than the size asked for.
+            left = most - received + 1
+            data = read(left if amt is None or amt < 0 else min(amt, left))
             received += len(data)
             if received > most:
                 raise _over(most)
@@ -368,12 +390,12 @@ def _hold_replies(manager: Any, most: int, deadline: Deadline) -> None:
             deadline.check()
             response = counting(send(method, url, **kwargs))
             if response.status not in _REDIRECTS:
+                _smart_only(response)
                 response.url = url
                 return response
+            response.close()
             target = urljoin(url, response.headers.get("location", ""))
             _same_place(url, target)
-            response.read()
-            response.release_conn()
             url = target
         raise UpstreamError(f"it redirects more than {_MOST_REDIRECTS} times")
 
@@ -671,7 +693,8 @@ async def _valhalla_reply(client: AsyncHttpClient, form: dict[str, str], most: i
         ) as response:
             target = None
             if response.status_code in _REDIRECTS:
-                target = str(response.url.join(response.headers.get("location", "")))
+                # httpx2's own join escapes the characters _same_place looks for.
+                target = urljoin(str(response.url), response.headers.get("location", ""))
                 _same_place(str(response.url), target)
             else:
                 response.raise_for_status()

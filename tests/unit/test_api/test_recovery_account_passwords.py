@@ -1879,7 +1879,7 @@ class TestIssuingATokenSetWithItsAnswerLost:
             status = client.get(f"{_RECOVERY}/tokens", headers=headers).json()
             refs = porcelain.ls_remote(str(remote)).refs
 
-        assert (resp.status_code, resp.json()["code"]) == (503, "service_unavailable")
+        assert (resp.status_code, resp.json()["code"]) == (503, "change_unconfirmed")
         detail = resp.json()["detail"]
         assert "isn't known whether the set was issued" in detail
         assert "issued_at" in detail

@@ -24,10 +24,13 @@ import os
 import sys
 import time
 from collections.abc import Callable, Generator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 import pytest
+from anyio.from_thread import BlockingPortal
+from fastapi.testclient import TestClient
 from scalo.config import settings as scalo_settings
 from scalo.logger import logger, setup
 
@@ -180,6 +183,36 @@ except ImportError:  # stamina ships with scalo[http], skip if absent
 _WATCHDOG_MARGIN = 60.0
 _WATCHDOG_FD = pytest.StashKey[int]()
 _WATCHDOG_DEADLINE = pytest.StashKey[float]()
+
+
+# --------------------------------------------------------------------------
+# Test-session guard: a second TestClient of a running app shares its event loop.
+#
+# An engine has one loop. A client on a loop of its own is never woken by a lock that the
+# app's loop hands over (api/write_turn.py), so its request waits until the test times out.
+_running_clients: WeakValueDictionary[int, TestClient] = WeakValueDictionary()
+_enter_client = TestClient.__enter__
+_own_portal = TestClient._portal_factory
+
+
+def _enter_running(self: TestClient) -> TestClient:
+    _enter_client(self)
+    _running_clients[id(self.app)] = self
+    return self
+
+
+@contextmanager
+def _portal_of_the_app(self: TestClient) -> Generator[BlockingPortal]:
+    running = _running_clients.get(id(self.app))
+    if self.portal is None and running is not None and running.portal is not None:
+        yield running.portal
+        return
+    with _own_portal(self) as portal:
+        yield portal
+
+
+TestClient.__enter__ = _enter_running
+TestClient._portal_factory = _portal_of_the_app
 
 
 def pytest_configure(config: pytest.Config) -> None:

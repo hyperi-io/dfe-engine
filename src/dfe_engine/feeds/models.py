@@ -12,6 +12,7 @@ they leave out, and a choice where a person overrules the engine. The catalogue 
 """
 
 import json
+import re
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import PurePosixPath
@@ -47,6 +48,8 @@ FETCH_RECORD = "_fetch"
 _LEAST_EVERY_SECONDS = 60
 # The longest: past a year and a day a due time can leave the calendar.
 _MOST_EVERY_SECONDS = 366 * 86400
+# A backslash, whitespace or a control character.
+_NOT_IN_A_URL = re.compile(r"[\\\s\x00-\x1f\x7f-\x9f]")
 
 OrgName = Annotated[str, StringConstraints(pattern=ORG_NAME_PATTERN)]
 
@@ -92,6 +95,11 @@ class Trial(_Doc):
         ge=0,
         description="The most matches in a day a rule may have for an org and be turned on",
     )
+
+
+def ambiguous_address(url: str) -> bool:
+    """Whether *url* holds a character at which HTTP clients disagree on where its host ends."""
+    return _NOT_IN_A_URL.search(url) is not None
 
 
 class Feed(_Doc):
@@ -159,8 +167,10 @@ class Feed(_Doc):
     def _a_plain_address(self) -> Self:
         if self.from_ is FeedFrom.FILES:
             return self
+        if ambiguous_address(self.location):
+            raise ValueError("location may not hold a backslash, a space or a control character")
         try:
-            parts = urlsplit(self.location.strip())
+            parts = urlsplit(self.location)
         except ValueError:
             raise ValueError("location isn't a URL") from None
         if "@" in parts.netloc:

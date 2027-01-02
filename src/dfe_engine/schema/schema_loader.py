@@ -381,29 +381,6 @@ def resolve_schema_yaml_path(schemas_base: Path, path_str: str) -> Path:
     return candidates[-1]
 
 
-def is_shipped_schema(path: str | Path) -> bool:
-    """Check whether a path is inside the shipped (read-only) schemas.
-
-    Shipped schemas live in the resolved dfe-schemas tree or the installed
-    package. Users should create their own files rather than modifying shipped
-    ones.
-
-    Returns True if the path resolves to a location inside the shipped
-    schema directories.
-    """
-    resolved = Path(path).resolve()
-
-    # Check the resolved schemas root (env var, package, or image seed)
-    schemas_root = _resolve_schemas_root()
-    if schemas_root and resolved.is_relative_to(schemas_root.resolve()):
-        return True
-
-    # The env var can point at a different tree. The installed package is
-    # still shipped even when it is not the active root.
-    packaged = _resolve_package_schemas_root()
-    return bool(packaged and resolved.is_relative_to(packaged.resolve()))
-
-
 def _extract_version_columns(data: dict[str, Any], version: str, path: Path) -> list[dict]:
     """Extract the column list for a specific version from a version tree.
 

@@ -5,7 +5,7 @@ claims by dfe-control-plane and passed into engine for Cedar evaluation.
 """
 
 from collections.abc import Iterable
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -288,17 +288,6 @@ def ungrantable_roles(
         if missing:
             refused.append(role)
     return refused
-
-
-class AuthzRequest(BaseModel):
-    """A single authorization request for batch evaluation."""
-
-    principal: str = Field(..., description='Cedar principal (e.g. User::"alice")')
-    action: str = Field(..., description='Cedar action (e.g. Action::"config:read")')
-    resource: str = Field(
-        ..., description='Cedar resource (e.g. ServiceConfig::"receiver-production")'
-    )
-    context: dict[str, Any] = Field(default_factory=dict)
 
 
 class AuthzResult(BaseModel):

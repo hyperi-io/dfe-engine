@@ -1139,6 +1139,24 @@ class TestCustomEnvKeys:
         assert "not a list or a mapping" in contract.check_env_value(["a"])
         assert "not a list or a mapping" in contract.check_env_value({"a": 1})
 
+    @pytest.mark.parametrize("mark", ["\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"])
+    def test_an_environment_value_ends_only_at_a_newline(self, mark):
+        value = f"x{mark}A=true"
+        assert contract.check_env_value(value) == ""
+        assert contract.compose_env({"A": "false", "Z": value}) == {"A": "false", "Z": value}
+
+    @pytest.mark.parametrize(
+        ("written", "read"),
+        [
+            ("' true '", " true "),
+            (" true\xa0", "true"),
+            ("true\x1c", "true\x1c"),
+            ("it's", "it's"),
+        ],
+    )
+    def test_an_environment_value_reads_as_compose_reads_it(self, written, read):
+        assert contract.compose_env({"A": written}) == {"A": read}
+
     def test_a_line_break_would_be_a_second_key(self):
         assert "second key" in contract.check_env_value("one\nTWO=smuggled")
 
@@ -2475,6 +2493,26 @@ class TestCredentialsNamedByWhatHoldsThem:
     )
     def test_a_setting_beside_one_is_not(self, name, section):
         assert contract.secret_name(name, section) is False
+
+    @pytest.mark.parametrize("name", ["credential_secret", "credentials_secret"])
+    @pytest.mark.parametrize(
+        ("written", "shown"),
+        [
+            ("hunter2-pasted", contract.REDACTED),
+            (4471, contract.REDACTED),
+            (["hunter2-pasted"], [contract.REDACTED]),
+            (["vault:kv/a:t", "hunter2"], ["vault:kv/a:t", contract.REDACTED]),
+            ("vault:kv/data/gh:token", "vault:kv/data/gh:token"),
+            ("", ""),
+            (None, None),
+        ],
+    )
+    def test_an_unmarked_credential_source_shows_only_a_reference(self, name, written, shown):
+        doc = {"github": {name: written}, "extraEnv": {name.upper(): written}}
+        masked = {"github": {name: shown}, "extraEnv": {name.upper(): shown}}
+        assert contract.redact_resource(doc) == masked
+        assert contract.shown_resource(doc) == masked
+        assert contract.shown_var({}, f"github.{name}", written) == shown
 
     def test_a_credentials_map_masks_each_entry_and_a_list_of_placements_does_not(self):
         overlay = {

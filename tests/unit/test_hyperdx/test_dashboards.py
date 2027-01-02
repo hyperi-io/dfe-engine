@@ -24,7 +24,6 @@ import pytest
 from dfe_engine.clickhouse.all_sources import ALL_SOURCES
 from dfe_engine.hyperdx.dashboards import (
     dashboard_files,
-    dashboard_names,
     export_dashboards,
 )
 from tests.unit.test_hyperdx.dashboards_cases import EPOCH_GUARD_CASES, EpochGuardCase
@@ -183,7 +182,7 @@ def test_tiles_reference_only_known_sources(filename):
 
 def test_names_are_unique():
     """``name`` is the provisioner's upsert key, so a repeat silently overwrites."""
-    names = dashboard_names()
+    names = [json.loads(text)["name"] for text in dashboard_files().values()]
 
     assert len(names) == len(set(names)), f"duplicate dashboard names: {names}"
 

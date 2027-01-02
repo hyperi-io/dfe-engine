@@ -26,10 +26,9 @@ and an identical seed reproduces the identical stream.
 from dfe_engine.synthetic_data.entities import EntityPool
 from dfe_engine.synthetic_data.models import ColumnHints, SyntheticDataError
 from dfe_engine.synthetic_data.schema_source import SchemaEventFactory
-from dfe_engine.synthetic_data.stream import CollectSink, HttpPostSink, stream_events
+from dfe_engine.synthetic_data.stream import HttpPostSink, stream_events
 
 __all__ = [
-    "CollectSink",
     "ColumnHints",
     "SyntheticDataError",
     "EntityPool",

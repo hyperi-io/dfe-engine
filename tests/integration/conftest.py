@@ -686,7 +686,8 @@ def stoppable_clickhouse(request):
     name = _container_name(test, "clickhouse")
 
     def stop() -> None:
-        _run([*_docker_prefix(spec), "stop", "-t", "30", name], timeout=90)
+        # A clean stop waits out its whole grace.
+        _run([*_docker_prefix(spec), "kill", name], timeout=90)
 
     try:
         _connect_when_ready(clickhouse_connect, params).close()

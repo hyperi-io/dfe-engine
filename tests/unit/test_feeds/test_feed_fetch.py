@@ -39,6 +39,7 @@ from dulwich.web import make_wsgi_chain
 from pydantic import ValidationError
 from scalo.logger import logger
 from scalo.outbound import BlockedUrlError
+from urllib3 import HTTPResponse, PoolManager
 
 from dfe_engine.feeds import upstream
 from dfe_engine.feeds.fetch import FetchDeps, FetchState, fetch_feed, review_waiting
@@ -51,6 +52,7 @@ from dfe_engine.feeds.upstream import (
     Bounds,
     Deadline,
     UpstreamError,
+    _hold_replies,
     _same_place,
     read_directory,
     read_git,
@@ -854,6 +856,12 @@ def test_one_feed_with_no_due_time_leaves_the_others_due(lab):
         pytest.param(
             {"location": "https://n:pa55\u2100@host.example/r"}, "isn't a URL", id="no_plain_host"
         ),
+        *(
+            pytest.param({"from": kind, "location": f"https://a.example{mark}.b/r"}, "backslash")
+            for kind in ("git", "valhalla")
+            for mark in ("\\", " ", "\t", "\n", "\x00", "\x7f", "\x85", "\xa0")
+        ),
+        pytest.param({"from": "files", "location": "my rules"}, "", id="a_directory"),
     ],
 )
 def test_a_feed_that_cannot_be_scheduled_or_holds_a_credential_is_refused(fields, says):
@@ -1269,6 +1277,7 @@ def _redirecting(to: str, then: Callable[[BaseHTTPRequestHandler], None]):
         pytest.param("http://a.example:8080/r", "https://a.example/r", False, id="up_from_a_port"),
         pytest.param("https://a.example/r", "https://a.example:8443/r", False, id="another_port"),
         pytest.param("https://a.example/r", "https://a.example:0/r", False, id="port_zero"),
+        pytest.param("http://a.example/r", "http://b.example\\@a.example/r", False, id="backslash"),
         pytest.param("https://a.example/r", "https://a.example:x/r", False, id="no_port_at_all"),
     ],
 )
@@ -1287,6 +1296,8 @@ def test_a_feed_s_redirect_stays_on_its_own_address(asked: str, target: str, tak
         pytest.param("http://127.0.0.2:9/moved{path}", False, id="another_host"),
         pytest.param("http://127.0.0.1:9/moved{path}", False, id="another_port"),
         pytest.param("file:///etc/passwd", False, id="another_scheme"),
+        pytest.param("/moved\\{path}", False, id="a_backslash"),
+        pytest.param("/moved {path}", False, id="a_space"),
     ],
 )
 async def test_a_valhalla_feed_s_redirect_stays_on_its_own_address(location: str, taken: bool):
@@ -1471,6 +1482,71 @@ def _two_addresses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator
     with socket.socket() as taken:
         taken.bind(("", 0))  # every address, so nothing else listens there
         yield f"http://two.invalid:{taken.getsockname()[1]}"
+
+
+def _inflates(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The size of each piece urllib3 inflates from here on."""
+    made: list[int] = []
+    decode = HTTPResponse._decode
+
+    def counted(self: HTTPResponse, *args: Any, **kwargs: Any) -> bytes:
+        data = decode(self, *args, **kwargs)
+        made.append(len(data))
+        return data
+
+    monkeypatch.setattr(HTTPResponse, "_decode", counted)
+    return made
+
+
+_ADVERTISED = "application/x-git-upload-pack-advertisement"
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "asked", "says"),
+    [
+        pytest.param(200, {"content_type": "text/plain"}, 1, "isn't git", id="another_protocol"),
+        pytest.param(200, {}, 1, "isn't git", id="no_content_type"),
+        pytest.param(302, {"location": "/again"}, 6, "redirects more than", id="redirect"),
+        pytest.param(200, {"content_type": _ADVERTISED}, 1, "isn't git", id="smart"),
+    ],
+)
+def test_a_git_answer_is_inflated_no_further_than_the_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status, headers, asked, says
+):
+    most = 64 * 1024
+    body = gzip.compress(bytes(64 * most))
+    paths: list[str] = []
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        paths.append(handler.path)
+        _reply(handler, status, body, content_encoding="gzip", **headers)
+
+    made = _inflates(monkeypatch)
+    with _serving(answer) as url, pytest.raises(UpstreamError, match=says):
+        read_git(
+            f"{url}/r", "main", "", (".yml",), work=tmp_path, known=None, bounds=Bounds(most, 9)
+        )
+
+    assert len(paths) == asked
+    assert sum(made) <= most
+
+
+@pytest.mark.parametrize("asked", [None, -1, 1 << 30])
+def test_a_read_of_any_size_stops_past_the_bound(monkeypatch: pytest.MonkeyPatch, asked):
+    most = 64 * 1024
+    made = _inflates(monkeypatch)
+    body = gzip.compress(bytes(64 * most))
+
+    def answer(handler: BaseHTTPRequestHandler) -> None:
+        _reply(handler, 200, body, content_encoding="gzip", content_type=_ADVERTISED)
+
+    with _serving(answer) as url, PoolManager() as manager:
+        _hold_replies(manager, most, Deadline())
+        reply = manager.request("GET", url, preload_content=False)
+        with pytest.raises(UpstreamError, match=f"over {most} bytes"):
+            reply.read(asked)
+
+    assert sum(made) <= most + 1
 
 
 def _git_says(words: str) -> Callable[..., Any]:

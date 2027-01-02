@@ -26,6 +26,7 @@ from scalo.resilience import ServiceUnavailable
 
 from dfe_engine.api.deps import get_clickhouse_client
 from dfe_engine.api.errors import (
+    CHANGE_UNCONFIRMED_MESSAGE,
     GITOPS_UNAVAILABLE_MESSAGE,
     GITOPS_UNRECOVERED_MESSAGE,
     SERVICE_UNAVAILABLE_MESSAGE,
@@ -42,7 +43,7 @@ from dfe_engine.auth.models import AuthContext
 from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.clickhouse.cloud import CloudServiceError
 from dfe_engine.gitcrud.routing import ReviewRouting
-from dfe_engine.gitops.repo import GitopsUnavailableError
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
 from dfe_engine.kafka.contract import KafkaContractError
 from dfe_engine.kafka.topics import (
     BROKER_REFUSED,
@@ -119,6 +120,13 @@ class TestCentralHandlers:
             held.retry_after_seconds = 7
             raise held
 
+        @app.put("/unconfirmed/{kind}")
+        def _unconfirmed(kind: str):
+            kinds = {"unavailable": GitopsUnavailableError, "remote": GitopsRemoteError}
+            lost = kinds[kind](f"no answer to the push: {SENTINEL}")
+            lost.unconfirmed = True
+            raise lost
+
         return TestClient(app, raise_server_exceptions=False)
 
     def test_an_exhausted_backend_answers_503_without_its_text(self, audit_events):
@@ -144,6 +152,17 @@ class TestCentralHandlers:
         assert resp.status_code == 503
         assert resp.headers["Retry-After"] == wait
         assert resp.json()["detail"] == message.format(seconds=wait)
+        assert_hidden(resp.text)
+        assert_logged(audit_events)
+
+    @pytest.mark.parametrize("kind", ["unavailable", "remote"])
+    def test_a_push_with_no_answer_says_to_read_it_again(self, audit_events, kind):
+        resp = self._client().put(f"/unconfirmed/{kind}")
+
+        assert resp.status_code == 503
+        assert resp.json()["code"] == "change_unconfirmed"
+        assert resp.json()["detail"] == CHANGE_UNCONFIRMED_MESSAGE
+        assert "Retry-After" not in resp.headers
         assert_hidden(resp.text)
         assert_logged(audit_events)
 

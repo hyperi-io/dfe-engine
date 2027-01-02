@@ -299,13 +299,13 @@ class RuleRegistry:
             return outcome
 
         store = self._require_store()
-        if create_only and self.name_exists(name):
-            raise RuleExistsError(name)
         yaml_path = rule_file(self._rules_directory, name, ".yaml")
         with store._write_lock(yaml_path):
+            if create_only and self.name_exists(name):
+                raise RuleExistsError(name)
             refuse_edited(yaml_path, expected)
             yaml_dump(doc, yaml_path)
-        store._refresh_all()
+        store.refresh()
         logger.info(f"Saved rule '{name}' -> {yaml_path}")
         return None
 
@@ -325,11 +325,11 @@ class RuleRegistry:
         if not yaml_path.exists():
             return False, None
         with store._write_lock(yaml_path):
+            if not yaml_path.exists():
+                return False, None
             refuse_edited(yaml_path, expected)
-            yaml_path.unlink(missing_ok=True)
-
-        with store._lock:
-            store._cache.pop(name, None)
+            yaml_path.unlink()
+        store.refresh()
         return True, None
 
     # -----------------------------------------------------------------

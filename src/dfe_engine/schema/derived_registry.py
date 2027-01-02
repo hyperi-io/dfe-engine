@@ -30,14 +30,13 @@ from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
 
-from dfe_engine.gitcrud.routing import ReviewRouting, WritePosture
+from dfe_engine.gitcrud.routing import GovernedWrites, ReviewRouting, WritePosture
 from dfe_engine.schema.derived import DERIVED_PREFIX, DerivedSchema
 from dfe_engine.schema.schema_loader import resolve_schema_yaml_path
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.engine import GitCrud
-    from dfe_engine.gitcrud.routing import WriteOutcome
 
 DERIVED_CLASS = "derived_schemas"
 
@@ -286,16 +285,6 @@ class DerivedSchemaRegistry:
             return None
         return yaml_load(path) or {}
 
-    def _route_write(
-        self, crud: GitCrud, key: str, actor: str, message: str, write: Callable[[str], Any]
-    ) -> WriteOutcome:
-        """Run a gitcrud write on main or, where production+team refuses main, a review branch."""
-        if self._posture is None:
-            self._posture = WritePosture.from_loaded_settings()
-        return self._posture.route(
-            gc=crud, cls_name=DERIVED_CLASS, name=key, actor=actor, title=message, write=write
-        )
-
     def _put_raw(
         self,
         key: str,
@@ -312,8 +301,8 @@ class DerivedSchemaRegistry:
 
             stored = with_metadata(doc, ResourceMetadata(description=summary))
             actor = created_by or "engine"
-            outcome = self._route_write(
-                crud,
+            outcome = GovernedWrites(crud, posture=self._posture)(
+                DERIVED_CLASS,
                 key,
                 actor,
                 message,
@@ -346,8 +335,8 @@ class DerivedSchemaRegistry:
             commit_msg = f"{message} (by {created_by})" if created_by else message
             actor = created_by or "engine"
             try:
-                outcome = self._route_write(
-                    crud,
+                outcome = GovernedWrites(crud, posture=self._posture)(
+                    DERIVED_CLASS,
                     key,
                     actor,
                     commit_msg,

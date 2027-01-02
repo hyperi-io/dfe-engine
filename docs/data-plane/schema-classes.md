@@ -172,7 +172,7 @@ registry.validate_cardinality("medium")  # raises InvalidCardinalityError
 from dfe_engine.schema.schema_loader import SchemaLoader
 
 columns = SchemaLoader.load_columns("meta/syslog.yaml", version="1.0.0")
-profile = SchemaLoader.load_profile("timeseries", version="1.0.0")
+profile = SchemaLoader.load_profile("timeseries", profile_version="1.0.0")
 columns = SchemaLoader.apply_derived_schema(columns, "derived/beats/filebeat_auth.yaml")
 columns = SchemaLoader.apply_additional_fields(columns, "additional.yaml")
 full = SchemaLoader.compose(profile, columns)
@@ -272,9 +272,8 @@ plan.statements  # CREATE, or ADD COLUMN / index / TTL / settings moves
   ORDER BY time columns.
 - Nullable ORDER BY: ORDER BY columns should carry `not_null`. The
   engine warns but does not reject.
-- Shipped schemas are read-only: `is_shipped_schema()` detects paths
-  inside the resolved schemas root (the `dfe-schemas` package, or the image
-  seed) - custom schemas live outside those directories (`DFE_ENGINE_SCHEMAS_DIR`).
+- On gitops a core schema (`resource_type: core`) can't be edited:
+  `SchemaRegistry.edit_schema` rejects it, and promoting a field forks it.
 - Profile name matches the FILENAME: use `timeseries` / `minimal` /
   `passthrough` in `header.type`, matching the YAML filenames.
 - Schema YAML is YAML 1.2: `registries/types.yaml` and the meta schemas

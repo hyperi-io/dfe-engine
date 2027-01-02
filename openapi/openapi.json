@@ -19428,7 +19428,7 @@
           "hunts"
         ],
         "summary": "Link Alert Destination",
-        "description": "Add a stored alert destination to a hunt, which then notifies it.\n\nRepeating it changes nothing. A production+team write is routed to a review branch,\nso the hunt notifies the destination once that merges, and ``X-DFE-Review-Required``\nsays so. 404 where the hunt or the destination isn't stored, 403 ``org_not_granted``\nwhere the hunt reads an org the caller may not change.",
+        "description": "Add a stored alert destination to a hunt, which then notifies it.\n\nRepeating it changes nothing. A production+team write is routed to a review branch,\nso the hunt notifies the destination once that merges, and ``X-DFE-Review-Required``\nsays so. 404 where the hunt or the destination isn't stored, 403 ``org_not_granted``\nwhere the hunt, or another that uses the destination, reads an org the caller may not\nchange.",
         "operationId": "hunts.alert-destinations.apply",
         "parameters": [
           {

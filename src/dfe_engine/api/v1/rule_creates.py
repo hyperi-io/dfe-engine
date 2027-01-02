@@ -1,11 +1,11 @@
 #  Project:      dfe-engine
 #  File:         api/v1/rule_creates.py
-#  Purpose:      Save, edit and delete a rule, and find the one a repeated create made
+#  Purpose:      Check, save, edit and delete a rule, and find the one a repeated create made
 #  Language:     Python
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""What both versions of the rules API do to create, edit or delete a rule.
+"""What both versions of the rules API do to check, create, edit or delete a rule.
 
 The write is create-only, so two engine replicas that create one name keep both rules.
 A create sent again answers with the rule or the review the first one made.
@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import Request, Response
+from pydantic import BaseModel, Field
 from scalo.api import ProblemError
 from scalo.logger import logger
 
@@ -32,6 +33,7 @@ from dfe_engine.api.deps import (
     held_tenant_ids,
     is_action_allowed,
 )
+from dfe_engine.api.errors import ErrorCode, empty_filter_refusal
 from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.jit import API_KEY_SUBJECT_PREFIX
@@ -40,7 +42,10 @@ from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.hunts.customers import hunt_tenant_ids, orgs_of
 from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError, default_display_name
-from dfe_engine.hunts.rule_model import Rule
+from dfe_engine.hunts.rule_condition import RuleCondition
+from dfe_engine.hunts.rule_creation_service import CostEstimate, RuleCreateResult
+from dfe_engine.hunts.rule_guard import source_label
+from dfe_engine.hunts.rule_model import Rule, RuleText
 from dfe_engine.hunts.rule_names import RuleNameError, feed_origin, rule_entries
 from dfe_engine.hunts.rule_registry import PendingRule, RuleExistsError, RuleNotFoundError
 from dfe_engine.names import MAX_NAME_LENGTH
@@ -72,6 +77,78 @@ DELETE_REFUSED: dict[int | str, dict[str, Any]] = {
         )
     }
 }
+
+
+class SqlValidationRequest(BaseModel):
+    """Body for validating a rule's SQL."""
+
+    sql: str = Field(description="Full SELECT ... FROM ... query to validate")
+
+
+class SqlValidationError(BaseModel):
+    """One error in rule SQL, with where it is and a suggested fix."""
+
+    message: str
+    position: int | None = None
+    suggestion: str | None = None
+    clickhouse_code: int | None = Field(
+        default=None, description="ClickHouse's error code, when the message restates its error"
+    )
+    clickhouse_error: str | None = Field(
+        default=None, description="ClickHouse's error name, when the message restates its error"
+    )
+
+
+class SqlValidationResponse(BaseModel):
+    """Whether rule SQL is valid, and its errors."""
+
+    valid: bool
+    errors: list[SqlValidationError] = Field(default_factory=list)
+
+
+class RulePreviewRequest(RuleText):
+    """A condition to compile and check as a save would, without saving it."""
+
+    source: str = Field(description="Source label whose table the condition reads")
+    condition: RuleCondition
+    cel_filter: str | None = Field(default=None, description="CEL expression ANDed in, as on save")
+    cost_window_minutes: int | None = Field(
+        default=None,
+        description=(
+            "Lookback window in minutes the volume preview counts over. Absent or 0 uses the "
+            "deployment's preview window."
+        ),
+    )
+    name: str | None = Field(
+        default=None,
+        description=(
+            "The rule being edited. The volume preview then counts the orgs the hunts that "
+            "run it, and the hunt it names, run it for"
+        ),
+    )
+    hunt_name: str | None = Field(
+        default=None,
+        description="The hunt the rule names as its own, which the count follows. Defaults to the stored rule's",
+    )
+
+
+class RulePreviewResponse(BaseModel):
+    """What a save of the condition would compile to and find, and nothing written."""
+
+    user_sql: str = Field(
+        description="The rule SQL the condition compiles to, empty when it does not"
+    )
+    source_db: str | None = None
+    source_table: str | None = None
+    where_clause: str = Field(description="The detection WHERE the rule would store")
+    sql_errors: list[SqlValidationError] = Field(
+        default_factory=list, description="Why a save would be refused as invalid"
+    )
+    matches_everything: str | None = Field(
+        default=None,
+        description="Why a save would be refused for matching every event, when it would",
+    )
+    cost_estimate: CostEstimate | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +200,73 @@ def save_new_rule(
         if outcome is not None:
             return outcome
     raise name_taken("Rule", rule.rule_id, taken.branch)
+
+
+def map_sql_errors(errors: Iterable[Any]) -> list[SqlValidationError]:
+    """The errors of a rule check as the API answers them."""
+    return [
+        SqlValidationError(
+            message=e.message,
+            position=getattr(e, "position", None),
+            suggestion=getattr(e, "suggestion", None),
+            clickhouse_code=getattr(e, "clickhouse_code", None),
+            clickhouse_error=getattr(e, "clickhouse_error", None),
+        )
+        for e in errors
+    ]
+
+
+def save_blockers(result: RuleCreateResult) -> list[SqlValidationError]:
+    """Why a save of the checked rule is refused as invalid, empty when it is not.
+
+    SQL that does not validate is refused on its SQL errors. SQL that validates
+    can still leave nothing to run, such as a search with no filter, which the
+    rule's own execution check reports.
+    """
+    sql_errors = map_sql_errors(result.sql_errors or [])
+    if not sql_errors:
+        sql_errors = [SqlValidationError(message=m) for m in result.rule.validate_rule()]
+    return sql_errors
+
+
+def refuse_uncompilable(result: RuleCreateResult) -> None:
+    """Refuse, before anything is written, a rule the hunt runner cannot compile.
+
+    Raises:
+        ProblemError: 422 ``rule_empty_filter`` when the SQL left no filter, with the time
+            bounds taken out in ``dropped_bounds``. Else 422 ``invalid_sql``, every error in
+            ``sql_errors``.
+    """
+    empty = empty_filter_refusal(result)
+    if empty is not None:
+        raise empty
+    sql_errors = save_blockers(result)
+    if not sql_errors:
+        return
+    raise ProblemError(
+        422,
+        "Rule not saved: " + "; ".join(e.message for e in sql_errors),
+        code=ErrorCode.INVALID_SQL,
+        sql_errors=[e.model_dump(exclude_none=True) for e in sql_errors],
+    )
+
+
+def refuse_matches_everything(result: RuleCreateResult) -> None:
+    """Refuse, before anything is written, a rule whose condition matches every event.
+
+    Raises:
+        ProblemError: 422 ``rule_matches_everything``, with the source and the
+            detection WHERE in context.
+    """
+    if not result.matches_everything:
+        return
+    raise ProblemError(
+        422,
+        result.matches_everything,
+        code=ErrorCode.RULE_MATCHES_EVERYTHING,
+        source=source_label(result.rule),
+        where_clause=result.rule.where_clause,
+    )
 
 
 def _generated(name: str) -> ProblemError:

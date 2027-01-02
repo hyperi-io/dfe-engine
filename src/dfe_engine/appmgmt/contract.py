@@ -109,6 +109,9 @@ dfe-fetcher's ``credential_secret`` and ``private_key_secret`` and dfe-receiver'
 ``imagePullSecrets`` name Kubernetes Secrets.
 """
 
+PASTED_CREDENTIAL_ENDINGS = frozenset({("credential", "secret"), ("credentials", "secret")})
+"""Secret source endings that take a provider reference, and never a Kubernetes Secret's name."""
+
 _ENV_WORD = "env"
 """The last word of a name for environment variables: one variable's name, or a map of them."""
 
@@ -640,6 +643,18 @@ def _masked(value: Any) -> Any:
     return REDACTED
 
 
+def _pasted_credential(name: str, value: Any) -> bool:
+    """Whether ``value`` stands where a credential's reference belongs and isn't one.
+
+    A list or a mapping isn't judged here, because each part of it is judged itself.
+    """
+    return (
+        words(name)[-2:] in PASTED_CREDENTIAL_ENDINGS
+        and not isinstance(value, dict | list)
+        and not _holds_reference(name, value)
+    )
+
+
 def _holds_reference(name: str, value: Any) -> bool:
     """Whether ``value``, held under ``name``, says where a secret is kept.
 
@@ -708,7 +723,8 @@ def _redact(
         return _shown_toggles(value)
     branches = _branches(node, root) if node is not None else []
     marked = any(_marked_secret(b) for b in branches) and not _holds_reference(name, value)
-    if marked or secret_name(name, section, mapping=_has_fields(value)):
+    hidden = secret_name(name, section, mapping=_has_fields(value))
+    if marked or hidden or _pasted_credential(name, value):
         return _masked(value)
     if isinstance(value, str):
         return _shown_text(value)
@@ -758,12 +774,16 @@ def _redact_env(env: Any) -> Any:
     """
     if not isinstance(env, dict):
         return env
-    return {
-        key: _masked(value)
-        if secret_env_name(str(key))
-        else (_shown_text(value) if isinstance(value, str) else value)
-        for key, value in env.items()
-    }
+    return {key: _redact_env_value(str(key), value) for key, value in env.items()}
+
+
+def _redact_env_value(name: str, value: Any) -> Any:
+    """``value`` as :func:`_redact_env` shows it, a list judged entry by entry."""
+    if isinstance(value, list):
+        return [_redact_env_value(name, item) for item in value]
+    if secret_env_name(name) or _pasted_credential(name, value):
+        return _masked(value)
+    return _shown_text(value) if isinstance(value, str) else value
 
 
 def redact_overlay(app_contract: AppContract, overlay: dict) -> dict:
@@ -1741,13 +1761,24 @@ def env_setting(service: str, name: str) -> str:
     return read.removeprefix(prefix).lstrip("_").replace("__", ".")
 
 
+# What Compose trims from around a value.
+_COMPOSE_BLANKS = " \t\v\f\r\x85\xa0"
+
+
+def _env_lines(text: str) -> list[str]:
+    """*text* as Docker Compose splits an env file, which is at a newline and nothing else."""
+    return text.split("\n")
+
+
 def compose_env(env: dict[str, Any]) -> dict[str, str]:
     """What a container gets from the env file the engine renders for *env*."""
     texts: dict[str, str] = {}
     # By line, because a value or a key can carry a second assignment.
-    for line in render_custom_env(env).splitlines():
+    for line in _env_lines(render_custom_env(env)):
+        if not line:
+            continue
         name, _, value = line.partition("=")
-        value = value.strip()
+        value = value.strip(_COMPOSE_BLANKS)
         if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
         texts[name.strip().removeprefix("export ").strip()] = value
@@ -1793,7 +1824,7 @@ def check_env_value(value: Any) -> str:
     """Why this value cannot become an environment entry, or empty when it can."""
     if isinstance(value, (dict, list)):
         return "an environment value is one scalar, not a list or a mapping"
-    if isinstance(value, str) and ("\n" in value or "\r" in value):
+    if isinstance(value, str) and ("\r" in value or len(_env_lines(value)) > 1):
         return "an environment value carries no line break: a second line is a second key"
     return ""
 
