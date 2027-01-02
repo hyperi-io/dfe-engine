@@ -28,7 +28,11 @@ Usage::
     store.delete("alice")
 """
 
+import os
+import tempfile
 from pathlib import Path
+
+from loguru import logger
 
 from dfe_engine.names import VALID_NAME
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
@@ -115,6 +119,29 @@ class AttributeStore:
         path = self._path(entity_id)
         if path.exists():
             path.unlink()
+
+    def stored_bytes(self, entity_id: str) -> bytes | None:
+        """Return the file of *entity_id* unparsed for :meth:`put_back`, or None without a readable one."""
+        try:
+            return self._path(entity_id).read_bytes()
+        except FileNotFoundError:
+            return None
+        except PermissionError as exc:
+            logger.warning("sensitive attributes can't be kept", entity=entity_id, error=str(exc))
+            return None
+
+    def put_back(self, entity_id: str, stored: bytes | None) -> None:
+        """Store again what :meth:`stored_bytes` returned for *entity_id*."""
+        path = self._path(entity_id)
+        if stored is None or path.exists():
+            return
+        fd, staged = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(stored)
+            os.replace(staged, path)
+        finally:
+            Path(staged).unlink(missing_ok=True)
 
     def _path(self, entity_id: str) -> Path:
         # The id is an account or group name, so it follows their rule.

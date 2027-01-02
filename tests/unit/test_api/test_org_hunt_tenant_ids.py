@@ -473,3 +473,24 @@ def test_an_org_deleted_by_another_engine_mid_request_is_not_found(
     resp = client.request(method, f"{ORGS}/acme", json=body, headers=admin_headers)
 
     assert (resp.status_code, resp.json()["code"]) == (404, "not_found"), resp.text
+
+
+@pytest.mark.parametrize("removed", [True, False], ids=["removed", "under_way"])
+def test_an_update_that_meets_a_delete_leaves_its_hunts_no_tenant_ids(
+    client, admin_headers, api_settings, app, orgs, monkeypatch, removed
+):
+    _create_hunt(client, admin_headers, "windows_hunt", ["acme", "globex"])
+    registry, write = app.state.org_registry, orgs_module._write_org
+
+    def deleted_first(*args):
+        if removed:
+            registry.delete("acme")
+        return write(*args)
+
+    monkeypatch.setattr(orgs_module, "_write_org", deleted_first)
+
+    with registry.deleting("acme"):
+        resp = client.put(f"{ORGS}/acme", json={"org_ids": ["acme-2"]}, headers=admin_headers)
+
+    assert resp.status_code == (409 if removed else 200), resp.text
+    assert _stored(api_settings, "windows_hunt")["customer_tenant_ids"] == {"globex": ["globex"]}

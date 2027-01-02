@@ -462,7 +462,17 @@ def run_events(monkeypatch) -> list[str]:
     return events
 
 
-def test_a_lookup_table_turning_unsafe_stops_the_runner_at_its_next_reload(run_events, monkeypatch):
+@pytest.mark.parametrize("listed", [True, False], ids=["hunts-listed", "hunts-unlistable"])
+def test_a_lookup_table_turning_unsafe_stops_the_runner_at_its_next_reload(
+    run_events, monkeypatch, listed
+):
+    def _load(*_args, **_kwargs) -> dict:
+        if run_events and not listed:
+            raise PermissionError("hunts can't be listed")
+        return {}
+
+    monkeypatch.setattr(cli, "load_specs", _load)
+
     def _refuse(client, databases) -> None:
         run_events.append(f"check {client} {','.join(databases)}")
         raise LookupDatabaseError("intel.sightings has an _org_id column")

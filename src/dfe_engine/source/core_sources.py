@@ -175,11 +175,9 @@ def seed_core_sources(
         held = registry.source_exists(definition.source)
         operators = held and not registry.is_core(definition.source)
     except SourceUnreadableError as exc:
-        if isinstance(exc.__cause__, OSError):
-            raise
-        # A file that isn't YAML says nothing of its owner, and this name is the engine's.
-        logger.warning("landing source seeded over its file", error=str(exc))
-        held = operators = False
+        # Such a file says nothing of its owner, so it may be an operator's.
+        logger.warning("landing source not seeded, its file is kept", error=str(exc))
+        return []
     if operators:
         logger.warning(
             f"Source {definition.source!r} already exists and is not engine-owned, so the "
@@ -187,7 +185,12 @@ def seed_core_sources(
         )
         return []
 
-    stored = registry.get_source(definition.source) if held else None
+    stored = None
+    if held:
+        try:
+            stored = registry.get_source(definition.source)
+        except SourceUnreadableError as exc:
+            logger.warning("landing source seeded over its stored definition", error=str(exc))
     if stored is not None and stored.to_yaml_dict() == definition.to_yaml_dict():
         # The name is already right, so the sweep below can only find a rename's leftovers.
         return _drop_stale_core_sources(

@@ -2051,9 +2051,9 @@ def _member_added_meanwhile(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> No
 @pytest.mark.parametrize(
     ("reject", "members"),
     [
-        (_undecodable_mark, ["erin"]),
-        (_failing_unlink, ["erin"]),
-        (_member_added_meanwhile, ["erin", "finn"]),
+        (_undecodable_mark, ["erin", "gail"]),
+        (_failing_unlink, ["erin", "gail"]),
+        (_member_added_meanwhile, ["erin", "gail", "finn"]),
     ],
     ids=["undecodable_mark", "failed_unlink", "member_added_meanwhile"],
 )
@@ -2080,7 +2080,11 @@ def test_a_rejected_delete_leaves_the_group_as_it_was(
     assert client.post(groups, json={"name": "ops", "roles": []}, headers=admin_headers).is_success
     joined = client.post(f"{groups}/ops/members", json={"username": "erin"}, headers=admin_headers)
     assert joined.is_success, joined.text
-    app.state.group_sensitive_attributes.put("ops", {"key": "value"})
+    attributes = app.state.group_sensitive_attributes._dir / "ops.yaml"
+    attributes.write_bytes(b"key: [\n")
+    unlisted = {**erin, "username": "gail", "name": "gail"}
+    assert client.post("/api/v1/auth/accounts", json=unlisted, headers=admin_headers).is_success
+    app.state.group_store.add_member("ops", "gail")
     reject(app, monkeypatch)
 
     status = None
@@ -2090,7 +2094,8 @@ def test_a_rejected_delete_leaves_the_group_as_it_was(
     assert status is None or status >= 400
     assert app.state.group_store.get("ops").members == members
     assert "ops" in app.state.account_store.get("erin").groups
-    assert app.state.group_sensitive_attributes.get("ops") == {"key": "value"}
+    assert "ops" not in app.state.account_store.get("gail").groups
+    assert attributes.read_bytes() == b"key: [\n"
 
 
 # -- The protected-name floor (issue #505) --------------------

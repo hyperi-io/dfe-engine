@@ -28,7 +28,7 @@ from dfe_engine.appmgmt.catalogue import descriptor, file_set
 from dfe_engine.gitcrud.engine import set_path
 from dfe_engine.settings import DFESettings
 from dfe_engine.source.models import Source
-from dfe_engine.yaml_utils import yaml_load
+from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 from .conftest import FakeRegistry
 
@@ -841,6 +841,34 @@ class TestOneContainerForEverySource:
         assert _rendered(settings, FETCHER)["sources"]["rest"] == {
             name: {"topic": name} for name in ["github-releases", *here]
         }
+
+    @pytest.mark.parametrize(
+        ("held", "extra"),
+        [
+            pytest.param({"rest": {"wikipedia": {"topic": "old", "gone": 1}}}, {}, id="stanza"),
+            pytest.param({"db": {"wikipedia": {"topic": "wikipedia"}}}, {}, id="moved-family"),
+            pytest.param({"aws": {"topic": "old", "gone": 1}}, {}, id="flat-family-here"),
+            pytest.param(
+                {"okta": {"topic": "unseen"}},
+                {"okta": {"topic": "unseen"}},
+                id="flat-family-lacked",
+            ),
+        ],
+    )
+    def test_a_render_that_may_not_prune_writes_this_clone_s_sources_as_they_are(
+        self, crud, tmp_path, held, extra
+    ):
+        settings = _settings(tmp_path)
+        _fetch(crud, "wikipedia")
+        _deploy(crud, FETCHER, "trail", config__sources__aws__topic="trail")
+        appconfig.render(crud, settings)
+        ours = _rendered(settings, FETCHER)
+        path = _app_dir(settings, FETCHER) / descriptor(FETCHER).config_file
+        yaml_dump({**ours, "sources": held}, path)
+
+        appconfig.render(crud, settings, prune=False)
+
+        assert _rendered(settings, FETCHER)["sources"] == {**ours["sources"], **extra}
 
     def test_a_render_that_may_not_prune_adds_a_new_instance_to_the_index(self, crud, tmp_path):
         settings = _settings(tmp_path)

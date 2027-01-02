@@ -393,6 +393,24 @@ def test_a_bulk_deploy_says_which_sources_go_to_review(
     assert [task["source"] for task in body["deployments"]] == ["fw-logs"]
 
 
+def test_a_bulk_deploy_reports_an_illegal_name_beside_the_started_one(
+    client, admin_headers, deploy_repo
+):
+    _rebind(deploy_repo, environment="dev", mode="team")
+    assert _create(client, admin_headers).status_code == 201
+
+    resp = client.post(
+        f"{SOURCES}/bulk",
+        json={"action": "deploy", "dry_run": True, "sources": ["fw-logs", "bad name"]},
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 202, resp.text
+    assert [task["source"] for task in resp.json()["deployments"]] == ["fw-logs"]
+    (failed,) = resp.json()["failed"]
+    assert (failed["source"], failed["code"]) == ("bad name", "invalid_name")
+
+
 def test_a_catalogue_create_held_for_review_is_listed_apart(client, admin_headers, deploy_repo):
     _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
 

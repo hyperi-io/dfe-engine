@@ -202,6 +202,7 @@ class _ReloadingRunner:
             runner = self._build()
         except (CheckoutMovingError, OSError) as exc:
             logger.warning(f"{exc}, so the last ones loaded go on running")
+            self._unchecked = True
             return
         self._loaded = revision
         runner.next_hunt = self._runner.next_hunt

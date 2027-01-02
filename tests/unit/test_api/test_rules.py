@@ -245,6 +245,8 @@ class TestRulesListAndDetail:
     def test_the_deploy_repos_rules_are_parsed_again_only_when_their_bytes_change(
         self, path, client, admin_headers, tmp_path, monkeypatch
     ):
+        # The app's background pass reads whichever source registry is current.
+        assert client.app.state.source_delete_retry.close(30.0)
         crud = GitCrud(GitopsRepo(local_path=str(tmp_path / "deploy"), push=False))
         _registries.pop("rules").close()
         _registries["rules"] = RuleRegistry(

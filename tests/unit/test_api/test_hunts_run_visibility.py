@@ -297,6 +297,21 @@ def test_a_clear_clickhouse_did_not_take_is_a_503_not_a_quiet_200(
     assert any("Connection refused" in str(event.get("error")) for event in audit_events)
 
 
+@pytest.mark.parametrize(("enabled", "cleared"), [(True, 1), (False, 0)])
+def test_a_hunt_made_again_under_a_deleted_name_lifts_the_old_stop(
+    client, admin_headers, created_hunt, coordination, enabled, cleared
+):
+    ch = coordination(1700000000, "resource_limit:241")
+    gone = client.delete(f"/api/v1/hunts/{created_hunt}", headers=admin_headers)
+    assert gone.status_code == 204, gone.text
+
+    made = {**_HUNT, "name": created_hunt, "enabled": enabled}
+    resp = client.post("/api/v1/hunts", json=made, headers=admin_headers)
+
+    assert resp.status_code == 201, resp.text
+    assert len(ch.commands) == cleared
+
+
 def test_a_save_routed_to_a_review_branch_lifts_no_stop(created_hunt, coordination):
     from dfe_engine.api.v1.hunts import _clear_auto_disable
     from dfe_engine.gitcrud.routing import WriteOutcome

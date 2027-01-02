@@ -44,7 +44,7 @@ from dfe_engine.source.models import (
     SourceTransform,
     _topic_policy,
 )
-from dfe_engine.source.registry import SourceNotFoundError
+from dfe_engine.source.registry import SourceNotFoundError, SourceUnreadableError
 from dfe_engine.transport import SourceTransport
 from tests.support.meta_schemas import write_meta_schema
 
@@ -617,6 +617,37 @@ class TestTheLaterPass:
         )
 
         assert (swept, bus.deleted) == (([], []), [])
+
+    @pytest.mark.parametrize("damaged", ["before_the_pass", "before_its_turn"])
+    def test_an_unreadable_landing_source_is_passed_over_and_logged(
+        self, monkeypatch, audit_events, damaged
+    ):
+        lander, hub = _main_lander(), _dropped("main")
+        lander.deployed_version = lander.current
+        registry = _Sources(lander, hub, _dropped())
+        read = registry.get_source
+        broken = damaged == "before_the_pass"
+
+        def get_source(name: str) -> Source:
+            if broken and name == "main":
+                raise SourceUnreadableError(name, "bad")
+            return read(name)
+
+        def in_turn(work) -> None:
+            nonlocal broken
+            broken = True
+            work()
+
+        monkeypatch.setattr(registry, "get_source", get_source)
+        bus = _StrandedBus("syslog_load", unread=0)
+        bus.present |= {"main_land", "main_load"}
+        monkeypatch.setattr("dfe_engine.kafka.topics.build_admin", lambda **_kw: bus)
+
+        swept = sweep_stranded_topics(registry, _settings(), set(), actor="admin", in_turn=in_turn)
+
+        assert (swept, bus.deleted) == ((["syslog_load"], []), ["syslog_load"])
+        (logged,) = [e for e in audit_events if e["event"] == "stranded topics not settled"]
+        assert logged["source"] == "aws-cloudtrail"
 
     def test_an_unreachable_broker_never_fails_the_reconcile(self, monkeypatch):
         def _unreachable(**_kwargs):

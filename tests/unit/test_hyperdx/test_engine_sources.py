@@ -8,6 +8,7 @@
 
 """The all_sources and dlq HyperDX sources point every team at their tables, and their registration backs off while HyperDX stays away and sends every deployed DFE source once it answers."""
 
+import asyncio
 import functools
 from pathlib import Path
 
@@ -251,6 +252,26 @@ class TestDeployedSources:
         await registration.start()
 
         assert loads == [0, 1]
+
+    async def test_a_pass_asked_for_during_a_wait_ends_it_and_the_next_is_the_first_again(self):
+        async def sleep(seconds: float) -> None:
+            waits.append(seconds)
+            if len(waits) == 2:
+                registration.reconcile_soon()
+                await asyncio.Event().wait()
+            if len(waits) == 3:
+                client.reachable = True
+
+        client = make_fake_hyperdx(reachable=False)
+        waits: list[float] = []
+        registration = make_engine_sources_registration(
+            client=client, first_retry_seconds=60.0, max_retry_seconds=900.0, sleep=sleep
+        )
+
+        async with asyncio.timeout(10):
+            await registration.start()
+
+        assert waits == [60.0, 120.0, 60.0]
 
     @pytest.mark.parametrize(("stored", "left"), [(["kept"], False), ([], True)])
     async def test_a_source_deleted_as_it_is_sent_leaves_no_entry(

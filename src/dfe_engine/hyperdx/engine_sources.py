@@ -171,7 +171,7 @@ class EngineSourcesRegistration:
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
         """Hold the client and the back-off. Nothing runs until attempt, run or start."""
-        self._again = False
+        self._again = asyncio.Event()
         self._client = client
         self._database = database
         self._deployed_sources = deployed_sources
@@ -230,19 +230,33 @@ class EngineSourcesRegistration:
     async def run(self) -> None:
         """Attempt the registration until HyperDX takes it, doubling the wait after each failure.
 
-        A pass asked for while one runs is made once more before this returns, so a source deployed mid-attempt is never missed.
+        A source deployed mid-attempt is never missed, because a pass asked for then follows before this returns. One asked for during a wait ends it, and the next wait is the first one again.
         """
         wait_seconds = self._first_retry_seconds
         while True:
-            self._again = False
+            self._again.clear()
             if await self.attempt():
-                if not self._again:
+                if not self._again.is_set():
                     return
+            else:
+                await self._sleep_until_asked(wait_seconds)
+            if self._again.is_set():
                 wait_seconds = self._first_retry_seconds
-                continue
-            # Positional: the Callable type fixes no parameter name.
-            await self._sleep(wait_seconds)
-            wait_seconds = min(wait_seconds * 2, self._max_retry_seconds)
+            else:
+                wait_seconds = min(wait_seconds * 2, self._max_retry_seconds)
+
+    async def _sleep_until_asked(self, seconds: float) -> None:
+        """Sleep for *seconds*, or until another pass is asked for."""
+        # Positional: the Callable type fixes no parameter name.
+        waits = (
+            asyncio.ensure_future(self._sleep(seconds)),
+            asyncio.ensure_future(self._again.wait()),
+        )
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
 
     @property
     def task(self) -> asyncio.Task[None] | None:
@@ -256,7 +270,7 @@ class EngineSourcesRegistration:
 
     def reconcile_soon(self) -> None:
         """Ask for another pass over every deployed source, starting a run when none is going. Never raises or waits."""
-        self._again = True
+        self._again.set()
         if self._stopped or (self._task is not None and not self._task.done()):
             return
         self.start()

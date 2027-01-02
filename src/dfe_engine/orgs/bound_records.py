@@ -235,7 +235,7 @@ def remove_org_accounts(
     for account in doomed:
         account_store.delete(
             account.username,
-            before_unlink=partial(
+            around_unlink=partial(
                 forget_account, group_store, account.username, attributes=attributes
             ),
         )

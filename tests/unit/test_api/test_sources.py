@@ -1,5 +1,6 @@
 """Tests for sources router -- CRUD, pagination, search, sort, bulk."""
 
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -1495,10 +1496,30 @@ class TestBulkAction:
         there = client.get("/api/v1/sources/bulk-one", headers=admin_headers).status_code
         assert there == (404 if granted and action == "delete" else 200)
 
+    @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
     @pytest.mark.parametrize("version", [None, "1.0.0"])
     def test_an_unreadable_source_fails_alone_and_the_rest_deploy(
-        self, client: TestClient, app, admin_headers: dict, version: str | None
+        self,
+        client: TestClient,
+        app,
+        admin_headers: dict,
+        monkeypatch,
+        version: str | None,
+        dry_run: bool,
     ):
+        ran: list[str] = []
+
+        async def deployed(*, name, version, dry_run, **_kwargs):
+            ran.append(name)
+            return SchemaDeployResult(
+                source_name=name,
+                version=version or "1.0.0",
+                dry_run=dry_run,
+                applied=not dry_run,
+                create_table="CREATE TABLE t",
+            )
+
+        monkeypatch.setattr("dfe_engine.api.v1.sources._execute_source_deploy", deployed)
         for name in ("bulk-good", "bulk-broken", "bulk-later"):
             made = {"source": name, "match": {"field": "tags.collector.type", "value": name}}
             client.post("/api/v1/sources", json=made, headers=admin_headers)
@@ -1511,7 +1532,7 @@ class TestBulkAction:
             "/api/v1/sources/bulk",
             json={
                 "action": "deploy",
-                "dry_run": True,
+                "dry_run": dry_run,
                 "sources": [{"source": name, "version": version} for name in names],
             },
             headers=admin_headers,
@@ -1528,6 +1549,40 @@ class TestBulkAction:
             (failed,) = answer.json()["failed"]
             assert (failed["source"], failed["code"]) == ("bulk-broken", "conflict")
             assert "can't be read" in failed["error"]
+        for deployment in resp.json()["deployments"]:
+            route = f"/api/v1/{deployment['operation']}"
+            deadline = time.monotonic() + 10
+            while not (task := client.get(route, headers=admin_headers).json())["done"]:
+                assert time.monotonic() < deadline, task
+            assert "error" not in task or task["error"] is None, task
+        assert sorted(ran) == ["bulk-good", "bulk-later"]
+
+    def test_a_full_task_list_is_reported_per_source(
+        self, client: TestClient, app, admin_headers: dict, monkeypatch, audit_events
+    ):
+        names = ["bulk-one", "bulk-two", "bulk-three"]
+        for name in names:
+            made = {"source": name, "match": {"field": "tags.collector.type", "value": name}}
+            client.post("/api/v1/sources", json=made, headers=admin_headers)
+        monkeypatch.setattr(app.state.task_manager, "_max_active", 1)
+
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "deploy", "dry_run": True, "sources": names},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 202, resp.text
+        (started,) = resp.json()["deployments"]
+        assert started["source"] == "bulk-one"
+        assert [(f["source"], f["code"]) for f in resp.json()["failed"]] == [
+            ("bulk-two", "too_many_tasks"),
+            ("bulk-three", "too_many_tasks"),
+        ]
+        (audit,) = [
+            e for e in audit_events if e["event"] == "resource.schema.bulk_deploy_submitted"
+        ]
+        assert audit["details"]["operations"] == [started["operation"]]
 
     def test_bulk_delete(self, client: TestClient, admin_headers: dict):
         for name in ["bulk_a", "bulk_b", "bulk_c"]:

@@ -1315,7 +1315,7 @@ async def delete_provider(
             updated = soft_delete_account(
                 account_store,
                 previous,
-                before_unlink=functools.partial(
+                around_unlink=functools.partial(
                     forget_account,
                     group_store,
                     previous,

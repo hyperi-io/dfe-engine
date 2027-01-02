@@ -592,7 +592,13 @@ def _update_in_turn(
     """Run one engine's org update at a time, so hunts and org record end with the same ids."""
     # A disable takes no turn: it refuses with 409 where the org moved under it.
     with nullcontext() if body.enabled is False else lock:
-        return _update_org(registry, hunts, name, body, actor)
+        known = registry.get(name) is not None
+        try:
+            return _update_org(registry, hunts, name, body, actor)
+        finally:
+            # A delete takes the ids out of the hunts once, perhaps before this put them in.
+            if known and (registry.being_deleted(name) or registry.get(name) is None):
+                store_hunt_tenant_ids(hunts, name, None, actor)
 
 
 def _update_org(
@@ -706,7 +712,8 @@ async def delete_org(
 
     Your org cannot be deleted, nor can an org another org's ingest credential binds or
     writes to, one owning a site another org's site forwards to, or one a fetched source
-    names: each answers 409. The listeners its ingest credentials
+    names: each answers 409. So does any org while an ingest credential file does not
+    load, because it may name the org. The listeners its ingest credentials
     list are closed first, and the delete answers 503, changing nothing, when the closed
     list cannot record them. A listener another write adds after that check is confirmed
     last, so a 503 there says what was already changed.
@@ -863,8 +870,8 @@ def _org_bound(
         why = str(exc)
     else:
         why = (
-            f"Org '{name}' is still named by another org's ingest credential, which an "
-            "administrator of every org has to change first"
+            f"Org '{name}' may still be named by another org's ingest credential, which an "
+            "administrator of every org has to change or mend first"
         )
     return ProblemError(409, f"{told}{why}", code="org_bound")
 
