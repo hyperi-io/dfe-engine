@@ -359,21 +359,27 @@ def test_an_offset_move_keeps_coverage_contiguous_and_never_repeats_a_fire(ticks
 
 
 class _HoldingWorker(_FireWorker):
-    """A worker the safe horizon holds until *until*, which fails every run before *works*."""
+    """A worker the safe horizon holds until *until*, which fails every run before *works* and its *failing*th run."""
 
-    def __init__(self, *, until: int = 0, works: int = 0) -> None:
+    def __init__(self, *, until: int = 0, works: int = 0, failing: int = 0) -> None:
         super().__init__()
         self.now = 0
         self._until = until
         self._works = works
+        self._failing = failing
 
     def hold_for_safe_horizon(self, spec, fire: int) -> bool:
         return self.now < self._until
 
     def run(self, spec, fire: int) -> None:
+        fails = self.next_fails
         super().run(spec, fire)
-        if self.now < self._works:
+        if fails:
             raise DatabaseError("Code: 60. UNKNOWN_TABLE")
+
+    @property
+    def next_fails(self) -> bool:
+        return self.now < self._works or len(self.fires) + 1 == self._failing
 
 
 _OFFSET = phase_offset("h", 600)
@@ -382,13 +388,13 @@ _DUE = _B + _OFFSET
 
 @pytest.mark.parametrize("batched", [True, False], ids=["sigma", "hand-written"])
 @pytest.mark.parametrize(
-    ("watermark", "worker", "ticks", "one_by_one"),
+    ("watermark", "worker", "ticks", "fires"),
     [
         pytest.param(
             _DUE - 1800,
             _HoldingWorker(),
             [_DUE] * 4,
-            [_DUE - 1200, _DUE - 600, _DUE],
+            [_DUE - 1200, _DUE],
             id="behind-its-watermark",
         ),
         pytest.param(None, _HoldingWorker(), [_DUE] * 2, [_DUE], id="new"),
@@ -396,22 +402,36 @@ _DUE = _B + _OFFSET
             None,
             _HoldingWorker(until=_DUE + 1200),
             [_DUE, *[_DUE + 1200] * 4],
-            [_DUE, _DUE + 600, _DUE + 1200],
+            [_DUE, _DUE + 1200],
             id="new-and-held",
         ),
         pytest.param(
             None,
             _HoldingWorker(works=_DUE + 1200),
             [_DUE, *[_DUE + 1200] * 4],
-            [_DUE, _DUE, _DUE + 600, _DUE + 1200],
+            [_DUE, _DUE, _DUE + 1200],
             id="new-and-failing",
+        ),
+        pytest.param(
+            _DUE - 600 * 25,
+            _HoldingWorker(),
+            [_DUE] * 7,
+            [_DUE - 600 * left for left in (24, 22, 18, 12, 6, 0)],
+            id="an-hour-at-most",
+        ),
+        pytest.param(
+            _DUE - 600 * 10,
+            _HoldingWorker(failing=3),
+            [_DUE] * 3 + [_DUE + 60] * 3,
+            [_DUE - 600 * left for left in (9, 7, 3, 6, 4, 0)],
+            id="one-again-after-a-failure",
         ),
     ],
 )
 def test_a_hunt_that_fell_behind_catches_up_from_its_last_position(
-    batched, watermark, worker, ticks, one_by_one
+    batched, watermark, worker, ticks, fires
 ):
-    """One interval a fire, so no statement is given more than it reads on schedule."""
+    """Twice the intervals after each fire that completes, and one after any that fails."""
     from copy import deepcopy
 
     from dfe_engine.hunts.hunt_spec import HuntSpec
@@ -426,13 +446,15 @@ def test_a_hunt_that_fell_behind_catches_up_from_its_last_position(
         batches=_groups([RULE]) if batched else [],
         queries=[] if batched else ["SELECT 1"],
     )
-    runner = HuntRunner(coord, worker, {"h": spec}, cap=8)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+    failures = HuntFailures()
 
     for worker.now in ticks:
-        coord.fails = worker.now < worker._works
+        # A reload of the specs builds the runner again around the same failures.
+        runner = HuntRunner(coord, worker, {"h": spec}, cap=8, failures=failures)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+        coord.fails = worker.next_fails
         runner.tick(worker.now)
 
-    assert worker.fires == one_by_one
+    assert worker.fires == fires
     if watermark is None:
         assert coord.marks["h", "first_fire"] == _DUE
 

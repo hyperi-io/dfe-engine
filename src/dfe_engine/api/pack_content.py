@@ -50,6 +50,7 @@ from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitcrud.staged import StagedCrud
 from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, hunt_customers
 from dfe_engine.hunts.hunt_config_registry import strip_identity_fields_from_yaml
+from dfe_engine.hunts.rule_compiler import detection_clause
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.hunts.rule_names import is_feed_rule, is_generated_hunt, rule_entries
 from dfe_engine.hunts.rule_registry import rule_to_yaml_dict
@@ -117,7 +118,7 @@ def _rule_sources(doc: Mapping[str, Any]) -> set[Ref]:
     if is_feed_rule(doc):
         # The pass takes these out once their source is gone, so none holds one back.
         return set()
-    return _source_ref(doc.get("source") or doc.get("source_table"))
+    return _source_ref(doc.get("source") or detection_clause(dict(doc), RuleRewriter())[2])
 
 
 class SourceContent:
@@ -153,7 +154,7 @@ class SourceContent:
             if stored is None:
                 source = _dated(source_from_write(write, source_name=item.name), self._made)
             else:
-                source = _edited(Source.model_validate(stored), write)
+                source = _edited(Source.model_validate(stored), write, self._made)
             if SchemaBuilderV2.version_snapshot_has_schema_files(source.versions[source.current]):
                 source = source.model_copy(update={"deployed_version": source.current})
             labels = {"pack": target.pack, "pack_version": target.version}
@@ -170,9 +171,13 @@ class SourceContent:
                 planned_source_schema(item.name, self._registry, self._settings, source.current)
 
     def reads(self, name: str, doc: Mapping[str, Any]) -> set[Ref]:
-        """Return the sources that take records from this one, as deployed or as edited since."""
+        """Return the sources that take records from this one, as deployed or as edited since.
+
+        Raises:
+            ContentRefusedError: It doesn't load as a source, so what it reads isn't known.
+        """
         found: set[Ref] = set()
-        for version in _live_versions(doc):
+        for version in _live_versions(name, doc):
             if version.fetcher is not None:
                 found |= {(SOURCES, route.source) for route in version.fetcher.routes or []}
             for pipeline in (version.external, version.transform):
@@ -186,11 +191,11 @@ class SourceContent:
         """Return *stored*, whose org a parameter sets, unless that is one the install drops.
 
         Raises:
+            ContentRefusedError: An org is dropped and it doesn't load as a source.
             PackChangeError: It brings in the data of an org the install drops.
         """
-        del name
         dropped = set(was) - set(target.orgs)
-        for version in _live_versions(stored):
+        for version in _live_versions(name, stored) if dropped else ():
             for pipeline in (version.fetcher, version.external, version.transform):
                 if (org := getattr(pipeline, "org", None)) in dropped:
                     raise PackChangeError(
@@ -202,12 +207,14 @@ class SourceContent:
         return stored
 
 
-def _live_versions(doc: Mapping[str, Any]) -> list[SourceVersion]:
-    """Return a stored source's version as deployed and as edited since, none where it won't parse."""
-    try:
+def _live_versions(name: str, doc: Mapping[str, Any]) -> list[SourceVersion]:
+    """Return a stored source's version as deployed and as edited since.
+
+    Raises:
+        ContentRefusedError: It doesn't load as a source.
+    """
+    with _as_refusal((SOURCES, name)):
         return list(Source.model_validate(dict(doc)).live_versions())
-    except ValueError, LookupError:
-        return []
 
 
 def _refuse_literal_credential(write: SourceWriteRequest) -> None:
@@ -227,15 +234,17 @@ def _refuse_literal_credential(write: SourceWriteRequest) -> None:
 
 
 def _dated(source: Source, made: str | None) -> Source:
-    """Return a new source with its version dated *made*, where that is given."""
+    """Return *source* with its working version dated *made*, where that is given."""
     if made is None:
         return source
     version = source.versions[source.current].model_copy(update={"date_time": made[:10]})
-    return source.model_copy(update={"versions": {source.current: version}})
+    return source.model_copy(update={"versions": {**source.versions, source.current: version}})
 
 
-def _edited(existing: Source, write: SourceWriteRequest) -> Source:
+def _edited(existing: Source, write: SourceWriteRequest, made: str | None) -> Source:
     """Return *existing* holding exactly what *write* says, a field it leaves out cleared.
+
+    A version it changes is dated as :func:`_dated` does.
 
     Raises:
         ValueError: The write changes what no edit may, such as the source's origin.
@@ -244,7 +253,7 @@ def _edited(existing: Source, write: SourceWriteRequest) -> Source:
     whole = SourceWriteRequest.model_validate(
         {name: getattr(write, name) for name in SourceWriteRequest.model_fields}
     )
-    updated = apply_source_write_update(existing, whole)
+    updated = _dated(apply_source_write_update(existing, whole), made)
     version = updated.versions[updated.current]
     previous = existing.versions.get(updated.current)
     if previous is not None:
@@ -254,6 +263,8 @@ def _edited(existing: Source, write: SourceWriteRequest) -> Source:
     return updated.model_copy(
         update={
             "description": write.description,
+            "from_catalogue_item": write.from_catalogue_item,
+            "from_catalogue_intake": write.from_catalogue_intake,
             # A create's default, where it is unset.
             "display_name": source_from_write(write, source_name=existing.source).display_name,
             "versions": {**updated.versions, updated.current: version},
@@ -328,7 +339,8 @@ def _moved(orgs: Sequence[str], was: Sequence[str], target: Target) -> list[str]
     """Return the orgs of an edited object without those dropped, and with those added."""
     dropped, added = set(was) - set(target.orgs), set(target.orgs) - set(was)
     kept = [org for org in orgs if org not in dropped]
-    moved = [*kept, *sorted(added - set(kept))]
+    # The pack compiles its orgs sorted, and an undone edit has to match that.
+    moved = sorted({*kept, *added})
     return moved if moved or target.released else list(target.orgs)
 
 
@@ -611,8 +623,8 @@ def _head_time(crud: GitCrud) -> str | None:
 def pack_content(request: Request, crud: GitCrud) -> PackContent:
     """Return what this engine installs a pack with."""
     settings = request.app.state.settings
-    # A held change sent again has to be the same bytes to find its own review, so its new
-    # objects are dated by main and not by the clock.
+    # A held change sent again has to be the same bytes to find its own review, so what
+    # it makes or changes is dated by main and not by the clock.
     held = WritePosture.from_settings(settings).holds_for_review
     made = _head_time(crud) if held else None
     view = StagedCrud(crud)

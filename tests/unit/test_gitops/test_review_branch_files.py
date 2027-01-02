@@ -12,6 +12,7 @@ and any other clone reads its own.
 """
 
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,9 @@ from dulwich.refs import Ref
 from dulwich.repo import Repo
 from support.deploy_remote import seeded_remote
 
-from dfe_engine.gitops.repo import GitopsRepo, ReviewBranchFile
+from dfe_engine.gitops.branch_history import DamagedHistoryError
+from dfe_engine.gitops.repo import DamagedReviewError, GitopsRepo, ReviewBranchFile
+from tests.support.present import present
 
 
 def _local(tmp_path: Path) -> GitopsRepo:
@@ -202,6 +205,96 @@ def test_a_review_main_was_merged_into_starts_from_that_main_whatever_the_clocks
     [change] = repo.review_branch_files("config/hunts")
 
     assert (change.name, change.base) == ("x.yaml", repo.head_revision())
+
+
+@pytest.mark.parametrize("squashed", [False, True], ids=["waiting", "squashed"])
+def test_a_restore_of_old_content_is_taken_only_once_main_writes_it(tmp_path, squashed):
+    """A side line cut before the edit holds the old file without having written it."""
+    repo = _local(tmp_path)
+    path, file, review = str(repo.path), "config/hunts/c.yaml", "dfe/hunt/c/1"
+    repo.publish({file: "c: 1\n"}, "seed")
+    porcelain.branch_create(path, "side")
+    _commit(repo, 1, "x: 1\n", branch="side", name="config/hunts/x.yaml")
+    repo.publish({file: "c: 2\n"}, "edit")
+    base = present(repo.head_revision()).encode()
+    repo.publish({file: "c: 1\n"}, "r", branch=review)
+    porcelain.merge(path, b"side", no_ff=True, author=b"t <t@t>", committer=b"t <t@t>")
+    if squashed:
+        repo.publish({file: "c: 1\n"}, "squash")
+    heads = repo.branch_heads()
+
+    with repo.history(heads) as history:
+        taken = history.has_taken(heads.refs[f"refs/heads/{review}".encode()], base, [file])
+
+    assert taken is squashed
+
+
+def _damage(repo: GitopsRepo, sha: bytes, damage: str) -> None:
+    """Lose the loose object *sha*, or leave it torn."""
+    name = sha.decode()
+    file = repo.path / ".git" / "objects" / name[:2] / name[2:]
+    file.chmod(0o644)
+    if damage == "missing":
+        file.unlink()
+    else:
+        file.write_bytes(b"torn")
+
+
+@pytest.mark.parametrize("damage", ["missing", "torn"])
+@pytest.mark.parametrize("damaged", ["commit", "tree"])
+def test_only_a_listing_goes_on_without_a_damaged_review(tmp_path, damaged, damage):
+    repo = _local(tmp_path)
+    for name in ("x", "y"):
+        repo.publish({f"config/hunts/{name}.yaml": "a: 2\n"}, "r", branch=f"dfe/hunt/{name}/1")
+    heads = repo.branch_heads()
+    head = heads.refs[b"refs/heads/dfe/hunt/x/1"]
+    with Repo(str(repo.path)) as git:
+        commit = git[head]
+        assert isinstance(commit, Commit)
+        tree = commit.tree
+    _damage(repo, head if damaged == "commit" else tree, damage)
+
+    read = partial(
+        repo.review_branch_files,
+        "config/hunts",
+        heads=heads,
+        unmerged=lambda _branch: None,
+        deletions=True,
+    )
+    with pytest.raises(DamagedReviewError, match="dfe/hunt/x/1"):
+        read()
+    files = read(leave_out_damaged=True)
+    listed = repo.heads_among(heads.refs)
+    unmerged = repo.unmerged_branches(heads, lambda _branch: True)
+    with repo.history(heads) as history:
+        taken = history.has_taken(head, heads.tracked, ["config/hunts/x.yaml"])
+
+    assert [(f.branch, f.name) for f in files] == [("dfe/hunt/y/1", "y.yaml")]
+    assert [branch.name for branch in unmerged] == ["dfe/hunt/y/1"]
+    assert b"refs/heads/dfe/hunt/y/1" in listed.refs
+    assert taken is False
+
+
+@pytest.mark.parametrize("damage", ["missing", "torn"])
+@pytest.mark.parametrize("damaged", ["blob", "tree"])
+def test_no_version_is_found_past_a_damaged_one(tmp_path, damaged, damage):
+    repo = _local(tmp_path)
+    file = "config/auth.yaml"
+    commits: list[bytes] = []
+    for content in ("ok: 1\n", "bad: 2\n", "bad: 3\n"):
+        repo.publish({file: content}, "edit")
+        commits.append(present(repo.head_revision()).encode())
+    with Repo(str(repo.path)) as git:
+        middle = git[commits[1]]
+        assert isinstance(middle, Commit)
+        tree = middle.tree
+    _damage(repo, Blob.from_string(b"bad: 2\n").id if damaged == "blob" else tree, damage)
+
+    with (
+        repo.history(repo.branch_heads()) as history,
+        pytest.raises(DamagedHistoryError, match=commits[1].decode()[:12]),
+    ):
+        history.nearest_that_load(file, lambda text: text if text.startswith("ok") else None)
 
 
 def test_a_branch_outside_the_review_prefix_is_not_a_review(tmp_path):

@@ -34,7 +34,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,10 +59,11 @@ from scalo.resilience import (
 
 from ..outbound_tls import OutboundTls
 from ..settings import GitopsPackSettings, GitopsReadSettings, GitopsWriteSettings
-from .branch_history import BranchHeads, TrackedHistory
+from .branch_history import BranchHeads, TrackedHistory, damaged_object_errors
 from .dulwich_auth import (
     RedactingErrStream,
     authed_https_url,
+    lower_scheme,
     redact_credentials,
     remove_reflogs,
     scrub_remote_credentials,
@@ -173,6 +174,8 @@ def _is_transient(exc: BaseException, *, outer: BaseException | None = None) -> 
 _CLONE_STAGING = ".clone-staging"
 # In ``.git``: the paths of a write that hasn't finished, for a process killed part way.
 _UNFINISHED_WRITE = "dfe-unfinished-write"
+# What a HEAD that names something holds: a branch or a commit SHA.
+_HEAD_NAMES = re.compile(rb"ref: refs/|[0-9a-f]{40}")
 _TAKE_OFF = "take off "
 # The held repo this context is taking up.
 _TAKING_UP: ContextVar[GitopsRepo | None] = ContextVar("dfe_gitops_taking_up", default=None)
@@ -239,6 +242,13 @@ class GitopsUnavailableError(GitopsRemoteError, ServiceUnavailable):
 
 class GitopsRefusedError(GitopsRemoteError):
     """The remote answered a push and refused a ref."""
+
+
+class DamagedReviewError(GitopsRemoteError):
+    """A git object of a review branch is missing or damaged, so what it changes isn't known."""
+
+    def __init__(self, ref: bytes, cause: Exception) -> None:
+        super().__init__(f"review branch {_branch_name(ref)} has a damaged git object: {cause}")
 
 
 class GitopsDivergedError(GitopsRemoteError):
@@ -340,7 +350,7 @@ class Recovered:
     """What :meth:`GitopsRepo.recover_unfinished` put right. False where that was nothing."""
 
     paths: tuple[str, ...] = ()
-    """The paths of the write undone, then the lock files removed, repo-relative."""
+    """The paths put back (the write's, then any other edit not committed), then the lock files."""
     taken_off: str | None = None
     """The commit taken off the tracked branch."""
     unasked: str = ""
@@ -429,25 +439,35 @@ def _directory_blobs(
     """Each file in ``directory`` at ``commit``, by name, to its blob id.
 
     One in a directory below it is left out, or with *nested* is named by its path.
+
+    Raises:
+        KeyError: The commit or a tree on the way is missing.
     """
-    from dulwich.object_store import iter_tree_contents, tree_lookup_path
-    from dulwich.objects import Tree
+    from dulwich.object_store import iter_tree_contents
 
     if commit is None:
         return {}
-    try:
-        _mode, tree_id = tree_lookup_path(repo.get_object, repo[commit].tree, directory.encode())
+    tree_id = repo[commit].tree
+    tree = repo[tree_id]
+    for name in filter(None, directory.encode().split(b"/")):
+        if name not in tree or not stat.S_ISDIR(tree[name][0]):
+            return {}
+        tree_id = tree[name][1]
         tree = repo[tree_id]
-    except KeyError:
-        return {}
-    if not isinstance(tree, Tree):
-        return {}
     entries = iter_tree_contents(repo.object_store, tree_id) if nested else tree.items()
     return {entry.path: entry.sha for entry in entries if stat.S_ISREG(entry.mode)}
 
 
 def _branch_name(ref: bytes) -> str:
     return ref.removeprefix(b"refs/heads/").decode("utf-8", errors="replace")
+
+
+def _log_left_out(ref: bytes, exc: Exception) -> None:
+    logger.warning(
+        "Review branch left out: a git object of it is damaged",
+        branch=_branch_name(ref),
+        error=str(exc),
+    )
 
 
 def _file_name(name: bytes) -> str:
@@ -547,15 +567,18 @@ def _merge_base(repo: Any, head: bytes, tracked: bytes) -> bytes | None:
 
 def _in_history(repo: Any, tracked: bytes | None, heads: set[bytes]) -> set[bytes]:
     """Those of *heads* in *tracked*'s history, by one walk back to the oldest of them."""
-    heads = {head for head in heads if head in repo}
-    if tracked is None or not heads:
+    times: dict[bytes, int] = {}
+    for head in heads:
+        with suppress(*damaged_object_errors()):
+            times[head] = repo[head].commit_time
+    if tracked is None or not times:
         return set()
-    oldest = min(repo[head].commit_time for head in heads)
+    heads, oldest = set(times), min(times.values())
     seen, queue = {tracked}, [tracked]
     while queue and not heads <= seen:
         try:
             commit = repo[queue.pop()]
-        except KeyError:  # a shallow clone's edge
+        except damaged_object_errors():  # a shallow clone's edge too
             continue
         if commit.commit_time >= oldest:
             queue += (parent for parent in commit.parents if parent not in seen)
@@ -671,9 +694,9 @@ class GitopsRepo:
         self.attach_retry_max_seconds = attach_retry_max_seconds
         # dulwich reads a relative path given to it as one below the repo.
         self._path = Path(local_path).absolute()
-        self._repo_url = repo_url
+        self._repo_url = lower_scheme(repo_url)
         # Minted once here because each context loads the trust store.
-        self._ssl_context = tls_context(repo_url, tls, connection="forge")
+        self._ssl_context = tls_context(self._repo_url, tls, connection="forge")
         self._branch = branch
         self._push = push
         self._username = username
@@ -940,6 +963,7 @@ class GitopsRepo:
         unmerged: Callable[[str], None] | None = None,
         nested: bool = False,
         deletions: bool = False,
+        leave_out_damaged: bool = False,
     ) -> list[ReviewBranchFile]:
         """Each file directly in ``directory`` that merging a review branch would change.
 
@@ -969,11 +993,14 @@ class GitopsRepo:
                 history does not hold.
             nested: Look in the directories below it as well, naming each file by its path.
             deletions: List the files a branch removes as well, with empty content.
+            leave_out_damaged: Log a branch with a damaged git object and leave it out, for a
+                listing that decides nothing.
 
         Returns:
             The changed files, by branch and then name.
 
         Raises:
+            DamagedReviewError: A picked branch has a damaged git object.
             GitopsUnavailableError: The forge stayed unreachable for the write budget.
             GitopsRemoteError: The fetch failed.
         """
@@ -998,17 +1025,22 @@ class GitopsRepo:
                     continue
                 if unmerged is not None:
                     unmerged(_branch_name(ref))
-                found += _branch_changes(
-                    repo,
-                    ref,
-                    head,
-                    tracked,
-                    held,
-                    directory,
-                    holds,
-                    nested=nested,
-                    deletions=deletions,
-                )
+                try:
+                    found += _branch_changes(
+                        repo,
+                        ref,
+                        head,
+                        tracked,
+                        held,
+                        directory,
+                        holds,
+                        nested=nested,
+                        deletions=deletions,
+                    )
+                except damaged_object_errors() as exc:
+                    if not leave_out_damaged:
+                        raise DamagedReviewError(ref, exc) from exc
+                    _log_left_out(ref, exc)
         return found
 
     def branch_heads(
@@ -1081,8 +1113,18 @@ class GitopsRepo:
         held = self.branch_heads(fetch=False)
         if listed is None:
             return held
+        refs: dict[bytes, bytes] = {}
         with Repo(str(self._path)) as repo:
-            refs = {ref: sha for ref, sha in listed.items() if ObjectID(sha) in repo.object_store}
+            for ref, sha in listed.items():
+                try:
+                    if ObjectID(sha) in repo.object_store:
+                        refs[ref] = sha
+                except damaged_object_errors() as exc:
+                    logger.warning(
+                        "Branch left out: its head commit is damaged",
+                        branch=_branch_name(ref),
+                        error=str(exc),
+                    )
         return BranchHeads(refs, held.tracked)
 
     def unmerged_branches(
@@ -1090,27 +1132,31 @@ class GitopsRepo:
     ) -> list[UnmergedBranch]:
         """The review branches *only* picks that are not merged, newest first.
 
-        One merged by squash or rebase is still listed (:meth:`TrackedHistory.has_taken`).
+        One merged by squash or rebase is still listed (:meth:`TrackedHistory.has_taken`), and
+        one with a damaged git object is logged and left out.
         """
         from dulwich.repo import Repo
 
         picked = {
-            _branch_name(ref): head
+            ref: head
             for ref, head in heads.refs.items()
             if ref.startswith(_REVIEW_REF_PREFIX) and only(_branch_name(ref))
         }
+        found: list[UnmergedBranch] = []
         with Repo(str(self._path)) as repo:
             merged = _in_history(repo, heads.tracked, set(picked.values()))
-            found = [
-                UnmergedBranch(
-                    name,
-                    head,
-                    None if heads.tracked is None else _merge_base(repo, head, heads.tracked),
-                    _last_own_commit(repo, head).commit_time,
-                )
-                for name, head in picked.items()
-                if head not in merged
-            ]
+            for ref, head in picked.items():
+                if head in merged:
+                    continue
+                try:
+                    base = None if heads.tracked is None else _merge_base(repo, head, heads.tracked)
+                    made = _last_own_commit(repo, head).commit_time
+                    # A caller reads these files next.
+                    TrackedHistory(repo, heads).changed(base, head)
+                except damaged_object_errors() as exc:
+                    _log_left_out(ref, exc)
+                    continue
+                found.append(UnmergedBranch(_branch_name(ref), head, base, made))
         return sorted(found, key=lambda b: (b.committed_at, b.name), reverse=True)
 
     @contextmanager
@@ -1363,7 +1409,8 @@ class GitopsRepo:
             else:
                 self._path.mkdir(parents=True, exist_ok=True)
                 Repo.init(str(self._path), default_branch=self._branch.encode()).close()
-            if self._unrecovered:
+            # A repo held since start has not been recovered yet.
+            if self._unrecovered or self._held:
                 self.recover_unfinished()
             self._remove_reflogs()
             self._switch_off_auto_gc()
@@ -1371,12 +1418,18 @@ class GitopsRepo:
 
     def _require_openable(self) -> None:
         """Read the clone's config and HEAD, so one that cannot be read stops the caller."""
-        from dulwich.refs import HEADREF
         from dulwich.repo import Repo
 
         with Repo(str(self._path)) as repo:
             repo.get_config()
-            repo.refs.read_ref(HEADREF)
+            head_file = Path(repo.controldir()) / "HEAD"
+        try:
+            head = head_file.read_bytes()
+        except FileNotFoundError:
+            head = b""
+        # With a remote, a HEAD that names nothing is cloned again instead.
+        if not self._repo_url and not _HEAD_NAMES.match(head):
+            raise ValueError(f"{head_file} names no branch or commit")
 
     def _is_half_clone(self) -> bool:
         """Whether HEAD names no commit while the tracked branch on the remote has one.
@@ -2128,6 +2181,7 @@ class GitopsRepo:
             if (left := self._unfinished()) is not None:
                 commit, paths = left
                 landed = False
+                others = sorted({os.fsdecode(path) for path in self._edited()} - set(paths))
                 if commit and commit == self.head_revision():
                     if ask_remote and self._repo_url:
                         landed, unasked = self._remote_holds(commit)
@@ -2139,6 +2193,9 @@ class GitopsRepo:
                         "Undoing a write left part done", paths=len(paths), commit=taken_off
                     )
                     undone = paths
+                if others:
+                    logger.warning("Putting back edits that were never committed", paths=others)
+                    undone = [*undone, *others]
                 self._discard_staged(paths)
             self._unrecovered = False
         return Recovered((*undone, *locks), taken_off, unasked)
@@ -2214,6 +2271,7 @@ class GitopsRepo:
                         raise GitopsHandEditsError(edited)
                     self._move_onto(remote_head, discard_local=False)
                     return PublishResult(changed=False)
+                self._require_branch_checked_out()
                 self._pushing = True
             try:
                 self._push_refspec(f"refs/heads/{self._branch}".encode())
@@ -2222,13 +2280,29 @@ class GitopsRepo:
         logger.info("Pushed local gitops commits", commit=local, branch=self._branch)
         return PublishResult(changed=True, commit_sha=local, pushed=True)
 
+    def _require_branch_checked_out(self) -> None:
+        """Refuse a push of the branch while the commits in HEAD are on another."""
+        from dulwich.refs import HEADREF
+        from dulwich.repo import Repo
+
+        with Repo(str(self._path)) as repo:
+            names, _sha = repo.refs.follow(HEADREF)
+        if names[-1] != f"refs/heads/{self._branch}".encode():
+            raise GitopsRemoteError(
+                f"the clone hasn't got {self._branch} checked out, so nothing was pushed"
+            )
+
+    def _edited(self) -> set[bytes]:
+        """The tracked files that differ from HEAD, staged or not."""
+        status = porcelain.status(str(self._path), untracked_files="no")
+        return {*status.unstaged, *(path for kind in status.staged.values() for path in kind)}
+
     def _hand_edits(self, remote_head: bytes) -> list[str]:
         """The uncommitted files a move onto *remote_head* would write over, sorted."""
         from dulwich.objectspec import parse_tree
         from dulwich.repo import Repo
 
-        status = porcelain.status(str(self._path), untracked_files="no")
-        edited = {*status.unstaged, *(path for kind in status.staged.values() for path in kind)}
+        edited = self._edited()
         with Repo(str(self._path)) as repo:
             incoming = repo.object_store.iter_tree_contents(parse_tree(repo, remote_head).id)
             tracked = set(repo.open_index())
@@ -2370,6 +2444,7 @@ class GitopsRepo:
             created: The files no open branch for the resource may hold.
 
         Raises:
+            DamagedReviewError: Such a branch has a damaged git object.
             GitopsFileExistsError: Another change on such a branch holds one of *created*.
         """
         from dulwich.repo import Repo
@@ -2381,7 +2456,10 @@ class GitopsRepo:
                 name = ref.decode("utf-8", errors="replace").casefold()
                 if not name.startswith(resource) or head not in repo:
                     continue
-                same, taken = _carries(repo, head, commit), _holds_any(repo, head, created)
+                try:
+                    same, taken = _carries(repo, head, commit), _holds_any(repo, head, created)
+                except damaged_object_errors() as exc:
+                    raise DamagedReviewError(ref, exc) from exc
                 if not (same or taken) or self._descends(base.encode(), head):
                     continue
                 if not same:
@@ -2859,11 +2937,12 @@ class GitopsRepo:
             return self._push_review_branch(sha_str, branch, written)
         except GitopsUnavailableError:
             raise
-        except GitopsRemoteError:
-            side_ref = f"refs/heads/{branch}".encode()
-            there = self._fetch_refs(write=True).get(side_ref)
+        except GitopsRemoteError as exc:
+            try:
+                there = self._fetch_refs(write=True).get(f"refs/heads/{branch}".encode())
+            except GitopsRemoteError:
+                raise exc from None
             with self._lock:
-                porcelain.branch_delete(str(self._path), branch)
                 beaten = there is not None and not self._descends(sha_str.encode(), there)
             if beaten:
                 raise GitopsFileExistsError(written[0], branch) from None
@@ -2876,13 +2955,15 @@ class GitopsRepo:
         if self.pushes():
             try:
                 self._push_refspec(side_ref + b":" + side_ref)
-            except GitopsUnavailableError as exc:
+            except GitopsRemoteError as exc:
                 # Only the answer may be lost, so the remote says whether it has the branch.
                 refs = self._asked_refs()
                 if refs is None or refs.get(side_ref) != sha_str.encode():
+                    # Left here, it would read as a review that is open.
                     with self._lock:
                         porcelain.branch_delete(str(self._path), branch)
-                    exc.unconfirmed = True
+                    unanswered = refs is None and not isinstance(exc, GitopsRefusedError)
+                    exc.unconfirmed = unanswered or isinstance(exc, GitopsUnavailableError)
                     raise
             pushed = True
 

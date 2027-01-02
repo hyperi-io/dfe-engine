@@ -50,12 +50,14 @@ from scalo.logger import logger
 
 from dfe_engine.auth.accounts import (
     Account,
+    AccountFileError,
     AccountStore,
     matches_digest,
     refuse_unhashable_password,
 )
 from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.groups import (
+    GroupExistsError,
     GroupMetrics,
     GroupStore,
     warn_identifier_collisions,
@@ -255,7 +257,7 @@ def bootstrap_auth(
     seed_accounts: list[SeedAccount] | None = None,
     breakglass_password: str = "",
     recovery_email: str = "",
-    awaiting_repo: bool = False,
+    admin_held: bool = False,
     clear_saved: ClearSaved | None = None,
 ) -> tuple[
     AccountStore,
@@ -288,8 +290,9 @@ def bootstrap_auth(
             deploy repo as a hash when none is committed, ignored thereafter.
         recovery_email: Contact email for the admin and break-glass accounts
             (``DFE_ENGINE_RECOVERY_EMAIL``). Empty falls back to ``{username}@dfe.local``.
-        awaiting_repo: Gitops is on and the deploy repo isn't cloned yet, so whether the
-            admin is retired isn't known and nothing is written to it.
+        admin_held: The deploy repo can't say whether the admin is retired
+            (:func:`~dfe_engine.auth.admin_retirement.sign_in_held`), so the admin is neither
+            created, restored nor changed. Every other account is restored.
         clear_saved: Clears a deleted group's or account's saved objects.
 
     Returns:
@@ -316,10 +319,7 @@ def bootstrap_auth(
         _seed_roles(roles_path)
         logger.info(f"Seeded built-in roles.yaml to {roles_path}")
     role_store = RoleStore(roles_path)
-    reapplied = role_store.reapply_builtins()
-    if reapplied:
-        logger.info(f"Re-applied built-in roles from the package: {', '.join(reapplied)}")
-    role_config = role_store.load_config()
+    role_config = _load_roles(role_store, roles_path)
 
     account_store = AccountStore(accounts_dir, admin_name=default_admin_name)
     account_store.clear_saved = clear_saved
@@ -340,7 +340,10 @@ def bootstrap_auth(
     read_heads = None
     if gitcrud is not None:
         read_heads = cache(partial(gitcrud.repo.branch_heads, bound="read"))
-    restored = account_durability.hydrate_from_deploy_repo(gitcrud, account_store, read_heads)
+    admin_name = admin_account_name(default_admin_name)
+    restored = account_durability.hydrate_from_deploy_repo(
+        gitcrud, account_store, read_heads, leave=admin_name if admin_held else ""
+    )
     if restored:
         logger.info(f"Restored {restored} account(s) from the deploy repo")
 
@@ -349,10 +352,17 @@ def bootstrap_auth(
 
     # One reconcile path for every config-owned account: the admin goes through the
     # same mechanism as the named seeds, so a rebuild restores the minted credential.
-    admin_name = admin_account_name(default_admin_name)
-    retired = admin_retirement.is_retired(gitcrud)
-    specs = [s for s in (seed_accounts or []) if s.username != admin_name]
-    blocking = None if retired or awaiting_repo else _account_blocking(account_store, admin_name)
+    left_alone = admin_held or not _loads(account_store, admin_name)
+    config_wins = admin_password_managed or (
+        not left_alone and account_store.get(admin_name) is not None
+    )
+    retired = not left_alone and admin_retirement.is_retired(gitcrud)
+    specs = [
+        seed
+        for seed in (seed_accounts or [])
+        if seed.username != admin_name and _loads(account_store, seed.username)
+    ]
+    blocking = None if retired or left_alone else _account_blocking(account_store, admin_name)
     if blocking is not None:
         # A stopped start would leave no way in to delete the account.
         logger.error(
@@ -360,7 +370,7 @@ def bootstrap_auth(
             "letter case, so delete that account and restart",
             account=blocking,
         )
-    if not (retired or awaiting_repo or blocking):
+    if not (retired or left_alone or blocking):
         specs.insert(
             0,
             SeedAccount(
@@ -375,7 +385,7 @@ def bootstrap_auth(
 
     if retired:
         _disable_retired_admin(account_store, admin_name)
-    elif not awaiting_repo:
+    elif not left_alone:
         cleared = admin_password_managed and _clear_issued_password(account_store, admin_name)
         # Publish every boot that writes the admin's credential: an unpublished reset
         # leaves the superseded hash in the deploy repo for hydration to put back, and
@@ -384,7 +394,11 @@ def bootstrap_auth(
             admin = account_store.get(admin_name)
             if admin is not None and account_durability.copy_loads(gitcrud, admin_name):
                 account_durability.publish_direct(gitcrud, admin, summary="seed account")
+            elif admin is not None and config_wins:
+                account_store.unsettled.pop(admin_name, None)
+                account_store.unpublished[admin_name] = admin.password_hash
             elif admin is not None:
+                # The copy that doesn't load may hold the password its owner chose.
                 account_store.unsettled[admin_name] = admin.password_hash
 
     # The recovery admin: its hash lives in the deploy repo, not in config.
@@ -400,6 +414,51 @@ def bootstrap_auth(
     )
 
     return account_store, group_store, api_key_store, role_store, role_config
+
+
+def _load_roles(role_store: RoleStore, path: Path) -> RoleConfig:
+    """The stored roles with the built-in ones brought up to date, or the built-in ones alone when the file doesn't load.
+
+    Such a file is left as it is, so its custom roles grant nothing until it is fixed.
+    """
+    builtin = RoleConfig.load_builtin()
+    try:
+        config = role_store.load_config()
+    except Exception as exc:
+        logger.error(
+            "The stored roles do not load, so only the built-in ones grant anything",
+            file=str(path),
+            error=type(exc).__name__,
+        )
+        return builtin
+    try:
+        reapplied = role_store.reapply_builtins()
+    except Exception as exc:
+        logger.error(
+            "The stored built-in roles could not be brought up to date, so the package's are "
+            "used and the next start tries again",
+            file=str(path),
+            error=type(exc).__name__,
+        )
+        return RoleConfig({**config.roles, **builtin.roles})
+    if reapplied:
+        logger.info(f"Re-applied built-in roles from the package: {', '.join(reapplied)}")
+        config = role_store.load_config()
+    return config
+
+
+def _loads(account_store: AccountStore, username: str) -> bool:
+    """Whether *username*'s account file loads or there is none, with a log line for one that doesn't."""
+    try:
+        account_store.get(username)
+    except AccountFileError as exc:
+        logger.error(
+            "Left an account file that does not load as it is, so its account can't sign in",
+            account=username,
+            error=exc.kind,
+        )
+        return False
+    return True
 
 
 def _refuse_misspelt_seeds(account_store: AccountStore, seed_accounts: list[SeedAccount]) -> None:
@@ -498,6 +557,8 @@ def _seed_groups(group_store: GroupStore) -> None:
             )
             group_store.forget_delete(name)
             group_store.create(name, roles=roles, description=description)
+        except GroupExistsError:
+            logger.error("Left a default group's file that does not load as it is", group=name)
 
 
 def _config_password_wins(
@@ -524,6 +585,12 @@ def _config_password_wins(
     if account_store.verify_password(account.username, password):
         return False
     return not matches_digest(password, account.seeded_password_hash)
+
+
+def _is_floor(account_store: AccountStore, username: str, group: str) -> bool:
+    """Whether *username* is a recovery account and *group* the one it may not be without."""
+    protected = account_store.protected
+    return group == protected.group and protected.is_protected(username)
 
 
 def _reconcile_seed_accounts(
@@ -553,13 +620,15 @@ def _reconcile_seed_accounts(
         tracks the hash the live store is actually serving.
     """
     issued = issued or set()
-    known_groups = {g.name for g in group_store.list()}
+    # An account keeps a group whose file doesn't load, which grants nothing until it does.
+    groups, unreadable = group_store.snapshot()
+    known_groups = {group.name for group in groups} | unreadable
     seeded: list[str] = []
 
     for spec in seed_accounts:
         wanted_groups = []
         for gname in spec.groups:
-            if gname in known_groups:
+            if gname in known_groups or _is_floor(account_store, spec.username, gname):
                 wanted_groups.append(gname)
             else:
                 logger.warning(

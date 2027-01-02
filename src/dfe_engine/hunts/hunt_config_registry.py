@@ -21,9 +21,14 @@ from typing import TYPE_CHECKING, Any, Literal
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
-from dfe_engine.gitcrud.engine import ResourceExistsError
-from dfe_engine.hunts.customers import ORG_LISTS, customer_tenant_ids, with_org_tenant_ids
-from dfe_engine.hunts.deploy_repo import read_stored, refuse_edited
+from dfe_engine.gitcrud.engine import ResourceExistsError, UnreadableResourceError
+from dfe_engine.hunts.customers import (
+    ORG_LISTS,
+    customer_tenant_ids,
+    hunt_customers,
+    with_org_tenant_ids,
+)
+from dfe_engine.hunts.deploy_repo import read_stored, refuse_edited, stored_text
 from dfe_engine.hunts.rule_names import rule_entries
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS, contained_yaml_file, yaml_dump
 
@@ -34,6 +39,8 @@ if TYPE_CHECKING:
     from dfe_engine.hunts.deploy_repo import DeployRepoStore
 
 _DISPLAY_NAME_WORD = re.compile(r"[a-zA-Z0-9]+")
+# What stands between two words of a YAML file.
+_YAML_MARKS = re.compile(r"""[\s,:\[\]{}'"]+""")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +107,9 @@ def strip_identity_fields_from_yaml(config: dict[str, Any]) -> dict[str, Any]:
 def alert_destination_names_from_config(config: dict[str, Any]) -> list[str]:
     """Named alert destinations referenced in hunt YAML ``alerts.destinations``.
 
+    A name YAML reads as another type is its text, and a name in place of the list is
+    the only one in it, as the runner delivers to them.
+
     Raises:
         ValueError: The file is not a mapping, so what it names is unknown.
     """
@@ -108,30 +118,36 @@ def alert_destination_names_from_config(config: dict[str, Any]) -> list[str]:
     alerts = config.get("alerts")
     if not isinstance(alerts, dict):
         return []
-    destinations = alerts.get("destinations", [])
+    destinations = alerts.get("destinations")
     if not isinstance(destinations, list):
-        return []
-    return [name for name in destinations if isinstance(name, str) and name]
+        destinations = [destinations]
+    return [str(name) for name in destinations if name not in (None, "")]
 
 
 UNREAD_HUNT = "The hunt's file doesn't read as YAML, so the runner can't fire it"
 
 
 def _listing_row(name: str, config: dict[str, Any]) -> dict[str, Any]:
-    """What a listing says of a stored hunt."""
+    """What a listing says of a stored hunt.
+
+    Raises:
+        ValueError: The file holds nothing.
+    """
+    if not config:
+        raise ValueError("the hunt file is empty")
     cron = config.get("cron", [])
     if isinstance(cron, str):
         cron_exprs = [cron]
     else:
-        cron_exprs = list(cron) if cron else []
+        cron_exprs = list(cron) if isinstance(cron, list) else []
     return {
         "name": name,
         "display_name": resolve_display_name(config, name),
-        "customers": config.get("customers", []),
+        "customers": hunt_customers(config),
         "cron": cron_exprs[0] if len(cron_exprs) == 1 else cron_exprs,
         "rules": [entry["rule_name"] for entry in rule_entries(config.get("rules"))],
-        "source_table": config.get("global_source_table_name", ""),
-        "target_table": config.get("global_target_table_name", ""),
+        "source_table": str(config.get("global_source_table_name") or ""),
+        "target_table": str(config.get("global_target_table_name") or ""),
         "enabled": config.get("enabled", True),
         "has_org_lists": ORG_LISTS in config,
     }
@@ -453,6 +469,8 @@ class HuntConfigRegistry:
     ) -> tuple[list[str], WriteOutcome | None]:
         """Store ``org``'s tenant ids afresh in every hunt naming it, as one change.
 
+        A hunt file that does not load is left as it is.
+
         Args:
             org: The org created, updated or deleted.
             tenant_ids: Its tenant ids now, or None for a deleted org
@@ -466,11 +484,8 @@ class HuntConfigRegistry:
 
         def read() -> dict[str, dict[str, Any]]:
             changed: dict[str, dict[str, Any]] = {}
-            for name in self._names():
-                stored = self._get_raw(name)
-                if stored is None:
-                    continue
-                updated = with_org_tenant_ids(dict(stored), org, tenant_ids)
+            for name, config in self._configs():
+                updated = with_org_tenant_ids(config, org, tenant_ids)
                 if updated is not None:
                     changed[name] = updated
             return changed
@@ -489,7 +504,8 @@ class HuntConfigRegistry:
         """Every hunt that reads one of ``tenant_ids`` for an org other than ``org``.
 
         A hunt on main reads what it stores. A review branch not yet merged counts for
-        the ids it adds, since merging it gives the hunt those ids.
+        the ids it adds, since merging it gives the hunt those ids. A hunt file that does
+        not load holds the ids in its text, unless ``org`` is in it too.
 
         Args:
             org: The org about to declare ``tenant_ids``.
@@ -505,16 +521,30 @@ class HuntConfigRegistry:
         """
         wanted = set(tenant_ids)
         held: list[HeldTenantIds] = []
-        for name in self._names():
-            stored = self._get_raw(name)
-            if stored is not None:
-                held += _held_for_others(name, dict(stored), None, org, wanted, None)
+        unread: list[str] = []
+        for name, config in self._configs(unread):
+            held += _held_for_others(name, config, None, org, wanted, None)
+        for name in unread:
+            words = self._words(name)
+            if org not in words and (named := sorted(words & wanted)):
+                held.append(HeldTenantIds(hunt=name, org="unknown", tenant_ids=named))
         if self._deploy is not None:
             for change in self._deploy.pending(bound=bound):
                 held += _held_for_others(
                     change.name, change.doc, change.base, org, wanted, change.branch
                 )
         return held
+
+    def _words(self, name: str) -> set[str]:
+        """The words in a hunt file that does not load, none where it can't be opened."""
+        try:
+            if self._deploy is not None:
+                text = self._deploy.text(name)
+            else:
+                text = stored_text(self._hunts_directory / f"{name}.yaml")
+        except UnreadableResourceError:
+            return set()
+        return set(_YAML_MARKS.split(text))
 
     def delete(
         self, name: str, created_by: str | None = None, *, expected: str | None = None
@@ -538,11 +568,9 @@ class HuntConfigRegistry:
                 name: copy.deepcopy(row) if isinstance(row, dict) else None
                 for name, row in self._deploy.derived(_listing_row).items()
             }
-        return {
-            name: _listing_row(name, dict(config))
-            for name in self._names()
-            if (config := self._get_raw(name)) is not None
-        }
+        unread: list[str] = []
+        rows = {name: _listing_row(name, config) for name, config in self._configs(unread)}
+        return rows | dict.fromkeys(unread)
 
     def list_hunts(self) -> list[dict[str, Any]]:
         """Return metadata dicts for all stored hunt configs.
@@ -550,28 +578,11 @@ class HuntConfigRegistry:
         A hunt whose file doesn't read is listed by its name, with ``error`` saying so.
         """
         return [
-            row if row is not None else {**_listing_row(name, {}), "error": UNREAD_HUNT}
+            row
+            if row is not None
+            else {**_listing_row(name, {"enabled": True}), "error": UNREAD_HUNT}
             for name, row in self._listing().items()
         ]
-
-    def hunt_names_referencing_rule(self, rule_name: str) -> list[str]:
-        """Hunt config file stems whose ``rules`` list includes ``rule_name``.
-
-        Raises:
-            YAMLError: A hunt's file doesn't parse, so what it names isn't known.
-            ValueError: A hunt's file isn't a mapping, or holds a value that can't be built.
-            TypeError: The same, for a value of the wrong type.
-        """
-        named: list[str] = []
-        for name, row in self._listing().items():
-            if row is None:
-                config = self._get_raw(name)
-                if config is None:
-                    continue
-                row = _listing_row(name, dict(config))
-            if rule_name in row["rules"]:
-                named.append(name)
-        return named
 
     def rule_names_in_review(self, parts: Sequence[str]) -> set[str]:
         """The rules that hunts waiting for review would run.
@@ -599,37 +610,51 @@ class HuntConfigRegistry:
     def _destinations_by_hunt(
         self, unread: list[str] | None = None
     ) -> Iterator[tuple[str, dict[str, Any], set[str]]]:
-        """Each hunt's name, its config and the alert destinations it names.
+        """Each hunt's name, its config and the alert destinations it names, as :meth:`_configs`."""
+        for hunt_name, config in self._configs(unread):
+            yield hunt_name, config, set(alert_destination_names_from_config(config))
+
+    def _configs(self, unread: list[str] | None = None) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Each hunt's name and its config.
 
         A hunt file that does not load is logged and left out, its name added to *unread*.
         """
         for hunt_name in self._names():
             try:
                 config = self._get_raw(hunt_name)
-                if config is None:
-                    # The directory backend holds nothing for a file it never parsed.
-                    if unread is not None and self._deploy is None:
-                        unread.append(hunt_name)
+                if config is None and self._deploy is not None:
                     continue
-                named = set(alert_destination_names_from_config(config))
+                # The directory backend holds None for a file it never parsed.
+                if not isinstance(config, dict) or not config:
+                    raise ValueError("the hunt file holds no YAML mapping")
             except STORED_YAML_ERRORS as exc:
-                logger.warning(
-                    f"Hunt '{hunt_name}' does not load ({type(exc).__name__}), "
-                    "so its alert destinations were not read"
-                )
+                logger.warning(f"Hunt '{hunt_name}' does not load ({type(exc).__name__})")
                 if unread is not None:
                     unread.append(hunt_name)
                 continue
-            yield hunt_name, config, named
+            yield hunt_name, dict(config)
 
-    def hunts_that_may_use(self, destination_name: str) -> tuple[list[str], list[str]]:
-        """The hunts naming ``destination_name``, and those whose file does not load to say."""
+    def configs_that_may_use(self, destination_name: str) -> tuple[list[dict[str, Any]], list[str]]:
+        """The config of each hunt naming ``destination_name``, on main or waiting for review.
+
+        Returns:
+            Those configs, and the names of the hunts whose file does not load to say.
+
+        Raises:
+            GitopsRemoteError: The deploy repo's review branches could not be fetched.
+        """
         unread: list[str] = []
         naming = [
-            hunt
-            for hunt, _config, named in self._destinations_by_hunt(unread)
+            config
+            for _hunt, config, named in self._destinations_by_hunt(unread)
             if destination_name in named
         ]
+        if self._deploy is not None and self._deploy.holds_for_review:
+            naming += [
+                change.doc
+                for change in self._deploy.pending(holds=lambda _, read: destination_name in read())
+                if destination_name in alert_destination_names_from_config(change.doc)
+            ]
         return naming, unread
 
     def unlink_destination(
@@ -656,9 +681,8 @@ class HuntConfigRegistry:
         for hunt_name, config, named in self._destinations_by_hunt():
             if destination_name not in named:
                 continue
-            alerts = dict(config["alerts"])
-            alerts["destinations"] = [n for n in alerts["destinations"] if n != destination_name]
-            changed[hunt_name] = {**config, "alerts": alerts}
+            kept = [n for n in alert_destination_names_from_config(config) if n != destination_name]
+            changed[hunt_name] = {**config, "alerts": {**config["alerts"], "destinations": kept}}
         return changed
 
     def destination_changes_in_review(
@@ -676,7 +700,9 @@ class HuntConfigRegistry:
         deploy = self._deploy
         if deploy is None or not deploy.holds_for_review:
             return {}
-        changes = deploy.pending(bound="read", holds=lambda name, _read: name == hunt_name)
+        changes = deploy.pending(
+            bound="read", holds=lambda name, _read: name == hunt_name, leave_out_damaged=True
+        )
         found: dict[str, tuple[Literal["add", "remove"], str]] = {}
         for change in sorted(changes, key=lambda doc: doc.committed_at):
             if not change.doc:
@@ -696,12 +722,14 @@ class HuntConfigRegistry:
         return {destination: sorted(hunts) for destination, hunts in users.items()}
 
     def hunt_names_referencing_destination(self, destination_name: str) -> list[str]:
-        """Hunt configs whose ``alerts.destinations`` includes ``destination_name``."""
-        names: list[str] = []
-        for hunt_name in self._names():
-            config_data = self._get_raw(hunt_name)
-            if config_data is None:
-                continue
-            if destination_name in alert_destination_names_from_config(config_data):
-                names.append(hunt_name)
+        """Hunt configs whose ``alerts.destinations`` includes ``destination_name``.
+
+        Raises:
+            UnreadableResourceError: A hunt file does not load, so what it names is unknown.
+        """
+        unread: list[str] = []
+        hunts = self._destinations_by_hunt(unread)
+        names = [hunt for hunt, _config, named in hunts if destination_name in named]
+        if unread:
+            raise UnreadableResourceError(f"hunts that do not load: {', '.join(unread)}")
         return names

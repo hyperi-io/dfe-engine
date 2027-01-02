@@ -14,7 +14,8 @@ held to its orgs lists the fetcher sources of those orgs only.
 
 import pytest
 
-from dfe_engine.api.deps import get_source_registry
+from dfe_engine.api.deps import get_clickhouse_client, get_source_registry
+from tests.support.held_callers import caller_in_group, define_role
 from tests.unit.test_api.test_ingest_rules_api import _wire
 
 SHARED = {"main", "shared-source"}
@@ -338,3 +339,37 @@ def test_a_source_opens_only_for_a_caller_holding_the_org_of_every_version(
     assert listed[1].status_code in (200, 403), listed[1].text
     shown = [resp.status_code == 200 and "acme-fetch" in resp.text for resp in listed]
     assert shown == [opens, opens], [r.text for r in listed]
+
+
+@pytest.mark.parametrize(
+    "route", ["/api/v1/sources/other-fetch/sample", "/api/v1/sample"], ids=["named", "adhoc"]
+)
+def test_a_sample_of_another_orgs_fetcher_source_is_refused(client_as, app, stored_sources, route):
+    app.dependency_overrides[get_clickhouse_client] = lambda: object()
+    try:
+        resp = client_as("dfe-test-org-viewer").post(
+            route, json={"source": "other-fetch", "mode": "recent"}
+        )
+    finally:
+        app.dependency_overrides.pop(get_clickhouse_client, None)
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "org_not_granted"
+
+
+@pytest.mark.parametrize(
+    ("source", "refused"), [("acme-fetch", False), ("other-fetch", True)], ids=["held", "not_held"]
+)
+def test_a_rule_run_reads_the_sources_of_the_orgs_its_own_grants_reach(
+    app, api_settings, stored_sources, source, refused
+):
+    define_role(app, "rule_runner", ["rule:validate", "schema:read"], scoped=True)
+    runner = caller_in_group(
+        app, api_settings, "runner", roles=["rule_runner"], org_ids=["test_org"]
+    )
+
+    resp = runner.post(
+        "/api/v1/rules-v2/run", json={"source": source, "rule": {"where_clause": "level = 'high'"}}
+    )
+
+    assert (resp.json().get("code") == "org_not_granted") is refused, resp.text

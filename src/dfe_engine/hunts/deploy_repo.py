@@ -32,7 +32,7 @@ from dfe_engine.gitcrud.commit_policy import (
     message_actor,
     validate_name,
 )
-from dfe_engine.gitcrud.engine import ResourceNotFoundError
+from dfe_engine.gitcrud.engine import ResourceNotFoundError, UnreadableResourceError
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture, branch_resource, pr_branch_name
 from dfe_engine.yaml_utils import yaml_load_string
 
@@ -60,31 +60,45 @@ class PendingDoc:
     """When that commit was made, in seconds since the epoch."""
 
 
+_EDITED = "edited meanwhile, propagate again"
+
+
 class EditedMeanwhileError(Exception):
     """A file changed after it was read, so the write made from it was not."""
 
 
 def stored_text(path: Path) -> str:
-    """The text of the file at *path*, empty where there is none."""
+    """The text of the file at *path*, empty where there is none.
+
+    Raises:
+        UnreadableResourceError: The file can't be opened, or isn't UTF-8.
+    """
     try:
         return path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
+    except (OSError, UnicodeDecodeError) as exc:
+        raise UnreadableResourceError(f"{path.name} can't be read") from exc
 
 
 def read_stored(path: Path, name: str, deploy: DeployRepoStore | None) -> tuple[str, Any]:
-    """A stored file's text and the mapping in it, or no text and None where there is no file."""
+    """A stored file's text and the mapping in it, or no text and None where there is no file.
+
+    Raises:
+        UnreadableResourceError: The file can't be opened, or holds no mapping.
+        YAMLError: The file isn't YAML.
+    """
     text = stored_text(path) if deploy is None else deploy.text(name)
     doc = yaml_load_string(text) if text else None
-    if text and not isinstance(doc, dict):
-        raise ValueError("the stored file is not a YAML mapping")
+    if not isinstance(doc, dict) and (text or path.exists()):
+        raise UnreadableResourceError("the stored file is not a YAML mapping")
     return text, doc
 
 
 def refuse_edited(path: Path, expected: str | None) -> None:
     """Raise EditedMeanwhileError where *path* no longer holds *expected*, None refusing nothing."""
     if expected is not None and stored_text(path) != expected:
-        raise EditedMeanwhileError("edited meanwhile, propagate again")
+        raise EditedMeanwhileError(_EDITED)
 
 
 def read_mapping(raw: str | None) -> dict[str, Any]:
@@ -151,10 +165,27 @@ class DeployRepoStore:
             return None
 
     def text(self, name: str) -> str:
-        """The stored doc's YAML as written, empty where there is none."""
+        """The stored doc's YAML as written, empty where there is none.
+
+        Raises:
+            UnreadableResourceError: The file can't be opened, or links out of the repo.
+        """
         validate_name(name)
         with self._crud.reading():
-            return stored_text(self._path(name))
+            return self._text(name)
+
+    def _text(self, name: str) -> str:
+        path = self._path(name)
+        if not path.resolve().is_relative_to(self._crud.repo_path.resolve()):
+            raise UnreadableResourceError(f"{name} is a link out of the deploy repo")
+        return stored_text(path)
+
+    def _refuse_edited(self, name: str, expected: str | None) -> None:
+        """Raise EditedMeanwhileError where *name* no longer holds *expected*, None refusing nothing."""
+        if expected is not None:
+            with self._crud.reading():
+                if self._text(name) != expected:
+                    raise EditedMeanwhileError(_EDITED)
 
     def _path(self, name: str) -> Path:
         return self.directory / f"{name}{self._crud.resource_class(self._cls_name).suffix}"
@@ -176,6 +207,7 @@ class DeployRepoStore:
         only: Callable[[str], bool] | None = None,
         holds: Callable[[str, Callable[[], str]], bool] = lambda _name, _read: True,
         unmerged: Callable[[str], None] | None = None,
+        leave_out_damaged: bool = False,
     ) -> list[PendingDoc]:
         """Each doc merging a review branch would change, beside its merge-base doc.
 
@@ -185,9 +217,12 @@ class DeployRepoStore:
             holds: Picks the docs to list by name and a call that reads one's text, before
                 their branch's history is walked.
             unmerged: Told the name of each picked branch that main's history does not hold.
+            leave_out_damaged: Leave out a branch with a damaged git object, for a listing
+                that decides nothing.
 
         Raises:
-            GitopsRemoteError: The deploy repo's review branches could not be fetched.
+            GitopsRemoteError: The deploy repo's review branches could not be fetched, or one
+                has a damaged git object.
         """
         cls = self._crud.resource_class(self._cls_name)
 
@@ -205,7 +240,12 @@ class DeployRepoStore:
                 committed_at=change.committed_at,
             )
             for change in self._crud.repo.review_branch_files(
-                cls.directory, bound=bound, only=only, holds=listed, unmerged=unmerged
+                cls.directory,
+                bound=bound,
+                only=only,
+                holds=listed,
+                unmerged=unmerged,
+                leave_out_damaged=leave_out_damaged,
             )
         ]
 
@@ -235,8 +275,7 @@ class DeployRepoStore:
 
         def _attempt() -> WriteOutcome:
             revision = None if expected is None else self._crud.head_revision()
-            with self._crud.reading():
-                refuse_edited(self._path(name), expected)
+            self._refuse_edited(name, expected)
 
             def _write(branch: str):
                 return self._crud.put(
@@ -316,8 +355,7 @@ class DeployRepoStore:
 
         def _attempt() -> WriteOutcome:
             revision = None if expected is None else self._crud.head_revision()
-            with self._crud.reading():
-                refuse_edited(self._path(name), expected)
+            self._refuse_edited(name, expected)
 
             def _write(branch: str):
                 return self._crud.delete(

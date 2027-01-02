@@ -9,8 +9,10 @@
 from typing import Any, TypedDict
 
 import pytest
+from scalo.resilience import ServiceUnavailable
 
 from dfe_engine.schema.models import SchemaColumn as MetaSchemaColumn
+from dfe_engine.services.schema import json_promotion_service as promotion
 from dfe_engine.services.schema.json_promotion_service import (
     JsonPromotionError,
     PromotionRequest,
@@ -892,3 +894,25 @@ class TestSampleRows:
         columns, rows = sample_rows(client, db="dfe", source="syslog")
         assert columns == ["_json"]
         assert rows == []
+
+
+class _DownClient:
+    def execute(self, *_args, **_kwargs):
+        raise ServiceUnavailable("clickhouse")
+
+    query_rows = execute
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda client: promotion._has_org_id_column(client, "dfe", "main"),
+        lambda client: promotion._fetch_samples(client, "`dfe`.`main`", "a", 1),
+        lambda client: promotion._fetch_stats(client, "`dfe`.`main`", "a"),
+        lambda client: promotion.sample_rows(client, db="dfe", source="main", limit=1),
+    ],
+    ids=["columns", "samples", "stats", "rows"],
+)
+def test_a_read_with_clickhouse_down_stays_a_503(read):
+    with pytest.raises(ServiceUnavailable):
+        read(_DownClient())

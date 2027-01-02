@@ -73,7 +73,7 @@ A view is never created over a table that holds its name. The deploy lists it in
 
 A source deploy builds its views. The engine also rebuilds the views of deployed sources at start and when the loaded field maps change, whether through the API or a file. It applies the views whose SQL changed, so a new dfe-schemas release, an edited map or a new default needs no redeploy. A changed schema file takes effect at the next deploy.
 
-The same pass drops a view the engine created once it has no readable field or its source stops declaring it, such as the old default's view. It never drops a table or a view it didn't create. Where a changed default puts two views of one source on one standard, or one fails to render, it drops none of that source's views.
+The same pass drops a view the engine created once it has no readable field or its source stops declaring it, such as the old default's view. It never drops a table. It drops and replaces views by name, so give a view of your own a name that isn't `<table>_<standard>`. Where a changed default puts two views of one source on one standard, or one fails to render, it drops none of that source's views.
 
 The pass runs in the background. It works one source at a time, in the turn a deploy takes and under the schema lease. A view that fails is logged, retried with back-off and doesn't stop the others.
 

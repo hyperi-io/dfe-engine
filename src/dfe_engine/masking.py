@@ -161,10 +161,12 @@ def credential_name(name: str, parent: str = "") -> bool:
     ``tls`` is the TLS key. ``parent`` qualifies only a bare ``key`` or ``value``, as
     scalo reads it.
     """
+    parts = words(name)
+    if not parts:
+        return False
     if alert_channels(name, parent):
         return True
-    parts = words(name)
-    if not parts or parts[-1] in SETTING_WORDS or _ends_in_any(parts, SHOWN_ENDINGS):
+    if parts[-1] in SETTING_WORDS or _ends_in_any(parts, SHOWN_ENDINGS):
         return False
     kept = tuple(word for word in parts if word not in OVERMATCHED_WORDS)
     if not kept:

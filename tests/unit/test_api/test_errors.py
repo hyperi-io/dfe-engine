@@ -198,6 +198,48 @@ class TestAnUnexpectedFailure:
         assert "volume went away" not in resp.text
 
 
+def _unreadable(kind: str) -> Exception:
+    from dfe_engine.auth.accounts import AccountFileError
+    from dfe_engine.gitcrud.engine import UnreadableResourceError
+    from dfe_engine.yaml_utils import yaml_load_string
+
+    if kind == "account":
+        return AccountFileError("private-name.yaml", "ParserError")
+    if kind == "resource":
+        return UnreadableResourceError("private-name.yaml is not a mapping")
+    texts = {"yaml": "password: [private-value", "value": "private: 2026-13-45"}
+    try:
+        yaml_load_string(texts[kind])
+    except Exception as exc:
+        return exc
+    raise AssertionError("the text loaded")
+
+
+@pytest.mark.parametrize("kind", ["account", "resource", "yaml", "value"])
+@pytest.mark.parametrize("path", ["/api/v1/read", "/api/v1/scim/v2/Users/read"])
+def test_an_unreadable_stored_file_answers_a_problem_that_names_no_file(kind: str, path: str):
+    from fastapi import FastAPI
+
+    from dfe_engine.api.errors import install_exception_handlers
+
+    app = FastAPI()
+    install_exception_handlers(app)
+
+    @app.get(path)
+    def _read():
+        raise _unreadable(kind)
+
+    resp = TestClient(app, raise_server_exceptions=False).get(path)
+
+    assert "private" not in resp.text
+    if "scim" in path:
+        assert resp.status_code == 503
+        assert resp.headers["content-type"].startswith("application/scim+json")
+    else:
+        assert resp.status_code == 409
+        assert resp.json()["code"] == ErrorCode.FILE_UNREADABLE
+
+
 def test_a_body_nested_past_the_stack_answers_422():
     import copy
     from typing import Any
@@ -351,3 +393,24 @@ class TestABadRequestNeverAnswers500:
             resp = client.request(method, path, content=body, headers=headers)
 
         assert (resp.status_code, resp.json()["code"]) == (status, code), resp.text
+
+
+@pytest.mark.parametrize("path", ["/api/v1/write", "/api/v1/scim/v2/Users/write"])
+def test_a_pushed_review_with_no_pull_request_answers_503(path: str):
+    from fastapi import FastAPI
+
+    from dfe_engine.api.errors import install_exception_handlers
+    from dfe_engine.gitcrud.forge import ForgeError
+
+    app = FastAPI()
+    install_exception_handlers(app)
+
+    @app.post(path)
+    def _write():
+        raise ForgeError("private-host answered 502", status=502)
+
+    resp = TestClient(app, raise_server_exceptions=False).post(path)
+
+    assert resp.status_code == 503
+    assert "private-host" not in resp.text
+    assert "review branch" in resp.text

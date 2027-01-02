@@ -364,6 +364,13 @@ _ENDPOINT_EVENTS: dict[str, list[dict[str, Any]]] = {
         {"event_action": "exec", "process_executable": "/bin/zsh", "host_name": "m1"}
         | {"process_code_signature_signing_id": "com.apple.zsh"},
         {"event_action": "exec", "process_executable": "/tmp/x", "host_name": "m1"},
+        # An Apple id that macOS doesn't vouch for.
+        {"event_action": "exec", "process_executable": "/tmp/z", "host_name": "m1"}
+        | {"process_code_signature_signing_id": "com.apple.z"}
+        | {"_json": {"macos": {"is_platform_binary": False}}},
+        {"event_action": "exec", "process_executable": "/bin/ls", "host_name": "m1"}
+        | {"process_code_signature_signing_id": "ls"}
+        | {"_json": {"macos": {"is_platform_binary": True}}},
         {"event_action": "create", "event_category": ["file"], "host_name": "m2"}
         | {"file_path": "/Library/LaunchDaemons/x.plist"},
         {"event_action": "exec", "process_executable": "/tmp/y", "host_name": "m3", "age": 7200},
@@ -383,8 +390,8 @@ _TILE_ANSWERS: dict[tuple[str, str], list[tuple[Any, ...]]] = {
     ("linux", "sudo-commands"): [("l2", "eve", "cat /etc/shadow", "success")],
     ("linux", "destinations"): [("/usr/bin/curl", 1, 1, 1, "10.0.0.9")],
     ("macos", "hosts"): [(2,)],
-    ("macos", "starts"): [(2,)],
-    ("macos", "unsigned"): [(1,)],
+    ("macos", "starts"): [(4,)],
+    ("macos", "unsigned"): [(2,)],
     ("macos", "launch-item-files"): [("m2", "/Library/LaunchDaemons/x.plist", "create", "")],
 }
 
@@ -505,10 +512,10 @@ _COMPLIANCE_ANSWERS: dict[str, list[tuple[Any, ...]]] = {
         ("old1.example", "No report", 0, 0),
         ("old2.example", "No report", 0, 0, None),
         ("stale.example", "No report", 0, 0, None),
-        ("two.example", "No report", 0, 0),
         ("w1", "No report", 0, 0, None),
         ("w2", "No report", 0, 0, None),
         ("web1.other.example", "No report", 0, 0, None),
+        ("two.example", "Partly reported", 0, 0),
         ("files1.example", "No scan", 0, 0, None),
         ("null2.example", "No scan", 0, 0),
         ("unk1.example", "Unknown", 0, 1),

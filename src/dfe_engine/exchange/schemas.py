@@ -97,6 +97,20 @@ def build_meta_schema_export(
     )
 
 
+def canonical_path(path: str) -> str:
+    """The registry key *path* names.
+
+    Raises:
+        ExchangeError: It names none.
+    """
+    from dfe_engine.schema.registry import SchemaValidationError, canonical_schema_path
+
+    try:
+        return canonical_schema_path(path)
+    except SchemaValidationError as exc:
+        raise ExchangeError(str(exc)) from exc
+
+
 def apply_meta_schema_export(
     registry: SchemaRegistry,
     document: MetaSchemaExport,
@@ -132,7 +146,7 @@ def apply_meta_schema_export(
     if document.resource_type == "core":
         return _resolve_core_meta_schema(registry, document.reference)
 
-    canonical = canonical_schema_path(document.path)
+    canonical = canonical_path(document.path)
     existing = registry.find_schema_at_location(canonical)
     if existing is not None:
         if schema_registry_path_is_core(canonical_schema_path(existing), registry):
@@ -185,12 +199,12 @@ def _resolve_core_meta_schema(
     reference: ResourceReference | None,
 ) -> MetaSchemaImportResult:
     """Match a core reference against what this deployment already carries."""
-    from dfe_engine.schema.registry import SchemaNotFoundError, canonical_schema_path
+    from dfe_engine.schema.registry import SchemaNotFoundError
 
     if reference is None:
         raise ExchangeError("a core meta schema document carries no reference")
 
-    canonical = canonical_schema_path(reference.path)
+    canonical = canonical_path(reference.path)
     try:
         meta = registry.get_schema(canonical)
     except SchemaNotFoundError as exc:

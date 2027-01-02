@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from dfe_engine.api.deps import _registries
-from dfe_engine.api.errors import DEPLOY_REPO_CHANGED_MESSAGE, GITOPS_UNRECOVERED_MESSAGE
+from dfe_engine.api.errors import GITOPS_UNRECOVERED_MESSAGE
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.routing import WritePosture
 from dfe_engine.gitops.repo import GitopsRepo
@@ -26,10 +26,8 @@ def _wire_gitcrud(app, tmp_path):
 
 
 @pytest.mark.parametrize("method", ["PUT", "DELETE"])
-def test_a_write_to_a_held_clone_is_503_then_409_then_lands(
-    client, app, admin_headers, tmp_path, method
-):
-    """The route itself answers the PUT's conflict, and the app-wide handler the DELETE's."""
+def test_a_write_to_a_held_clone_is_503_then_lands(client, app, admin_headers, tmp_path, method):
+    """The second write recovers the clone, reads again and keeps none of the held edit."""
     gc = _wire_gitcrud(app, tmp_path)
     path = "/api/v1/helm/files/receiver-default/vars/keda.maxReplicas"
     stored = {"keda": {"maxReplicas": 5, "minReplicas": 1}}
@@ -45,16 +43,6 @@ def test_a_write_to_a_held_clone_is_503_then_409_then_lands(
     assert held.status_code == 503, held.text
     wait = held.headers["Retry-After"]
     assert held.json()["detail"] == GITOPS_UNRECOVERED_MESSAGE.format(seconds=wait)
-
-    conflict = send()
-    assert conflict.status_code == 409, conflict.text
-    assert conflict.json()["code"] == "conflict"
-    told = conflict.json()["detail"]
-    if method == "DELETE":
-        assert told == DEPLOY_REPO_CHANGED_MESSAGE
-    else:
-        assert told.endswith("Read it again, then resend the change")
-    assert gc.get("helmvars", "receiver-default") == stored
 
     landed = send()
     assert landed.status_code == 200, landed.text

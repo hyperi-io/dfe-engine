@@ -7,13 +7,15 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Tests for GitCrud over a real local dulwich repo (no mocks)."""
 
-from __future__ import annotations
+import os
 
 import pytest
 
+from dfe_engine.derived_files import Unreadable
 from dfe_engine.gitcrud import (
     ConcurrencyConflictError,
     GitCrud,
+    Layout,
     ResourceClass,
     ResourceClassRegistry,
     ResourceNotFoundError,
@@ -22,6 +24,7 @@ from dfe_engine.gitcrud import (
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError
 from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.gitops.repo import GitopsPathEscapeError, GitopsRepo
+from tests.support.producer_contract import in_ci
 
 
 @pytest.fixture
@@ -111,6 +114,45 @@ def test_list_empty_class_is_empty(crud):
     assert crud.list("governance") == []
 
 
+def _doc(_name: str, doc: dict) -> dict:
+    return doc
+
+
+@pytest.mark.parametrize(
+    ("held", "layout", "nested", "file", "sealed"),
+    [
+        ("a", Layout.FILE, False, "kept/a.yaml", "kept"),
+        ("sub/a", Layout.FILE, True, "kept/sub/a.yaml", "kept/sub"),
+        ("a", Layout.BUNDLE, False, "kept/a/manifest.yaml", "kept/a"),
+    ],
+    ids=["the class directory", "a nested folder", "a bundle"],
+)
+def test_a_directory_that_cannot_be_listed_is_not_read_as_empty(
+    tmp_path, held, layout, nested, file, sealed
+):
+    if os.geteuid() == 0:
+        stop = pytest.fail if in_ci() else pytest.skip
+        stop("root lists a directory of any mode")
+    repo = GitopsRepo(local_path=str(tmp_path / "deploy"), push=False)
+    repo.ensure()
+    registry = ResourceClassRegistry(
+        [ResourceClass("kept", "kept", rbac_prefix="kept", layout=layout, nested=nested)]
+    )
+    crud = GitCrud(repo, registry)
+    (repo.path / file).parent.mkdir(parents=True)
+    (repo.path / file).write_text("a: 1\n", encoding="utf-8")
+    assert crud.list("kept") == [held]
+
+    (repo.path / sealed).chmod(0o000)
+    try:
+        with pytest.raises(UnreadableResourceError, match="kept"):
+            crud.list("kept")
+        with pytest.raises(UnreadableResourceError, match="kept"):
+            crud.derived("kept", [held], _doc)
+    finally:
+        (repo.path / sealed).chmod(0o755)
+
+
 def test_vars_flattens_a_resource(crud):
     crud.put(
         "helmvars",
@@ -147,12 +189,12 @@ def test_a_resource_linked_outside_the_checkout_is_never_read(linked):
         crud.get("helmvars", "leak")
 
 
-@pytest.mark.parametrize("fault", ["a-list", "no-target", "not-readable"])
+@pytest.mark.parametrize("fault", ["- a\n", "[]\n", "false\n", "0\n", "no-target", "not-readable"])
 def test_a_resource_that_is_there_and_cant_be_read_is_never_missing(crud, monkeypatch, fault):
     path = crud.repo_path / "values" / "torn.yaml"
     crud.put("helmvars", "torn", {"a": 1}, actor="x")
-    if fault == "a-list":
-        path.write_text("- a\n", encoding="utf-8")
+    if fault.endswith("\n"):
+        path.write_text(fault, encoding="utf-8")
     elif fault == "no-target":
         path.unlink()
         path.symlink_to("nowhere")
@@ -166,6 +208,8 @@ def test_a_resource_that_is_there_and_cant_be_read_is_never_missing(crud, monkey
     assert crud.list("helmvars") == ["torn"]
     with pytest.raises(UnreadableResourceError):
         crud.get("helmvars", "torn")
+    if fault.endswith("\n"):
+        assert isinstance(crud.derived("helmvars", ["torn"], _doc)["torn"], Unreadable)
     assert crud.delete("helmvars", "torn", actor="x").changed
     assert crud.list("helmvars") == []
 

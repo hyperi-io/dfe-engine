@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from dfe_engine.auth.bootstrap import _seed_roles
+from dfe_engine.auth import role_store
+from dfe_engine.auth.bootstrap import _load_roles, _seed_roles
 from dfe_engine.auth.role_store import RoleStore
 from dfe_engine.auth.roles import RoleConfig
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
@@ -94,3 +95,17 @@ class TestReapplyBuiltins:
 
         assert store.reapply_builtins() == []
         assert path.read_text(encoding="utf-8") == before
+
+    def test_a_start_that_cannot_write_the_file_keeps_custom_roles(self, roles_path, monkeypatch):
+        store = RoleStore(roles_path)
+        store.create("custom", description="Mine", permissions=["query:execute"])
+
+        def refuse(*_args):
+            raise PermissionError
+
+        monkeypatch.setattr(role_store, "yaml_dump", refuse)
+        roles = _load_roles(store, roles_path).roles
+
+        assert roles["custom"].permissions == ["query:execute"]
+        packaged = RoleConfig.load_builtin().roles
+        assert {name: roles[name] for name in packaged} == packaged

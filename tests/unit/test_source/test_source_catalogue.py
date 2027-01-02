@@ -279,6 +279,21 @@ class TestLoadSourceCatalogue:
         warned = [(warning["entry"], warning["intake"]) for warning in catalogue_warnings]
         assert warned == [("cisco-asa", "carrier"), ("cisco-asa", "email")]
 
+    @pytest.mark.parametrize("test", [{"operator": "exists"}, {"operator": "equals", "value": "x"}])
+    def test_a_receiver_left_alone_by_an_unknown_intake_tests_the_source_label(
+        self, tmp_path: Path, test: dict[str, Any]
+    ):
+        doc = yaml.safe_load(WELL_FORMED_ENTRY.read_text(encoding="utf-8"))
+        doc["catalogue"]["intakes"] = ["carrier", "receiver"]
+        doc["match"] = {"field": "log_type", **test}
+        (tmp_path / "cisco-asa.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+        entry = sc.load_source_catalogue(directory=tmp_path).entry(name="cisco-asa")
+
+        match = sc.write_request_for(entry=entry, intake="receiver").match
+
+        assert match is not None
+        assert (match.field, match.operator, match.value) == ("_source", "equals", "cisco-asa")
+
     def test_missing_directory(self, tmp_path: Path):
         root = tmp_path / "catalogue"
         message = (

@@ -382,7 +382,8 @@ def _mint(
             "address; Retry-After gives the seconds to wait",
         },
         503: {
-            "description": "The local admin can't sign in until the deploy repo is cloned; "
+            "description": "The local admin can't sign in until the deploy repo is cloned and "
+            "its auth settings load; "
             "Retry-After gives the seconds to wait",
         },
     },
@@ -407,8 +408,12 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
 
     gc = getattr(request.app.state, "gitcrud", None)
     admin_name = admin_account_name(settings.auth.local.admin_name)
-    if gc is not None and username == admin_name and admin_retirement.sign_in_held(gc):
-        audit_login_denied(username, "jwt", client_ip, "deploy_repo_not_cloned")
+    if (
+        gc is not None
+        and username == admin_name
+        and await run_blocking(admin_retirement.sign_in_held, gc)
+    ):
+        audit_login_denied(username, "jwt", client_ip, "admin_retirement_unknown")
         # Anyone may ask, so the answer leaves out the deploy repo's address.
         seconds = math.ceil(gc.repo.next_attach_seconds)
         raise ProblemError(
@@ -499,7 +504,7 @@ async def login(body: LoginRequest, request: Request, settings: Settings):
         expires_in=lifetime,
         user_id=auth_ctx.user_id,
         roles=data["roles"],
-        default_credentials=_default_credentials(request, settings),
+        default_credentials=await run_blocking(_default_credentials, request, settings),
         password_change_required=change_required,
         recovery_session=recovery,
     )
@@ -577,7 +582,7 @@ async def refresh_token(user: CurrentUser, request: Request, settings: Settings,
         expires_in=lifetime,
         user_id=user.user_id,
         roles=data["roles"],
-        default_credentials=_default_credentials(request, settings),
+        default_credentials=await run_blocking(_default_credentials, request, settings),
         password_change_required=change_required,
     )
 

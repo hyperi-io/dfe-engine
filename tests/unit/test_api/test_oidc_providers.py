@@ -8,8 +8,11 @@
 
 """Tests for POST/GET/PUT/DELETE /api/v1/auth/oidc-providers endpoints."""
 
+import contextlib
 import json
+import threading
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -1666,6 +1669,53 @@ class TestProviderFieldRules:
             headers=admin_headers,
         )
         assert resp.status_code == 200, resp.text
+
+
+def test_a_refused_create_leaves_the_secret_of_the_one_that_won(
+    app, client, admin_headers, monkeypatch
+) -> None:
+    store = app.state.dfe_secrets
+    put, stored = store.put, []
+    both = threading.Barrier(2)
+
+    def put_beside_the_other(path: str, value: str) -> None:
+        stored.append(value)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(timeout=1)
+        put(path, value)
+
+    monkeypatch.setattr(store, "put", put_beside_the_other)
+
+    def create(secret: str) -> int:
+        return _create_provider(
+            client, admin_headers, name="twice", client_secret=secret
+        ).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        answers = dict(zip(("one", "two"), pool.map(create, ("one", "two")), strict=True))
+
+    assert sorted(answers.values()) == [201, 409]
+    assert [answers[secret] for secret in stored] == [201]
+    assert answers[store.get("oidc/twice/client_secret")] == 201
+
+
+@pytest.mark.parametrize("content", ["{not: [yaml", "enabled: maybe\n"])
+def test_a_provider_is_made_moved_and_detached_beside_a_damaged_account(
+    app, client, admin_headers, content
+) -> None:
+    app.state.account_store.create("owned", "", source_provider="sso")
+    (app.state.account_store._dir / "broken.yaml").write_text(content)
+    path = "/api/v1/auth/oidc-providers/sso"
+    assert client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers).is_success
+
+    made = _create_provider(client, admin_headers, name="sso", client_secret="s3cret")
+    moved = client.put(path, json={"org": "acme"}, headers=admin_headers)
+    detached = client.delete(path, headers=admin_headers)
+
+    assert made.status_code == 201, made.text
+    assert (moved.status_code, moved.json()["code"]) == (422, "provider_name_reserved")
+    assert detached.status_code == 200, detached.text
+    assert [a["previous_username"] for a in detached.json()["disabled_accounts"]] == ["owned"]
 
 
 def test_an_org_file_that_breaks_during_a_create_leaves_no_secret(

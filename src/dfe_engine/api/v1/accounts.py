@@ -101,7 +101,7 @@ from dfe_engine.auth.membership import (
     groups_held_by_link,
 )
 from dfe_engine.auth.rbac_scopes import scopes_dict
-from dfe_engine.names import VALID_NAME, InvalidNameError, StoreName
+from dfe_engine.names import VALID_NAME, InvalidNameError, StoreName, ascii_fold
 from dfe_engine.orgs.bound_records import remove_org_accounts
 from dfe_engine.orgs.role_groups import usable_org_admins
 from dfe_engine.yaml_utils import check_yaml_keeps
@@ -117,10 +117,15 @@ def _require_deploy_repo(request: Request, settings: Settings, username: str) ->
     gc = getattr(request.app.state, "gitcrud", None)
     if gc is None:
         return
-    if username == breakglass.USERNAME or account_durability.is_local_admin(
-        username, settings.auth.local.admin_name
-    ):
+    if _is_git_backed(settings, username):
         gc.repo.require_attached()
+
+
+def _is_git_backed(settings: Settings, username: str) -> bool:
+    """Whether the deploy repo keeps *username*'s password."""
+    return username == breakglass.USERNAME or account_durability.is_local_admin(
+        username, settings.auth.local.admin_name
+    )
 
 
 async def _persist_account(
@@ -652,7 +657,7 @@ def _deletable(*, request: Request, user: Any, username: str) -> Account:
     # Found from their side, so no later account of the name takes its sign-ins.
     identities = [
         LinkedIdentity(key=row.username, provider=row.source_provider, subject=row.subject)
-        for row in request.app.state.account_store.scan(skip_unreadable=True)
+        for row in request.app.state.account_store.scan()
         if row.linked_to == username
     ]
     return Account(username=username, password_hash="", identities=identities)
@@ -714,7 +719,16 @@ def _email_taken(*, email: str, request: Request, username: str) -> bool:
     holders = link_candidates(
         accounts=store.scan(), email=email, protected=store.protected.usernames
     )
-    return any(holder.username != username for holder in holders)
+    if any(holder.username != username for holder in holders):
+        return True
+    # A damaged account that still shows this address holds it once it is restored.
+    return any(
+        name != username
+        and ascii_fold(held.strip()) == ascii_fold(email)
+        and not store.protected.is_protected(name)
+        for name, held in store.damaged().items()
+        if held
+    )
 
 
 def _refuse_taken_email(*, email: str, request: Request, username: str) -> None:
@@ -764,6 +778,25 @@ def _write_new_password(store: Any, existing: Account, new_password: str) -> boo
     return True
 
 
+def _commit_refused_before(
+    request: Request, settings: Settings, existing: Account, new_password: str
+) -> bool:
+    """Whether *new_password* is the owner's own and live, and the deploy repo doesn't have it yet.
+
+    An earlier reset whose commit was refused leaves that, so the same request finishes it.
+    """
+    gc = getattr(request.app.state, "gitcrud", None)
+    username = existing.username
+    if (
+        gc is None
+        or existing.password_change_required
+        or not _is_git_backed(settings, username)
+        or not request.app.state.account_store.verify_password(username, new_password)
+    ):
+        return False
+    return account_durability.is_unpublished(gc, username, existing.password_hash)
+
+
 async def _reset_stored_password(
     request: Request,
     settings: Settings,
@@ -787,7 +820,10 @@ async def _reset_stored_password(
     gc = getattr(request.app.state, "gitcrud", None)
     if username == breakglass.USERNAME and gc is not None:
         await run_blocking(auth_settings.check_writable, gc)
-    if not await run_blocking(_write_new_password, store, existing, new_password):
+    stored_now = await run_blocking(_write_new_password, store, existing, new_password)
+    if not stored_now and not await run_blocking(
+        _commit_refused_before, request, settings, existing, new_password
+    ):
         raise ProblemError(
             400,
             "New password must differ from the account's current password "

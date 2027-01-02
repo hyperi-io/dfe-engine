@@ -11,7 +11,6 @@
 An org's name is all these records hold of it, so a later org of the name would take them. Whatever makes or deletes an org removes them here.
 """
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import partial
@@ -32,9 +31,10 @@ from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
 from dfe_engine.delete_marks import ClearSaved, SavedObjectsLeftError, clear_saved_scopes
 from dfe_engine.feeds.orgs import remove_org_from_feeds
 from dfe_engine.governance.ch.models import group_secret_path, org_secret_path
-from dfe_engine.orgs.registry import UnreadableOrgError
+from dfe_engine.orgs.registry import UnreadableOrgError, may_name
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
+    check_org_role_groups,
     drop_org_role_groups,
     org_role_groups,
     stored_group,
@@ -51,6 +51,11 @@ if TYPE_CHECKING:
     from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
     from dfe_engine.gitcrud import GitCrud
     from dfe_engine.orgs.registry import OrgRegistry
+
+
+_CREDENTIAL = "ingest credential"
+# Where a credential file names orgs, bar a relay's ``writes``.
+_CREDENTIAL_FIELDS = ("org", "orgs", "default_org")
 
 
 class DamagedRecordFileError(OrgRecordsLeftError):
@@ -141,6 +146,22 @@ def key_identifiers(*, group_store: GroupStore, org: str) -> set[str]:
     return found
 
 
+def _accounts_of(account_store: Any, org: str) -> list[Any]:
+    """The accounts that go with *org*. A file that does not load is passed over: the routes judge it."""
+    return [
+        account
+        for account in account_store.scan(skip_unreadable=True)
+        if account.org == org and not account.is_link_record and not account.is_soft_deleted
+    ]
+
+
+def refuse_protected_accounts(stores: OrgStores, org: str) -> None:
+    """Raise ``ProtectedAccountError`` where a recovery account is bound to *org*."""
+    if stores.accounts is not None:
+        for account in _accounts_of(stores.accounts, org):
+            stores.accounts.protected.check_account_delete(account.username)
+
+
 def damaged_files(stores: OrgStores) -> list[tuple[str, Path]]:
     """Each stored record file that does not load, with the kind of record it holds."""
     found: list[tuple[str, Path]] = []
@@ -150,19 +171,11 @@ def damaged_files(stores: OrgStores) -> list[tuple[str, Path]]:
         found += [("sign-in provider", path) for path in stores.providers.damaged()]
     if stores.accounts is not None:
         found += [("account", path) for path in stores.accounts.damaged_files()]
+    if stores.registry is not None:
+        found += [(_CREDENTIAL, path) for path in stores.registry.ingest_credentials.damaged()]
     if stores.deploy_repo is not None:
         found += [("pack record", path) for path in damaged_records(stores.deploy_repo)]
     return found
-
-
-def _may_name(path: Path, pattern: re.Pattern[str]) -> bool:
-    """Whether the damaged file *path* may name what *pattern* matches."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError, UnicodeDecodeError:
-        return True  # what it names can't be told
-    # Nor can it from a file emptied or zeroed.
-    return not text.strip() or "\0" in text or bool(pattern.search(text))
 
 
 def damaged_files_naming(
@@ -170,9 +183,11 @@ def damaged_files_naming(
 ) -> list[tuple[str, Path]]:
     """The record files that do not load and may name *org* or one of its groups."""
     words = {org, *org_role_groups(org=org), *identifiers}
-    either = "|".join(re.escape(word) for word in sorted(words))
-    pattern = re.compile(rf"(?<![\w.-])(?:{either})(?![\w.-])")
-    return [(kind, path) for kind, path in damaged_files(stores) if _may_name(path, pattern)]
+    return [
+        (kind, path)
+        for kind, path in damaged_files(stores)
+        if may_name(path, words, _CREDENTIAL_FIELDS if kind == _CREDENTIAL else ())
+    ]
 
 
 def revoke_org_keys(
@@ -224,14 +239,7 @@ def remove_org_accounts(
     Returns:
         The names of the accounts deleted.
     """
-    # A file that does not load is passed over here: the routes judge it before any change.
-    doomed = [
-        account
-        for account in account_store.scan(skip_unreadable=True)
-        if (account.org == org)
-        and (not (account.is_link_record))
-        and (not (account.is_soft_deleted))
-    ]
+    doomed = _accounts_of(account_store, org)
     for account in doomed:
         account_store.delete(
             account.username,
@@ -338,6 +346,7 @@ def clear_earlier_org(
         identifiers = key_identifiers(group_store=stores.groups, org=org)
         if named := damaged_files_naming(identifiers=identifiers, stores=stores, org=org):
             raise DamagedRecordFileError(named)
+        check_org_role_groups(group_store=stores.groups, org=org)
         if stores.registry is not None:
             for credential in stores.registry.remove_left_credentials(org):
                 audit_resource_change(actor, "ingest_credential", credential, "deleted")

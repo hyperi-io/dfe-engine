@@ -251,8 +251,9 @@ def _files_holding(root: Path, secret: str) -> list[str]:
     ]
 
 
+@pytest.mark.parametrize("scheme", ["http", "HTTP"])
 @pytest.mark.parametrize("in_url", [False, True], ids=["token-setting", "token-in-url"])
-def test_the_clone_does_not_keep_the_token_on_disk(tmp_path: Path, git_http_remote, in_url):
+def test_the_clone_does_not_keep_the_token_on_disk(tmp_path: Path, git_http_remote, in_url, scheme):
     """porcelain.clone persists the URL it cloned from. The scrub takes the creds back out.
 
     dulwich writes the URL into ``.git/config`` and into the reflog. Both sit on the
@@ -261,9 +262,10 @@ def test_the_clone_does_not_keep_the_token_on_disk(tmp_path: Path, git_http_remo
     url, branch = git_http_remote
     work = tmp_path / "work"
     with_creds = f"http://{_USER}:{_TOKEN}@{url.removeprefix('http://')}"
+    given = with_creds if in_url else url
     repo = GitopsRepo(
         local_path=str(work),
-        repo_url=with_creds if in_url else url,
+        repo_url=given.replace("http", scheme, 1),
         branch=branch,
         push=True,
         username="" if in_url else _USER,

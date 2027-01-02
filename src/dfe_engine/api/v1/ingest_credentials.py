@@ -46,10 +46,11 @@ whose grant covers every org sees one or writes one. To anyone else it does not 
 its id is still taken.
 """
 
+import contextlib
 import functools
 import hashlib
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Generator, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -129,6 +130,7 @@ from dfe_engine.orgs.wec import WecIdentity, clash
 from dfe_engine.secrets import DfeSecrets
 from dfe_engine.source.registry import SourceNotFoundError
 from dfe_engine.source.site_writes import source_trouble
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 router = APIRouter(
     prefix="/orgs/{org}/ingest-credentials",
@@ -859,17 +861,40 @@ def _require_added_orgs(
 
 
 def _refuse_deleting(registry: OrgRegistry, credential: IngestCredential) -> None:
-    """Raise 409 ``conflict`` where an org *credential* depends on is being deleted."""
+    """Raise 409 ``conflict`` where an org *credential* depends on is being deleted.
+
+    A forward to a site whose file does not load is passed over, as no org can be read from it.
+    """
     named = set(credential.named_orgs())
     if credential.relay is not None:
-        sites = (registry.ingest_credentials.get(site) for site in credential.relay.forwards)
-        named.update(site.org for site in sites if site is not None)
+        for forward in credential.relay.forwards:
+            with contextlib.suppress(*STORED_YAML_ERRORS):
+                if site := registry.ingest_credentials.get(forward):
+                    named.add(site.org)
     if going := sorted(org for org in named if registry.being_deleted(org)):
         raise ProblemError(
             409,
             f"Org '{going[0]}' is being deleted, so no ingest credential can depend on it",
             code=ErrorCode.CONFLICT,
         )
+
+
+def _to_open(closed: Iterable[IngestListener]) -> str:
+    """What to tell the caller of the listeners a refused write leaves *closed*."""
+    opens = " and ".join(f"POST /api/v1/ingest/listeners/{each}/open" for each in sorted(closed))
+    return f"stays closed to requests without a token. To open: {opens}"
+
+
+@contextlib.contextmanager
+def _naming_left_closed() -> Generator[Callable[[Iterable[IngestListener]], None]]:
+    """Name in a refusal the listeners the write could not open again, as it reports them."""
+    left: set[IngestListener] = set()
+    try:
+        yield left.update
+    except ProblemError as exc:
+        if left:
+            exc.problem.detail = f"{exc.problem.detail}. What it closed {_to_open(left)}"
+        raise
 
 
 def _store(
@@ -922,33 +947,40 @@ def _store(
             _refuse_forwards(registry, credential)
             _refuse_lost_sources(request, credential, current)
 
-    try:
-        return registry.ingest_credentials.put(
-            credential, new=new, current=current, admit=admit, revoke=revoke, close=may_close
-        )
-    except CredentialIdTakenError as exc:
-        raise ProblemError(409, str(exc), code="credential_id_taken") from exc
-    except RevokedCredentialChangedError as exc:
-        details = {"org": credential.org}
-        audit_resource_change(
-            user.user_id, _RESOURCE, credential.name, "previous_token_ended", details
-        )
-        raise ProblemError(
-            409,
-            "The ingest credential changed while its old token was being ended. The old token "
-            "is off the receiver, so read the credential before sending anything again",
-            code=ErrorCode.CONFLICT,
-        ) from exc
-    except CredentialChangedError as exc:
-        raise _changed_since_read(request, user, credential, preconditions) from exc
-    except UnreadableListenersError as exc:
-        raise unreadable_listeners(exc) from exc
-    except ConcurrencyConflictError as exc:
-        raise ProblemError(
-            409,
-            "The deploy repo changed while the closed listeners were being stored, retry",
-            code=ErrorCode.CONFLICT,
-        ) from exc
+    with _naming_left_closed() as left_closed:
+        try:
+            return registry.ingest_credentials.put(
+                credential,
+                new=new,
+                current=current,
+                admit=admit,
+                revoke=revoke,
+                close=may_close,
+                left_closed=left_closed,
+            )
+        except CredentialIdTakenError as exc:
+            raise ProblemError(409, str(exc), code="credential_id_taken") from exc
+        except RevokedCredentialChangedError as exc:
+            details = {"org": credential.org}
+            audit_resource_change(
+                user.user_id, _RESOURCE, credential.name, "previous_token_ended", details
+            )
+            raise ProblemError(
+                409,
+                "The ingest credential changed while its old token was being ended. The old token "
+                "is off the receiver, so read the credential before sending anything again",
+                code=ErrorCode.CONFLICT,
+            ) from exc
+        except CredentialChangedError as exc:
+            raise _changed_since_read(request, user, credential, preconditions) from exc
+        except UnreadableListenersError as exc:
+            raise unreadable_listeners(exc) from exc
+        except ConcurrencyConflictError as exc:
+            raise ProblemError(
+                409,
+                "The deploy repo changed while the closed listeners were being stored, retry",
+                code=ErrorCode.CONFLICT,
+            ) from exc
 
 
 def _put(
@@ -1065,11 +1097,10 @@ def _left_by_a_create(
 ) -> ProblemError:
     """*failed*, saying what the create it ends leaves behind.
 
-    Opening *closed* back here could open a listener another replica's write relies on.
-    *kept* is why the credential *name* stays, None where it does not, and *synced* is the
-    reconcile that told the receiver, None where there is none.
+    *closed* is what it closed and could not open again. *kept* is why the credential *name*
+    stays, None where it does not, and *synced* is the reconcile that told the receiver,
+    None where there is none.
     """
-    opens = " and ".join(f"POST /api/v1/ingest/listeners/{each}/open" for each in sorted(closed))
     if kept:
         detail = [
             f"{failed.problem.detail}. The credential '{name}' stays, because {kept}. Nobody "
@@ -1077,8 +1108,8 @@ def _left_by_a_create(
         ]
     else:
         detail = [
-            f"{failed.problem.detail}. No credential was created, and what it closed stays "
-            f"closed to requests without a token. To open: {opens}"
+            f"{failed.problem.detail}. No credential was created, and what it closed "
+            f"{_to_open(closed)}"
         ]
     if synced is not None:
         if synced.error:
@@ -1090,6 +1121,47 @@ def _left_by_a_create(
         code=failed.problem.code,
         headers=failed.headers,
     )
+
+
+def _mint_new(
+    request: Request, credential: IngestCredential, preconditions: Preconditions, *, user: Any
+) -> None:
+    """Store the new *credential*, whose token is stored, then the bearer secrets.
+
+    One refused as unsafe once stored, or whose bearer secrets cannot be written, is put
+    back with the listeners it closed: its caller got no token. Its error says where the
+    credential stays, because another write changed it or a site forwards to it, or where a
+    listener could not be opened again, once the apps are reconciled for *user*. The token
+    is dropped unless the stored record still names it. A put-back that fails raises in
+    place of the caller's error.
+
+    Raises:
+        ProblemError: As :func:`_store`, 409 ``relay_delivery_unsafe`` when its records could
+            now be lost, or 503 ``secrets_unavailable`` when the bearer secrets cannot be
+            written.
+    """
+    registry = _registry(request)
+    try:
+        # Held to the end, so no other write relies on a listener this one opens again.
+        with registry.bearer_lock:
+            closed = _store(request, credential, preconditions, user=user, new=True)
+            try:
+                # A setting written since the first check must not get a token onto the receiver.
+                _refuse_unsafe_relay(request, credential)
+                _sync_tokens(request)
+                return
+            except Exception as exc:
+                failed = exc
+                kept = _put_back_record(request, credential)
+                left = closed if kept else registry.reopen_listeners(closed)
+    except BaseException:
+        _drop_unless_named(request, credential)
+        raise
+    _drop_unless_named(request, credential)
+    synced = reconcile_tenancy(request, user) if closed else None
+    if isinstance(failed, ProblemError) and (left or kept):
+        raise _left_by_a_create(failed, credential.name, kept, left, synced) from failed
+    raise failed
 
 
 def _mint(
@@ -1110,13 +1182,7 @@ def _mint(
     loses drops its own token and nothing else. A replica that dies between the two
     leaves a token no record names, which nothing ever presents.
 
-    A create refused as unsafe once stored, or whose bearer secrets cannot be written, is put
-    back: its caller got no token.
-    The listeners it closed stay closed, and its error says so once the apps are
-    reconciled for *user*, as it says where the credential stays because another write
-    changed it or a site forwards to it. The token it minted is dropped once the put-back
-    has ended, unless the stored record still names it. A put-back that fails raises in
-    place of the caller's error.
+    A create is :func:`_mint_new`'s.
 
     A rotate is never put back once its record holds the new token, because the receiver
     may hold that token already. Each old token it doesn't keep is dropped, the bearer
@@ -1127,9 +1193,7 @@ def _mint(
 
     Raises:
         ProblemError: 409 ``credential_id_taken`` when another org took the id first,
-            503 ``secrets_unavailable`` when the secrets backend refuses the token, or a
-            create's bearer secrets cannot be written.
-        ProblemError: 409 ``relay_delivery_unsafe`` when a create's records could now be lost.
+            503 ``secrets_unavailable`` when the secrets backend refuses the token.
         ProblemError: 412 or 409 ``conflict`` when another write created, changed or
             removed it first.
     """
@@ -1138,42 +1202,15 @@ def _mint(
         store_token(secrets, credential, token)
     except SecretsError as exc:
         raise _secrets_failure(exc) from exc
+    if previous is None:
+        _mint_new(request, credential, preconditions, user=user)
+        return None
     try:
-        closed = _store(
-            request,
-            credential,
-            preconditions,
-            user=user,
-            new=previous is None,
-            current=previous,
-        )
+        _store(request, credential, preconditions, user=user, current=previous)
     except BaseException:
         # The new token alone: the one it would have kept is still the credential's.
         _drop_quietly(secrets, credential.without_previous())
         raise
-    if previous is None:
-        try:
-            # A setting written since the first check must not get a token onto the receiver.
-            _refuse_unsafe_relay(request, credential)
-            _sync_tokens(request)
-        except Exception as exc:
-            try:
-                kept = _put_back_record(request, credential)
-            except CredentialLockError:
-                # Nobody was given the token, so it goes now and no sync can make it live.
-                _drop_quietly(secrets, credential)
-                _registry(request).leave(
-                    f"put-back:{credential.token_id}",
-                    functools.partial(_put_back_record, request, credential),
-                )
-                raise
-            finally:
-                _drop_unless_named(request, credential)
-            synced = reconcile_tenancy(request, user) if closed else None
-            if isinstance(exc, ProblemError) and (closed or kept):
-                raise _left_by_a_create(exc, credential.name, kept, closed, synced) from exc
-            raise
-        return None
     if not credential.previous_token_id:
         _drop_quietly(secrets, previous)
     # Synced after the drop, so an old record another replica put back names no token.

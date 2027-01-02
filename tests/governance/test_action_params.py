@@ -21,6 +21,7 @@ from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import (
     ActionDef,
     ActionStore,
+    CredentialInActionError,
     InvalidParamsError,
     ParamSpec,
 )
@@ -333,6 +334,56 @@ class TestPreviewWithParams:
         assert len(errors) == 1, errors
         assert "map branch 'bad'" in errors[0]
         assert "image.tag" in errors[0]
+
+    def test_a_bare_enum_of_credentials_is_refused_and_masked(self, store):
+        url = "https://admin:s3cret@relay.example.com"
+        action = _surge_action(
+            params={"url": {"type": "enum", "values": [url], "default": url}},
+            changes=[
+                {
+                    "cls": "helmvars",
+                    "name": "receiver-default",
+                    "path": "config.endpoint_url",
+                    "value": {"$param": "url"},
+                }
+            ],
+        )
+
+        with pytest.raises(CredentialInActionError):
+            store.refuse_credentials(action)
+        assert store.masked_params(action) == {"url"}
+        store.save(action, actor="admin")
+        assert "s3cret" not in str(store.shown_doc("receiver-surge"))
+
+    @pytest.mark.parametrize(
+        ("keda", "replicas", "refused"),
+        [
+            ({"off": False, "on": True}, {"off": {"$unset": True}, "on": 3}, "on"),
+            ({"off": True, "on": False}, {"off": {"$unset": True}, "on": 3}, None),
+        ],
+        ids=["a refusal two changes make together", "two changes that allow each other"],
+    )
+    def test_preview_applies_every_change_of_a_param_at_once(self, store, keda, replicas, refused):
+        action = _surge_action(
+            params={"mode": {"type": "enum", "values": ["off", "on"], "default": "off"}},
+            changes=[
+                {
+                    "cls": "helmvars",
+                    "name": "receiver-default",
+                    "path": path,
+                    "value": {"$param": "mode", "map": mapped},
+                }
+                for path, mapped in (("keda.enabled", keda), ("replicaCount", replicas))
+            ],
+        )
+
+        _, errors = store.preview(action)
+
+        if refused is None:
+            assert errors == []
+        else:
+            assert errors
+            assert all(f"map branch '{refused}'" in e for e in errors), errors
 
     def test_preview_checks_every_value_of_a_bare_enum(self, store):
         # A bare reference substitutes the enum value itself, so each value is one invoke can land.

@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Protocol
 
 from scalo.logger import logger
 
+from dfe_engine.gitops.repo import GitopsRemoteError
+
 from .auto_merge import apply_auto_merge, gate, resolve_state
 from .commit_policy import resolve_mode, validate_name, validate_resource_path
 from .forge import ForgeError
@@ -146,6 +148,8 @@ def branch_slug(resource: str) -> str:
     each part of its path has 255 bytes at most.
     """
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", resource).strip("-") or "resource"
+    # git refuses a ref part holding ".." or ending in ".lock".
+    slug = re.sub(r"\.lock$", "-lock", re.sub(r"\.{2,}", ".", slug))
     if len(slug) <= _MAX_SLUG:
         return slug
     digest = hashlib.sha256(resource.encode()).hexdigest()[:16]
@@ -270,7 +274,7 @@ def route_write(
     except ForgeError as exc:
         # The same change on another replica may have opened it since this one's push.
         if not exc.exists:
-            raise
+            raise _PrNotOpenedError(exc) from exc
     logger.warning(
         "REVIEW REQUIRED: production+team governed write routed to a PR (not main)",
         actor=actor,
@@ -285,6 +289,14 @@ def route_write(
         pr_url=pr_url,
         branch=branch,
     )
+
+
+class _PrNotOpenedError(ForgeError, GitopsRemoteError):
+    """The push landed and its PR didn't open, which the API answers as an unconfirmed change."""
+
+    def __init__(self, refused: ForgeError) -> None:
+        super().__init__(str(refused), status=refused.status)
+        self.unconfirmed = True
 
 
 def landed_on(res: _Published, asked: str) -> str:

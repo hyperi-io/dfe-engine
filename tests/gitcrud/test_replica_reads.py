@@ -20,8 +20,8 @@ import pytest
 from dulwich import porcelain
 
 from dfe_engine.gitcrud import GitCrud
-from dfe_engine.gitcrud.retention import RetentionUnreadable, desired_days, set_stored, stored_days
-from dfe_engine.gitops.repo import GitopsRepo, read_scope
+from dfe_engine.gitcrud.retention import desired_days, set_stored, stored_days
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo, read_scope
 from dfe_engine.source.models import Source, SourceMatch, SourceView
 from dfe_engine.source.registry import SourceNotFoundError, SourceRegistry
 
@@ -288,5 +288,15 @@ class TestRetentionAcrossReplicas:
         (tmp_path / "remote.git").rename(tmp_path / "forge-down.git")
 
         assert stored_days(crud_b) == 30
-        with pytest.raises(RetentionUnreadable):
+        with pytest.raises(GitopsRemoteError):
             desired_days(crud_b, self._settings())
+
+    def test_a_clone_that_never_pushes_holds_the_desired_value_itself(self, tmp_path: Path) -> None:
+        remote, branch = _seeded_remote(tmp_path)
+        repo = GitopsRepo(
+            local_path=str(tmp_path / "work"), repo_url=remote, branch=branch, push=False
+        )
+        crud = GitCrud(repo)
+        set_stored(crud, 365, "a")
+
+        assert desired_days(crud, self._settings()) == 365

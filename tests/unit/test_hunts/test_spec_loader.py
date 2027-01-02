@@ -428,3 +428,29 @@ def test_a_missing_hunts_directory_is_a_deleted_hunt_only_in_a_whole_checkout(
     else:
         with pytest.raises(CheckoutMovingError):
             hunt_alerts(root / hunts, "h")
+
+
+@pytest.mark.parametrize(
+    "unsearchable",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root opens a file of any mode"),
+        ),
+    ],
+)
+def test_a_hunt_file_that_cannot_be_opened_is_no_deleted_hunt(tmp_path: Path, unsearchable):
+    hunts = tmp_path / "hunts"
+    hunts.mkdir()
+    if unsearchable:
+        _write(hunts, "h", "alerts: {}\n")
+        hunts.chmod(0o600)
+    else:
+        (hunts / "h.yaml").mkdir()
+
+    try:
+        with pytest.raises(OSError, match=r"directory|denied"):
+            hunt_alerts(hunts, "h")
+    finally:
+        hunts.chmod(0o700)

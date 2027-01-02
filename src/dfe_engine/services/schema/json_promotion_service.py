@@ -467,6 +467,8 @@ def _has_org_id_column(client: Any, db: str, table: str) -> bool:
             "LIMIT 1",
             parameters={"db": db, "tbl": table, "col": ORG_ID_COLUMN},
         )
+    except ServiceUnavailable:
+        raise
     except Exception as exc:
         raise JsonPromotionError(f"cannot read the columns of {db}.{table}: {exc}") from exc
     return bool(rows)
@@ -636,6 +638,8 @@ def _fetch_samples(
     )
     try:
         rows = client.execute(sql, parameters={"n": n, **(match_params or {})})
+    except ServiceUnavailable:
+        raise
     except Exception as exc:
         raise JsonPromotionError(f"Sampling failed for path {path!r}: {exc}") from exc
     return [str(row[0]) for row in rows]
@@ -660,6 +664,8 @@ def _fetch_stats(
         sql += f" WHERE {match_sql}"
     try:
         rows = client.execute(sql, parameters=dict(match_params or {}))
+    except ServiceUnavailable:
+        raise
     except Exception as exc:
         raise JsonPromotionError(f"Stats failed for path {path!r}: {exc}") from exc
     if not rows:
@@ -723,6 +729,8 @@ def sample_rows(
 
     try:
         columns, rows = client.query_rows(sql, parameters=params)
+    except ServiceUnavailable:
+        raise
     except Exception as exc:
         raise JsonPromotionError(f"Row sampling failed: {exc}") from exc
 

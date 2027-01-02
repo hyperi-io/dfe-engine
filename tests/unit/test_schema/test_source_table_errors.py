@@ -21,7 +21,7 @@ import pytest
 
 from dfe_engine.schema.retention import apply_pinned_defaults, reconcile_source_ttls
 from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
-from dfe_engine.source.models import Source
+from dfe_engine.source.models import Source, SourceView
 
 _PROFILE = """\
 current: "1.0.0"
@@ -167,3 +167,21 @@ def test_the_source_pass_counts_it_skipped_and_carries_on(broken_profile, tmp_pa
 
     assert outcome.sources_skipped == 2
     assert outcome.sources_reconciled == 0
+
+
+def test_two_views_on_one_standard_do_not_hold_back_the_table(tmp_path):
+    settings = _settings(tmp_path)
+    source = _deployed("twice")
+    snap = source.versions["1.0.0"]
+    two = [SourceView(standard=None), SourceView(standard="ecs")]
+    source.versions["1.0.0"] = snap.model_copy(update={"views": two, "header": None})
+    SourceDeploymentStore.from_settings(settings).save_deploy(
+        SchemaDeployResult(
+            source_name="twice", version="1.0.0", dry_run=False, applied=True, create_table=""
+        ),
+        source,
+    )
+
+    outcome = reconcile_source_ttls(_Server(["twice"]), settings=settings, sources=[source])
+
+    assert (outcome.sources_reconciled, outcome.failed) == (1, [])

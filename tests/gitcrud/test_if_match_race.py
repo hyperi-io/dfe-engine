@@ -133,13 +133,43 @@ def test_a_delete_sent_with_if_match_does_not_remove_a_doc_edited_under_it(repli
     assert crud_a.get("sources", "syslog") == _THEIRS
 
 
-def test_a_write_without_if_match_still_lands_on_the_head_that_beat_it(replicas, monkeypatch):
+@pytest.mark.parametrize(
+    ("write", "left"),
+    [
+        pytest.param(
+            lambda c: c.set_key("sources", "syslog", "enabled", False, actor="kay"),
+            {**_THEIRS, "enabled": False},
+            id="set",
+        ),
+        pytest.param(
+            lambda c: c.delete_key("sources", "syslog", "enabled", actor="kay"),
+            {"source": "syslog", "description": "edited on a"},
+            id="delete",
+        ),
+    ],
+)
+def test_a_one_key_write_without_if_match_keeps_the_edit_that_beat_it(
+    replicas, monkeypatch, write, left
+):
     crud_a, crud_b = replicas
     crud_a.put("sources", "syslog", _OURS, actor="kaz")
     crud_b.get("sources", "syslog")
     _race_before(monkeypatch, crud_b.repo, "_push_refspec", _theirs_lands(crud_a))
 
-    result = crud_b.set_key("sources", "syslog", "enabled", False, actor="kay")
+    result = write(crud_b)
 
     assert result.pushed is True
-    assert crud_a.get("sources", "syslog")["enabled"] is False
+    assert crud_a.get("sources", "syslog") == left
+
+
+def test_a_stale_write_over_a_doc_that_does_not_load_is_a_conflict(replicas):
+    crud_a, crud_b = replicas
+    crud_a.put("sources", "syslog", _OURS, actor="kaz")
+    _, base = crud_b.get_with_revision("sources", "syslog")
+    sources = crud_a.resource_class("sources")
+    crud_a.repo.publish({f"{sources.directory}/syslog{sources.suffix}": "- a\n"}, "a hand edit")
+
+    with pytest.raises(ConcurrencyConflictError) as raised:
+        crud_b.put("sources", "syslog", _OURS, actor="kay", base_revision=base)
+
+    assert raised.value.current == {}

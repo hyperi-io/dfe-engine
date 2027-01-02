@@ -256,6 +256,30 @@ class TestSchemaRegistryCoverage:
         assert "good/ok" in paths
         assert "broken" not in paths
 
+    @pytest.mark.parametrize("stored", ["../x", "registries/x", "a/b"])
+    def test_list_schemas_names_a_schema_by_its_file(self, registry, schemas_dir, stored):
+        registry.save_schema(_minimal_meta("good/ok"))
+        file = schemas_dir / "good" / "ok.yaml"
+        file.write_text(f"path: {stored}\n{file.read_text('utf-8')}", encoding="utf-8")
+        registry._store._refresh_all()
+
+        assert [row["path"] for row in registry.list_schemas()] == ["good/ok"]
+
+    def test_list_schemas_skips_a_fixture_that_does_not_load(self, schemas_dir, tmp_path):
+        fixtures = tmp_path / "fixtures"
+        fixtures.mkdir()
+        (fixtures / "broken.yaml").write_text("a: [", encoding="utf-8")
+        registry = SchemaRegistry(
+            schemas_directory=schemas_dir,
+            fixtures_directory=fixtures,
+            writable=True,
+            refresh_interval=0,
+        )
+        registry.save_schema(_minimal_meta("good/ok"))
+
+        assert [row["path"] for row in registry.list_schemas()] == ["good/ok"]
+        registry.close()
+
     def test_list_schemas_skips_invalid_meta_schema(self, registry, schemas_dir):
         bad = schemas_dir / "invalid_meta.yaml"
         bad.write_text("current: '1'\n", encoding="utf-8")

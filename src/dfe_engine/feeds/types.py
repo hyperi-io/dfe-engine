@@ -7,11 +7,14 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """A feed type reads a feed's files and binds an item to a source. Nothing else knows it."""
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import yaml
+
+from dfe_engine.yaml_utils import yaml_keeps
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +46,22 @@ class UnreadableFileError(ValueError):
     """A file the type can't read, so what it holds isn't known."""
 
 
+def storable(data: Any) -> bool:
+    """Whether a file of the deploy repo can hold *data* and an answer can send it."""
+    text = json.dumps(data, ensure_ascii=False, default=str)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return False
+    # NEL is the one character of a string a write refuses, and asking about it is slow.
+    return "\x85" not in text or yaml_keeps(data)
+
+
+def printable(text: str) -> str:
+    """*text* with what no file or answer can carry as an escape."""
+    return text.encode("utf-8", "backslashreplace").decode().replace("\x85", "\\x85")
+
+
 class StrictLoader(yaml.SafeLoader):
     """The safe loader, refusing a mapping that says one key twice."""
 
@@ -50,6 +69,7 @@ class StrictLoader(yaml.SafeLoader):
         """Read *stream*."""
         super().__init__(stream)
         self._checked: set[yaml.Node] = set()
+        self._merged = 0
 
     def flatten_mapping(self, node: yaml.MappingNode) -> None:
         """Merge in the node's merge keys, once no key of it is said twice."""
@@ -61,7 +81,26 @@ class StrictLoader(yaml.SafeLoader):
                 raise yaml.constructor.ConstructorError(
                     None, None, "a key is repeated", node.start_mark
                 )
+            self._count_merged(node)
         super().flatten_mapping(node)
+
+    def _count_merged(self, node: yaml.MappingNode) -> None:
+        # Counted ahead of the merge, as many merges of one large mapping outgrow the text.
+        for key, value in node.value:
+            if key.tag != "tag:yaml.org,2002:merge":
+                continue
+            for merged in value.value if isinstance(value, yaml.SequenceNode) else [value]:
+                if not isinstance(merged, yaml.MappingNode):
+                    continue
+                self.flatten_mapping(merged)
+                self._merged += len(merged.value)
+                if self._merged > MAX_NODES:
+                    raise yaml.constructor.ConstructorError(
+                        None,
+                        None,
+                        f"its merge keys take in over {MAX_NODES} values",
+                        key.start_mark,
+                    )
 
 
 MAX_NESTING = 50
@@ -211,6 +250,10 @@ class FeedType(Protocol):
 
     def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
         """Bind an item's text to *source*, matching only what every tuning lets through."""
+        ...
+
+    def is_edited(self, block: Mapping[str, Any], where_clause: str) -> bool:
+        """Return whether a rule file's condition isn't the one :meth:`bind` wrote."""
         ...
 
     def for_pass(self) -> FeedType:

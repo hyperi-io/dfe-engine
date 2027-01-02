@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from dfe_engine.auth.identity_links import trusted_email
 from dfe_engine.auth.oidc.models import GroupInfo, GroupResolutionConfig, OIDCProvider
 from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 
 
 class TestGroupResolutionConfig:
@@ -175,7 +176,7 @@ class TestAGenericProviderReadsNoDirectory:
         registry = OIDCProviderRegistry(directory)
 
         assert registry.list() == []
-        with pytest.raises(ValidationError):
+        with pytest.raises(UnreadableResourceError):
             registry.get("generic-enrich")
 
 

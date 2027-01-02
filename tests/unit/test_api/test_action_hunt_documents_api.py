@@ -374,3 +374,18 @@ def test_an_action_does_not_bring_back_a_hunt_removed_while_it_ran(
     assert (resp.status_code, resp.json()["code"]) == (422, "invalid_document"), resp.text
     with pytest.raises(ResourceNotFoundError):
         crud.get("hunts", "windows_hunt")
+
+
+def test_a_damaged_target_leaves_its_action_readable_and_reported(
+    client, app, admin_headers, tmp_path
+):
+    crud = _wire(app, tmp_path)
+    _define(client, admin_headers, "cron", "*/15 * * * *")
+    (crud.repo_path / "config" / "hunts" / "windows_hunt.yaml").write_text("cron: a\ncron: b\n")
+
+    shown = client.get("/api/v1/governance/actions/repoint", headers=admin_headers)
+    validated = client.post(f"{ACTIONS}/validate", json=shown.json(), headers=admin_headers)
+
+    assert shown.status_code == 200, shown.text
+    assert validated.status_code == 200, validated.text
+    assert validated.json()["valid"] is False

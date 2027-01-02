@@ -283,13 +283,13 @@ class HuntValidator:
             initial_checkpoint_lookback_minutes = rule_info.get(
                 "initial_checkpoint_lookback_minutes"
             )
-            if not isinstance(initial_checkpoint_lookback_minutes, int):
+            if initial_checkpoint_lookback_minutes is None:
                 logger.warning(
                     "Missing 'initial_checkpoint_lookback_minutes' value in Hunt Config. Default Value will be used."
                 )
-            if (
-                initial_checkpoint_lookback_minutes is not None
-                and initial_checkpoint_lookback_minutes <= 0
+            elif (
+                not isinstance(initial_checkpoint_lookback_minutes, int)
+                or initial_checkpoint_lookback_minutes <= 0
             ):
                 raise ValueError(
                     f"Invalid 'initial_checkpoint_lookback_minutes' value: {initial_checkpoint_lookback_minutes}. It should be a positive integer."
@@ -318,6 +318,8 @@ class HuntValidator:
             cron = hunt_data.get("cron")
             flat = cron if isinstance(cron, list) else [cron]
             entries = [("cron", entry) for entry in flat]
+            if isinstance(cron, list) and not all(str(entry or "").strip() for entry in cron):
+                raise ValueError("Invalid 'cron': each entry must say how often the hunt runs.")
         for field_name, entry in entries:
             if isinstance(entry, (str, int)) and str(entry).strip():
                 try:

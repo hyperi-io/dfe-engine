@@ -508,7 +508,7 @@ def compile_hunt_queries(
     names = sorted(failed)
     if refused is not None:
         refused += names
-    if failed and alone:
+    if failed and (alone or sharing):
         not_run |= failed
     elif failed:
         # Each refusal already logged its own ERROR, and this line names the consequence.

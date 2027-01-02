@@ -66,6 +66,28 @@ def test_a_killed_write_is_undone_at_the_next_start(tmp_path: Path, point: str):
     assert remote_files(remote, _POLICIES) == {"governance/policies/next.yaml"}
 
 
+@pytest.mark.parametrize("staged", [True, False])
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_recovery_names_the_edits_it_puts_back(tmp_path: Path, landed: bool, staged: bool):
+    remote, branch = seeded_remote(tmp_path)
+    clone = tmp_path / "deploy"
+    kill_a_write(clone, branch, "committed", str(remote))
+    if landed:
+        porcelain.push(str(clone), str(remote), f"{branch}:{branch}".encode())
+    repo = GitopsRepo(local_path=str(clone), repo_url=str(remote), branch=branch, push=True)
+    held = {os.fsdecode(path) for path in porcelain.ls_files(str(clone))}
+    mine = sorted(held - remote_files(remote, _POLICIES))[0]
+    (clone / mine).write_text("by hand", encoding="utf-8")
+    if staged:
+        porcelain.add(str(clone), [str(clone / mine)])
+
+    recovered = repo.recover_unfinished(ask_remote=True)
+
+    assert (recovered.taken_off is None) is landed
+    assert mine in recovered.paths
+    assert (clone / mine).read_text(encoding="utf-8") != "by hand"
+
+
 @pytest.mark.parametrize("point", ["committed", "batched"])
 def test_a_commit_the_remote_never_got_is_not_shown(tmp_path: Path, point: str):
     remote, branch = seeded_remote(tmp_path)

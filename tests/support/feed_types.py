@@ -70,6 +70,10 @@ class MadeUpType(FeedType):
         return tuning.held.touches(replace(item, labels={"product": "windows"} | dict(item.labels)))
 
     @override
+    def is_edited(self, block: Mapping[str, Any], where_clause: str) -> bool:
+        return block.get("digest", where_clause) != where_clause
+
+    @override
     def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
         """Bind *body*, which wants what it says and nothing a tuning's selection holds."""
         entry: dict[str, Any] = yaml_load_string(body)
@@ -123,9 +127,8 @@ class TallyingType(MadeUpType):
 
 def runs_as(condition: Condition) -> str:
     """What a rule wants, or its ``where_clause`` where someone edited that."""
-    block = condition.block
-    edited = block.get("digest", condition.where_clause) != condition.where_clause
-    return condition.where_clause if edited else block["wants"]
+    edited = MadeUpType().is_edited(condition.block, condition.where_clause)
+    return condition.where_clause if edited else condition.block["wants"]
 
 
 def item_file(*items: dict[str, Any]) -> str:

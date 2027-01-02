@@ -1,6 +1,6 @@
 #  Project:      dfe-engine
 #  File:         tests/unit/test_api/test_core_source_deploy.py
-#  Purpose:      A core source's deploy is refused before ClickHouse is touched
+#  Purpose:      A deploy that could not be recorded is refused before ClickHouse is touched
 #  Language:     Python
 #
 #  License:      BUSL-1.1
@@ -66,3 +66,42 @@ class TestCoreSourceDeploy:
 
         assert resp.status_code == 400, resp.text
         assert resp.json()["code"] == "build_error"
+
+
+@pytest.fixture
+def source_without_its_map(api_settings) -> str:
+    """A stored source with a view over a field map that is no longer there."""
+    yaml_dump(
+        {
+            "source": "viewed",
+            "match": {"field": "tags.collector.type", "value": "viewed"},
+            "current": "1.0.0",
+            "versions": {
+                "1.0.0": {
+                    "date_time": "2026-01-01",
+                    "schema": {"meta_schema": "meta/syslog"},
+                    "views": [{"standard": "acme"}],
+                }
+            },
+        },
+        f"{api_settings.source.sources_dir}/viewed.yaml",
+    )
+    return "viewed"
+
+
+@pytest.mark.parametrize("dry_run", ["true", "false"])
+def test_a_source_that_would_not_save_is_refused_before_clickhouse(
+    source_without_its_map, client: TestClient, admin_headers: dict, monkeypatch, dry_run
+):
+    monkeypatch.setattr(
+        "dfe_engine.clickhouse.clickhouse_manager.ClickHouseManager.get_instance", _no_clickhouse
+    )
+
+    resp = client.post(
+        f"/api/v1/sources/{source_without_its_map}/deploy",
+        params={"dry_run": dry_run},
+        headers=admin_headers,
+    )
+
+    assert (resp.status_code, resp.json()["code"]) == (422, "validation_error"), resp.text
+    assert "'acme'" in resp.json()["detail"]

@@ -43,7 +43,7 @@ from dfe_engine.api.v1 import orgs as orgs_api
 from dfe_engine.api.v1 import sources as sources_api
 from dfe_engine.appmgmt import appconfig, catalogue, derived, instances
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud, default_registry
-from dfe_engine.gitcrud.engine import get_path, set_path
+from dfe_engine.gitcrud.engine import UnreadableResourceError, get_path, set_path
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -377,6 +377,18 @@ def _first_write_lands_before(monkeypatch, app, method: str, write: Callable[[],
         return real(*args, **kwargs)
 
     monkeypatch.setattr(credentials, method, racing)
+
+
+def _first_write_lands_before_a_create(monkeypatch, write: Callable[[], object]) -> None:
+    """Make *write* land as the route goes to take the credential lock for a create."""
+    real = credentials_api._mint_new
+
+    def racing(*args, **kwargs):
+        monkeypatch.setattr(credentials_api, "_mint_new", real)
+        write()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(credentials_api, "_mint_new", racing)
 
 
 @pytest.fixture
@@ -912,10 +924,8 @@ UNREADABLE = "fix governance/settings/ingest_listeners.yaml"
 UNREACHABLE = "deploy repo is unreachable"
 CANNOT_REACH = "can't reach the git server"
 NO_RETRY = "a retry will not fix it"
-NOT_DELETED = (
-    "The org was not deleted, but its accounts, keys, providers and hunts were already changed."
-)
-NOT_DISABLED = "The org was not disabled, but any hunt naming it was already updated."
+NOT_DELETED = "The org was not deleted, but its accounts, keys and providers were already changed."
+NOT_DISABLED = "The org was not disabled."
 
 DAMAGE = pytest.mark.parametrize(
     "damage",
@@ -1164,21 +1174,13 @@ class TestAListenerStaysClosed:
         assert app.state.org_registry.token_listeners.get() == frozenset()
         assert _stored_tokens(app, "agents") == []
 
-    def test_a_failed_create_leaves_closed_what_another_write_relies_on(
+    def test_a_failed_create_says_where_it_could_not_open_a_listener_again(
         self, client, app, admin_headers, orgs, monkeypatch
     ):
         registry = app.state.org_registry
-        other = IngestCredential(
-            name="spare", org="acme", orgs=["acme"], default_org="acme", listeners=["http"]
-        )
-
-        def beaten(*_args, **_kwargs):
-            # Another replica creates and deletes a credential on the listener mid-create.
-            registry.ingest_credentials.put(other, new=True)
-            registry.ingest_credentials.delete("spare", current=other)
-            raise SecretsError("refused")
-
-        monkeypatch.setattr(credentials_api, "sync_bearer_tokens", beaten)
+        refuse = _raising(SecretsError("refused"))
+        monkeypatch.setattr(credentials_api, "sync_bearer_tokens", refuse)
+        monkeypatch.setattr(registry.token_listeners, "release", _raising(OSError("full")))
 
         resp = _create(client, admin_headers, listeners=["http"])
 
@@ -1186,6 +1188,35 @@ class TestAListenerStaysClosed:
         assert registry.token_listeners.get() == {"http"}
         assert "stays closed" in resp.json()["detail"]
         assert "/api/v1/ingest/listeners/http/open" in resp.json()["detail"]
+
+    @pytest.mark.parametrize("edit", [False, True], ids=["create", "edit"])
+    def test_a_write_refused_after_the_close_names_the_listeners_still_closed(
+        self, client, app, admin_headers, orgs, monkeypatch, edit
+    ):
+        headers = CREATE
+        if edit:
+            created = _create(client, admin_headers, listeners=["grpc"])
+            headers = {"If-Match": created.headers["ETag"]}
+        store = app.state.org_registry.token_listeners
+        monkeypatch.setattr(store, "release", _raising(OSError("full")))
+        refusal = credentials_api._invalid_binding([credentials_api._field("relay", "gone")])
+
+        def refuse_once_closed(*_args) -> None:
+            if "http" in store.get():
+                raise refusal
+
+        monkeypatch.setattr(credentials_api, "_refuse_lost_sources", refuse_once_closed)
+
+        resp = client.put(
+            f"{BASE}/agents",
+            json={"listeners": ["grpc", "http"]},
+            headers={**admin_headers, **headers},
+        )
+
+        assert (resp.status_code, resp.json()["code"]) == (422, "invalid_binding"), resp.text
+        assert resp.json()["errors"][0]["field"] == "relay"
+        assert "/api/v1/ingest/listeners/http/open" in resp.json()["detail"]
+        assert ("/listeners/grpc/open" in resp.json()["detail"]) is not edit
 
     @pytest.mark.parametrize("broken", ["no-clone", "unreadable", "forge-down"])
     @pytest.mark.parametrize("write", [_rotate, _edit_keeping], ids=["rotate", "edit-keeping"])
@@ -1583,6 +1614,24 @@ class TestAListenerStaysClosed:
         assert previewed["restart_command"] == command
         assert written["restart_command"] == command
 
+    def test_a_stored_change_that_cannot_be_read_back_is_unconfirmed(
+        self, client, app, admin_headers, orgs, tmp_path, monkeypatch
+    ):
+        _wire(app, tmp_path)
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                ingest_api,
+                "reconcile_tenancy",
+                lambda *_args: patched.setattr(
+                    ingest_api.Tenancy, "read", _raising(OSError("gone"))
+                ),
+            )
+            resp = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (503, "change_unconfirmed")
+        listed = client.get(LISTENERS, headers=admin_headers).json()["items"]
+        assert {item["name"]: item["token_required"] for item in listed}["http"] is True
+
     def test_a_receiver_config_that_cannot_be_read_is_not_said_to_agree(
         self, client, app, admin_headers, orgs, tmp_path, monkeypatch
     ):
@@ -1835,13 +1884,15 @@ class TestClosingAListener:
         assert resp.json()["code"] == "conflict"
         assert _listeners(client, admin_headers)["http"] == (False, 0)
 
-    def test_an_open_holds_the_credential_lock_to_its_write(
-        self, client, app, admin_headers, monkeypatch
+    @pytest.mark.parametrize(("change", "write"), [("open", "release"), ("close", "require")])
+    def test_a_change_holds_the_credential_lock_to_its_write(
+        self, client, app, admin_headers, monkeypatch, change, write
     ):
-        _close(client, admin_headers, "http")
+        if change == "open":
+            _close(client, admin_headers, "http")
         registry = app.state.org_registry
         other = CredentialLock(registry.bearer_lock._path, timeout_seconds=0.05)
-        release = registry.token_listeners.release
+        real = getattr(registry.token_listeners, write)
         held = []
 
         def probing(*args, **kwargs):
@@ -1850,11 +1901,11 @@ class TestClosingAListener:
                     held.append(False)
             except CredentialLockError:
                 held.append(True)
-            return release(*args, **kwargs)
+            return real(*args, **kwargs)
 
-        monkeypatch.setattr(registry.token_listeners, "release", probing)
+        monkeypatch.setattr(registry.token_listeners, write, probing)
 
-        resp = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
+        resp = client.post(f"{LISTENERS}/http/{change}", headers=admin_headers)
 
         assert resp.status_code == 200, resp.text
         assert held == [True]
@@ -2368,8 +2419,8 @@ class TestTheMirrorSecret:
             assert client.get(f"{BASE}/agents", headers=admin_headers).status_code == 404
             assert _stored_tokens(app, "agents") == []
             assert "agents:" not in _bearer(app, "http")
-            assert app.state.org_registry.token_listeners.get() == {"http"}
-            assert "stays closed" in refused.json()["detail"]
+            assert app.state.org_registry.token_listeners.get() == frozenset()
+            assert "stays closed" not in refused.json()["detail"]
 
             kube.create_empty()
             retried = _create(client, admin_headers, listeners=["http"])
@@ -2715,21 +2766,48 @@ class TestTwoReplicasWritingOneCredential:
         assert rotated.status_code == 200, rotated.text
         assert old not in _bearer(app, "http") + _bearer(app, "grpc")
 
-    def test_a_create_made_while_the_list_is_confirmed_is_kept(
+    def test_an_edit_refused_part_way_puts_back_the_token_it_took_off(
+        self, client, app, admin_headers, orgs, monkeypatch
+    ):
+        made = _create(client, admin_headers, listeners=["http", "grpc", "otlp"])
+        line = f"agents:{made.json()['token']}\n"
+        real = app.state.dfe_secrets.put
+
+        def put(path, value):
+            if path == ingest_tokens.bearer_secret_path("grpc"):
+                raise SecretsError("refused")
+            return real(path, value)
+
+        monkeypatch.setattr(app.state.dfe_secrets, "put", put)
+
+        refused = client.put(
+            f"{BASE}/agents",
+            json={"listeners": ["otlp"]},
+            headers={**admin_headers, "If-Match": made.headers["ETag"]},
+        )
+
+        assert refused.status_code == 503, refused.text
+        assert present(_record(app)).listeners == ["http", "grpc", "otlp"]
+        assert _bearer(app, "http") == _bearer(app, "grpc") == line
+
+    def test_a_create_waits_for_one_that_is_storing_the_list(
         self, client, app, admin_headers, orgs, replica_b, monkeypatch
     ):
-        won = {}
+        monkeypatch.setattr(replica_b.app.state.org_registry.bearer_lock, "_timeout", 0.1)
+        waited = []
+        _lands_during_the_list_write(
+            monkeypatch,
+            app,
+            lambda: waited.append(_create(replica_b, admin_headers, listeners=["http"])),
+        )
 
-        def peer_creates() -> None:
-            won["resp"] = _create(replica_b, admin_headers, listeners=["http"])
+        made = _create(client, admin_headers, listeners=["http"])
 
-        _lands_during_the_list_write(monkeypatch, app, peer_creates)
-
-        lost = _create(client, admin_headers, listeners=["http"])
-
-        assert won["resp"].status_code == 201, won["resp"].text
-        assert lost.status_code == 412, lost.text
-        assert _stored_tokens(app, "agents") == [won["resp"].json()["token"]]
+        assert made.status_code == 201, made.text
+        [busy] = waited
+        assert (busy.status_code, busy.json()["code"]) == (503, "credentials_busy"), busy.text
+        assert "Retry-After" in busy.headers
+        assert _stored_tokens(app, "agents") == [made.json()["token"]]
 
     def test_a_create_that_loses_leaves_the_winner_s_token(
         self, client, app, admin_headers, orgs, replica_b, monkeypatch
@@ -2739,7 +2817,7 @@ class TestTwoReplicasWritingOneCredential:
         def b_creates_it() -> None:
             won["resp"] = _create(replica_b, admin_headers, listeners=["http"])
 
-        _first_write_lands_before(monkeypatch, app, "put", b_creates_it)
+        _first_write_lands_before_a_create(monkeypatch, b_creates_it)
 
         lost = _create(client, admin_headers, listeners=["http"])
 
@@ -3253,7 +3331,7 @@ class TestAWriteUnderAFailingBackend:
         assert "bearer secrets" in resp.json()["apps_sync_error"]
         assert "could not be brought into step" in resp.json()["apps_sync_error"]
 
-    def test_a_failed_create_that_closes_a_listener_tells_the_receiver(
+    def test_a_failed_create_that_leaves_a_listener_closed_tells_the_receiver(
         self, client, app, admin_headers, orgs, tmp_path, monkeypatch
     ):
         gc = _wire(app, tmp_path)
@@ -3262,6 +3340,8 @@ class TestAWriteUnderAFailingBackend:
         appconfig.render_and_report(gc, app.state.settings)
         failure = SecretsError("the secrets backend refused the write")
         monkeypatch.setattr(credentials_api, "sync_bearer_tokens", _raising(failure))
+        listeners = app.state.org_registry.token_listeners
+        monkeypatch.setattr(listeners, "release", _raising(OSError("full")))
 
         resp = _create(client, admin_headers, listeners=["grpc"])
 
@@ -3531,8 +3611,12 @@ def _rewrite_north(credentials: IngestCredentialRegistry) -> None:
     credentials.put(held.model_copy(update={"relay": scope}))
 
 
-def _lock_out(credentials: IngestCredentialRegistry) -> None:
-    raise CredentialLockError("another engine is writing")
+def _keep_north(credentials: IngestCredentialRegistry) -> None:
+    """Store north as a rotate that keeps its old token does."""
+    held = present(credentials.get("north"))
+    credentials.put(
+        held.model_copy(update={"token_id": "0" * 32, "previous_token_id": held.token_id})
+    )
 
 
 class TestAPutBackThatFails:
@@ -3543,8 +3627,9 @@ class TestAPutBackThatFails:
         [
             (_forward_to_north, "another site forwards to it"),
             (_rewrite_north, "another write changed it"),
+            (_keep_north, "another write changed it"),
         ],
-        ids=["forwarded-to", "changed"],
+        ids=["forwarded-to", "changed", "rotated"],
     )
     def test_a_site_another_write_uses_stays_and_is_reported(
         self, client, app, admin_headers, sources, monkeypatch, beside, why
@@ -3560,25 +3645,8 @@ class TestAPutBackThatFails:
         assert f"'north' stays, because {why}" in detail
         assert "No credential was created" not in detail
         assert "south" not in detail
-        assert _record(app, "north") is not None
-        assert [line for line in lines if "not put back" in line]
-
-    def test_a_put_back_run_later_ends_where_a_site_now_forwards_to_it(
-        self, client, app, admin_headers, sources, monkeypatch
-    ):
-        registry = app.state.org_registry
-        monkeypatch.setattr(registry, "on_left", None)
-        _bearer_secrets_refuse(monkeypatch, app)
-        _lands_before_the_put_back(monkeypatch, app, _lock_out)
-        resp = _site(client, admin_headers, writes=_writes(acme=["dns"]))
-        assert resp.status_code == 503, resp.text
-        _forward_to_north(registry.ingest_credentials)
-
-        with _logged() as lines:
-            registry.finish_left()
-
-        assert not registry.has_left
-        assert _record(app, "north") is not None
+        made = ingest_tokens.live_mints(present(_record(app, "north")))[-1]
+        assert _secret(app, credential_secret_path(made)) is not None
         assert [line for line in lines if "not put back" in line]
 
     def test_a_create_keeps_the_token_its_record_names(
@@ -3594,24 +3662,6 @@ class TestAPutBackThatFails:
         assert named is not None
         assert _secret(app, credential_secret_path(named)) is not None
         assert len(_stored_tokens(app, "agents")) == 1
-
-    def test_a_create_keeps_the_token_a_rotate_beside_it_left_working(
-        self, client, app, admin_headers, sources, replica_b, monkeypatch
-    ):
-        _bearer_secrets_refuse(monkeypatch, app)
-        kept = []
-        _lands_before_the_put_back(
-            monkeypatch, app, lambda _: kept.append(_keep(replica_b, admin_headers).status_code)
-        )
-
-        resp = _site(client, admin_headers, writes=_writes(acme=["dns"]))
-
-        assert (resp.status_code, kept) == (503, [200]), resp.text
-        both = ingest_tokens.live_mints(present(_record(app, "north")))
-        assert [_secret(app, credential_secret_path(each)) is None for each in both] == [
-            False,
-            False,
-        ]
 
     def test_a_record_that_cannot_be_read_keeps_the_token_and_logs_its_path(
         self, client, app, admin_headers, orgs, monkeypatch
@@ -4071,6 +4121,25 @@ class TestARelayCredential:
 
         assert resp.is_success, resp.text
 
+    def test_a_site_is_edited_while_the_file_of_one_it_forwards_to_does_not_load(
+        self, client, app, admin_headers, sources
+    ):
+        assert _site(client, admin_headers, "south", writes=_writes(acme=["dns"])).is_success
+        north = _site(client, admin_headers, forwards=["south"])
+        assert north.status_code == 201, north.text
+        for path in app.state.org_registry.ingest_credentials._dir.glob("*south*"):
+            path.write_text("a: [", encoding="utf-8")
+
+        resp = _site(
+            client,
+            admin_headers,
+            etag=north.headers["ETag"],
+            forwards=["south"],
+            writes=_writes(acme=["dns"]),
+        )
+
+        assert resp.is_success, resp.text
+
     def test_an_operator_makes_reads_changes_and_deletes_one(
         self, client, app, admin_headers, sources, tmp_path
     ):
@@ -4405,11 +4474,8 @@ class TestARelayCredential:
         kept = _delete(client, admin_headers, "far", far.headers["ETag"])
         assert (kept.status_code, kept.json()["code"]) == (409, "site_forwarded"), kept.text
 
-        _first_write_lands_before(
-            monkeypatch,
-            app,
-            "put",
-            lambda: replica_b.delete("/api/v1/orgs/gamma", headers=admin_headers),
+        _first_write_lands_before_a_create(
+            monkeypatch, lambda: replica_b.delete("/api/v1/orgs/gamma", headers=admin_headers)
         )
         gone = _site(client, admin_headers, "late", writes=_writes(gamma=["dns"]))
         assert (gone.status_code, gone.json()["code"]) == (409, "conflict"), gone.text
@@ -4466,7 +4532,7 @@ class TestARelayCredential:
             made = _site(replica_b, admin_headers, writes=_writes(acme=["dns"]))
             assert made.status_code == 201, made.text
 
-        _first_write_lands_before(monkeypatch, app, "put", a_site_takes_the_id)
+        _first_write_lands_before_a_create(monkeypatch, a_site_takes_the_id)
         lost = client.put(
             f"{BASE}/north", json={"listeners": ["http"]}, headers={**headers, **CREATE}
         )
@@ -4570,9 +4636,12 @@ class TestASourceASiteWrites:
             lambda gc, doc: gc.put_many(
                 [("sources", "dns", {**doc, "source": "dns2"})], "test", "test: rename"
             ),
+            lambda gc, doc: gc.put(
+                "sources", "dns", {k: v for k, v in doc.items() if k != "source"}, "test"
+            ),
             lambda gc, _doc: gc.delete("sources", "dns", "test"),
         ],
-        ids=["put", "set-key", "put-many", "delete"],
+        ids=["put", "set-key", "put-many", "no-name", "delete"],
     )
     @pytest.mark.parametrize("kept_in", ["gitcrud"], indirect=True)
     def test_the_deploy_repo_refuses_each_of_its_writers(self, app, written, write):
@@ -4825,6 +4894,7 @@ class TestASourceASiteWrites:
         assert (resp.status_code, resp.json()["code"]) == (422, "invalid_binding"), resp.text
         assert [e["field"] for e in resp.json()["errors"]] == ["relay.writes.0.sources.0"]
         assert _stored_tokens(app, "north") == []
+        assert app.state.org_registry.token_listeners.get() == frozenset()
 
     @pytest.mark.parametrize("query", ["", "?dry_run=true"], ids=["real", "dry-run"])
     def test_your_org_can_t_be_renamed_from_under_a_site(
@@ -4896,6 +4966,20 @@ class TestASourceASiteWrites:
         assert _site(client, admin_headers, writes=_writes(acme=["main"])).status_code == 201
 
         with pytest.raises(SourceBoundError):
+            registry.delete_source("main", created_by="engine", core_reconcile=True)
+
+        assert registry.source_exists("main")
+
+    def test_a_credential_file_that_does_not_load_holds_its_site_s_source(
+        self, client, app, admin_headers, api_settings, kept_in, sources
+    ):
+        registry = get_source_registry()
+        seed_core_sources(registry=registry, settings=api_settings)
+        assert _site(client, admin_headers, writes=_writes(acme=["main"])).status_code == 201
+        torn = app.state.org_registry.ingest_credentials._dir / "north.yaml"
+        torn.write_text("a: [", encoding="utf-8")
+
+        with pytest.raises(UnreadableResourceError, match="north"):
             registry.delete_source("main", created_by="engine", core_reconcile=True)
 
         assert registry.source_exists("main")
@@ -5320,9 +5404,8 @@ class TestASettingThatCouldLoseASitesRecords:
         self._held(resp)
         assert _record(app, "north") is None
         assert _stored_tokens(app, "north") == []
-        detail = resp.json()["detail"]
-        opening = "POST /api/v1/ingest/listeners/http/open"
-        assert ("No credential was created" in detail and opening in detail) is closes
+        assert app.state.org_registry.token_listeners.get() == (set() if closes else {"http"})
+        assert "stays closed" not in resp.json()["detail"]
 
     def test_the_first_binding_waits_until_the_overlay_is_mended(
         self, client, app, admin_headers, acme_admin, sources, tmp_path, receiver

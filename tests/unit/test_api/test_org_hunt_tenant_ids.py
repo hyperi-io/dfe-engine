@@ -24,7 +24,8 @@ from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.log import read_log
 from dfe_engine.gitops.repo import GitopsRepo
-from dfe_engine.hunts.deploy_repo import DeployRepoStore
+from dfe_engine.hunts.alert_hunt_link import add_destination_to_hunt
+from dfe_engine.hunts.deploy_repo import DeployRepoStore, EditedMeanwhileError
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.spec_loader import load_specs
 from dfe_engine.yaml_utils import yaml_load
@@ -494,3 +495,85 @@ def test_an_update_that_meets_a_delete_leaves_its_hunts_no_tenant_ids(
 
     assert resp.status_code == (409 if removed else 200), resp.text
     assert _stored(api_settings, "windows_hunt")["customer_tenant_ids"] == {"globex": ["globex"]}
+
+
+@pytest.mark.parametrize("change", ["create", "update", "delete"])
+def test_a_change_that_fails_after_its_hunt_write_leaves_the_hunts_as_the_org_is(
+    client, admin_headers, api_settings, app, orgs, monkeypatch, change
+):
+    _create_hunt(client, admin_headers, "windows_hunt", ["acme", "globex"])
+    if change == "create":
+        assert client.delete(f"{ORGS}/acme", headers=admin_headers).status_code == 204
+    before = _stored(api_settings, "windows_hunt")["customer_tenant_ids"]
+
+    def full_disk(*_args, **_kwargs):
+        raise OSError(28, "No space left on device")
+
+    target = {"create": "create", "update": "update", "delete": "delete"}[change]
+    monkeypatch.setattr(app.state.org_registry, target, full_disk)
+    if change == "create":
+        resp = client.post(
+            ORGS, json={"name": "acme", "org_ids": ["acme-9"]}, headers=admin_headers
+        )
+    elif change == "update":
+        resp = client.put(f"{ORGS}/acme", json={"org_ids": ["acme-2"]}, headers=admin_headers)
+    else:
+        resp = client.delete(f"{ORGS}/acme", headers=admin_headers)
+
+    assert resp.status_code == 500, resp.text
+    assert _stored(api_settings, "windows_hunt")["customer_tenant_ids"] == before
+
+
+@pytest.mark.parametrize("backend", ["directory", "deploy"])
+def test_a_damaged_hunt_leaves_every_other_hunt_its_org_s_ids(
+    client, admin_headers, api_settings, orgs, request, backend
+):
+    if backend == "deploy":
+        _rebind(request.getfixturevalue("deploy_repo"), environment="development", mode="solo")
+    _create_hunt(client, admin_headers, "windows_hunt", ["acme"])
+    registry = _registries["hunt_configs"]
+    (registry.directory / "torn_hunt.yaml").write_text("customers: [acme\n")
+    if backend == "directory":
+        registry._require_store().refresh()
+
+    resp = client.put(f"{ORGS}/acme", json={"org_ids": ["acme-2"]}, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert registry.get("windows_hunt")["customer_tenant_ids"] == {"acme": ["acme-2"]}
+    rows = {row["name"]: row.get("error") for row in registry.list_hunts()}
+    assert rows["torn_hunt"]
+    assert not rows["windows_hunt"]
+
+
+def test_a_destination_a_review_would_link_counts_as_used(client, admin_headers, deploy_repo, orgs):
+    _rebind(deploy_repo, environment="development", mode="solo")
+    _create_hunt(client, admin_headers, "windows_hunt", ["globex"])
+    _rebind(deploy_repo, environment="production", mode="team", forge=_RecordingForge())
+    registry = _registries["hunt_configs"]
+    assert registry.configs_that_may_use("globex-oncall") == ([], [])
+
+    add_destination_to_hunt(registry, "windows_hunt", "globex-oncall", created_by="ana")
+
+    using, unread = registry.configs_that_may_use("globex-oncall")
+    assert [config["customers"] for config in using] == [["globex"]]
+    assert unread == []
+
+
+def test_a_link_never_writes_over_an_edit_made_since_it_read_the_hunt(
+    client, admin_headers, orgs, monkeypatch
+):
+    _create_hunt(client, admin_headers, "windows_hunt", ["acme"])
+    registry = _registries["hunt_configs"]
+    read = registry.read
+
+    def edited_after(name):
+        found = read(name)
+        registry.save(name, registry.get(name) | {"cron": "7 * * * *"})
+        return found
+
+    monkeypatch.setattr(registry, "read", edited_after)
+
+    with pytest.raises(EditedMeanwhileError):
+        add_destination_to_hunt(registry, "windows_hunt", "oncall", created_by="ana")
+
+    assert registry.get("windows_hunt")["cron"] == "7 * * * *"

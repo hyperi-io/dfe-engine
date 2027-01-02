@@ -1032,8 +1032,8 @@ class KafkaSettings(BaseModel):
         ge=-1,
         description=(
             "``retention.ms`` for topics DFE creates and converges. Unset leaves the "
-            "broker default in place, which is what an untouched deployment already "
-            "has; -1 is Kafka's infinite retention."
+            "broker default in place, except on ``main_land``, which takes the "
+            "manifest's one day. -1 is Kafka's infinite retention."
         ),
     )
     topic_cleanup_policy: str = Field(
@@ -3088,6 +3088,7 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_HUNTS_CHECKPOINT_TIMESTAMP_FIELD": "hunts.checkpoint_timestamp_field",
             "DFE_ENGINE_HUNTS_ALERT_DESTINATIONS_DIR": "hunts.alert_destinations_dir",
             "DFE_ENGINE_HUNTS_ALERT_DESTINATIONS_SECRET": "hunts.alert_destinations_secret",
+            "DFE_ENGINE_FEEDS_HUNT_CRON": "feeds.hunt_cron",
             "DFE_ENGINE_ARTIFACTORY_URL": "artifactory.url",
             "DFE_ENGINE_ARTIFACTORY_USERNAME": "artifactory.username",
             "DFE_ENGINE_ARTIFACTORY_PASSWORD": "artifactory.password",
@@ -3223,6 +3224,17 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_SYNTHETIC_DATA_AUTOSTART_SEED": "synthetic_data.autostart_seed",
             "DFE_ENGINE_SYNTHETIC_DATA_MAX_CONCURRENT_STREAMS": "synthetic_data.max_concurrent_streams",
             "DFE_ENGINE_KEDA_SHIM_PORT": "keda_shim.port",
+            "DFE_ENGINE_FEEDS_LARGE_REMOVAL_RULES": "feeds.large_removal_rules",
+            "DFE_ENGINE_FEEDS_MAX_BYTES": "feeds.max_bytes",
+            "DFE_ENGINE_FEEDS_MAX_FILES": "feeds.max_files",
+            "DFE_ENGINE_FEEDS_FETCH_SECONDS": "feeds.fetch_seconds",
+            "DFE_ENGINE_FEEDS_LEASE_SECONDS": "feeds.lease_seconds",
+            "DFE_ENGINE_FEEDS_TICK_SECONDS": "feeds.tick_seconds",
+            "DFE_ENGINE_FEEDS_RETRY_SECONDS": "feeds.retry_seconds",
+            "DFE_ENGINE_FEEDS_PASS_SECONDS": "feeds.pass_seconds",
+            "DFE_ENGINE_FEEDS_READ_WAIT_SECONDS": "feeds.read_wait_seconds",
+            "DFE_ENGINE_FEEDS_TRIAL_MEMORY_BYTES": "feeds.trial_memory_bytes",
+            "DFE_ENGINE_FEEDS_TRIAL_SECONDS": "feeds.trial_seconds",
             "DFE_ENGINE_REPOSITORY_MAX_PREFS_BYTES": "repository.max_prefs_bytes",
             "DFE_ENGINE_REPOSITORY_MAX_OBJECT_BYTES": "repository.max_object_bytes",
             "DFE_ENGINE_AUTH_API_KEY_DEFAULT_TTL_DAYS": "auth.api_key_default_ttl_days",
@@ -3266,6 +3278,8 @@ _ENV_FIELDS: tuple[tuple[Callable[[str], Any], dict[str, str]], ...] = (
             "DFE_ENGINE_DETECTION_GUARD_BLOCK_MATCH_RATIO": "hunts.detection_guard.block_match_ratio",
             "DFE_ENGINE_SAMPLER_MAX_MEMORY_GB": "sampler.max_memory_gb",
             "DFE_ENGINE_SAMPLER_WAIT_SECONDS": "sampler.wait_seconds",
+            "DFE_ENGINE_FEEDS_LARGE_REMOVAL_SHARE": "feeds.large_removal_share",
+            "DFE_ENGINE_FEEDS_COUNT_WAIT_SECONDS": "feeds.count_wait_seconds",
             "DFE_ENGINE_SYNTHETIC_DATA_MAX_RATE_EPS": "synthetic_data.max_rate_eps",
             "DFE_ENGINE_SYNTHETIC_DATA_MAX_STREAM_SECONDS": "synthetic_data.max_stream_seconds",
             "DFE_ENGINE_SYNTHETIC_DATA_DEFAULT_RATE_EPS": "synthetic_data.default_rate_eps",

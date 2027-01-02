@@ -249,3 +249,12 @@ class TestARefusedHuntSaysSo:
 
         assert failure_reason(refused) == "unknown_customers"
         assert "(ghost)" in str(refused)
+
+
+def test_a_rule_whose_org_list_holds_more_than_names_is_refused():
+    from dfe_engine.hunts.customers import orgs_of
+
+    hunt = {"customers": ["123"], "org_lists": {"a": [123]}}
+
+    with pytest.raises(ValueError, match="holds a value that isn't text"):
+        orgs_of(hunt, {"rule_name": "r", "orgs": "a"})

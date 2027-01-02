@@ -122,9 +122,11 @@ def test_the_xdr_update_from_1_1_0_puts_compliance_ahead_of_a_windows_source(
     shipped.copy(folder)
     for added in [*folder.rglob("*compliance*")]:
         added.unlink()
-    needs = yaml_load(folder / "pack.yaml")["needs"]
+    shown = yaml_load(folder / "pack.yaml")
+    needs, covers = shown["needs"], shown["covers"]
     needs["apps"] = [app for app in needs["apps"] if app["source"] != "compliance"]
-    edit(folder / "pack.yaml", version="1.1.0", needs=needs)
+    covers.pop("compliance")
+    edit(folder / "pack.yaml", version="1.1.0", needs=needs, covers=covers)
     bench.install("xdr")
     older = ["source.windows-forwarded", "source.linux", "source.macos", "source.windows"]
     _store_order(bench, *older)
@@ -200,12 +202,46 @@ def test_which_match_takes_a_dataset(match: dict[str, Any], dataset: str, taken:
     assert takes(SourceMatch.model_validate(match), dataset) is taken
 
 
+# What hyperi-agent calls logs the catalogue has under another name.
+_AGENT_DATASETS = (
+    "hyperi.compliance",
+    "linux.auditd",
+    "linux.sysmon",
+    "windows.hyperi_compliance",
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "dataset"),
+    [
+        ("compliance", "hyperi.compliance"),
+        ("compliance", "windows.hyperi_compliance"),
+        ("linux", "linux.auditd"),
+        ("linux", "linux.sysmon"),
+    ],
+)
+def test_the_xdr_plan_names_an_overlap_on_an_agents_dataset(
+    bench: Bench, name: str, dataset: str
+) -> None:
+    (shipped_packs_directory() / "xdr").copy(bench.packs / "xdr")
+
+    def named() -> list[str]:
+        planned = bench.ok(bench.act("xdr", "plan", {"orgs": ["org_a"]}))
+        return [line for line in planned["warnings"] if "both match" in line]
+
+    assert named() == []
+    _operators_source(bench, "mine", dataset, deployed=True)
+
+    line = f"sources/{name} and sources/mine both match {dataset}: the one first"
+    assert any(warning.startswith(line) for warning in named())
+
+
 def _unknown_datasets(folder: Path) -> list[str]:
     """Each dataset a pack says it covers that dfe-schemas' catalogue has none of."""
     known = [
         SourceMatch(field="event.dataset", operator="equals", value=entry.dataset)
         for entry in source_catalogue().entries.values()
-    ]
+    ] + [SourceMatch(field="event.dataset", value=dataset) for dataset in _AGENT_DATASETS]
     return [
         dataset
         for datasets in load_pack(folder).manifest.covers.values()

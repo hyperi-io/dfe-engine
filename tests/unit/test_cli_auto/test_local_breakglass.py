@@ -466,6 +466,42 @@ def test_revert_refuses_an_object_that_is_not_a_commit(repo: Path):
     assert isinstance(rev.exception, SystemExit)
 
 
+def test_revert_shows_the_later_changes_it_takes_out(repo: Path):
+    _break_glass_set(repo, "0")
+    with Repo(str(repo)) as r:
+        older = r.head().decode()
+    later = ["set", "helmvars", "receiver-default", "other", "later-value"]
+    assert _run(repo, [*later, "--reason", "r", "--yes", "--no-push"]).exit_code == 0
+
+    reverted = _run(repo, ["revert", older, "--reason", "r", "--yes", "--no-push"])
+
+    assert reverted.exit_code == 0, reverted.output
+    assert "-other: later-value" in reverted.output
+
+
+def test_a_write_refuses_a_clone_with_other_changes_staged(repo: Path):
+    (repo / "values" / "other.yaml").write_text("x: 1\n")
+    porcelain.add(str(repo), paths=[str(repo / "values" / "other.yaml")])
+
+    args = ["set", "helmvars", "receiver-default", "other", "x", "--reason", "r", "--yes"]
+    result = _run(repo, [*args, "--no-push"])
+
+    assert result.exit_code == 1
+    assert "values/other.yaml" in result.output
+    assert _head_message(repo).startswith("seed:")
+
+
+def test_the_remote_is_shown_without_its_credentials(repo: Path, monkeypatch):
+    monkeypatch.setenv("DFE_ENGINE_GITOPS_REPO_URL", "https://bot:hunter2@127.0.0.1:1/x.git")
+    reset_settings()
+    args = ["set", "helmvars", "receiver-default", "other", "x", "--reason", "r", "--yes"]
+    result = _run(repo, [*args, "--no-push"])
+
+    assert result.exit_code == 0, result.output
+    assert "127.0.0.1:1/x.git" in result.output
+    assert "hunter2" not in result.output
+
+
 def test_rm_deletes_resource(repo: Path):
     result = _run(
         repo,
@@ -897,3 +933,16 @@ def test_set_judges_the_shared_fetcher_with_the_orgs_where_it_can_read_them(
     assert (result.exit_code == 0) is taken, result.output
     if not taken:
         assert "cannot share the one dfe-fetcher" in f"{result.output}{result.exception}"
+
+
+def test_orgs_the_operator_may_only_read_stop_no_command(repo: Path, compose: Path):
+    orgs = compose / "orgs"
+    orgs.mkdir(parents=True)
+    orgs.chmod(0o500)
+    try:
+        result = _run(repo, ["ls", "helmvars"])
+    finally:
+        orgs.chmod(0o700)
+
+    assert result.exit_code == 0, f"{result.output}{result.exception}"
+    assert "receiver-default" in result.output

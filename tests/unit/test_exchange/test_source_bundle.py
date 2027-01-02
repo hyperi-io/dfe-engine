@@ -14,6 +14,8 @@ pre-supplied schema dfe-schemas ships, as a fresh deployment does.
 
 from typing import Any
 
+import pytest
+
 from tests.support.core_sources import LANDING_DEFINITION
 from tests.unit.test_exchange.conftest import CORE_SCHEMA, CUSTOM_SCHEMA
 
@@ -159,6 +161,24 @@ class TestRoundTripIntoACleanDeployment:
         assert first.status_code == 201
         assert again.status_code == 409
         assert again.json()["code"] == "conflict"
+
+    @pytest.mark.parametrize("path", ["/meta//cisco_ios", "", "../cisco_ios"])
+    def test_a_schema_path_that_names_no_new_schema_refuses_the_whole_bundle(
+        self, deployment, path
+    ):
+        bundle = _export_from_alpha(deployment)
+        custom = next(
+            doc for doc in bundle["schema"]["definitions"] if doc["resource_type"] == "custom"
+        )
+        bundle["schema"]["definitions"].append({**custom, "path": path})
+
+        client, headers = deployment("beta", schemas={"meta/core_tpl": CORE_SCHEMA})
+        with client:
+            imported = client.post("/api/v1/sources/import", json=bundle, headers=headers)
+            schemas = client.get("/api/v1/schemas?page_size=1000", headers=headers)
+
+        assert imported.status_code == 422, imported.text
+        assert "meta/cisco_ios" not in {entry["name"] for entry in schemas.json()["items"]}
 
     def test_a_missing_core_schema_refuses_the_whole_bundle(self, deployment):
         bundle = _export_from_alpha(deployment)

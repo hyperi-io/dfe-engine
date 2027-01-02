@@ -81,7 +81,7 @@ interface FieldError {
 | 413 | `payload_too_large` | Request body over the size limit |
 | 422 | `validation_error` | Request body validation failed |
 | 500 | `internal_error` | Unexpected server error |
-| 503 | `change_unconfirmed` | The git server didn't confirm a write, so it may have landed. There is no `Retry-After`: read the resource before sending it again |
+| 503 | `change_unconfirmed` | The git server didn't confirm a write, so it may have landed. There is no `Retry-After`: read the resource before sending it again. Opening or closing a listener is safe to repeat, so that answers `service_unavailable` with one |
 | 503 | `credentials_busy` | Another change to the ingest credentials, the API keys or the organisations is still running. The message names which. Retry after `Retry-After` seconds |
 | 503 | `feeds_loading` | `/rule-decisions` while the rules load after a restart. Retry after `Retry-After` seconds |
 | 503 | `not_configured` | Required backend not available |
@@ -316,8 +316,9 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - A create with no dfe-receiver in the deploy repo answers `201`, and `apps_sync_error` says no receiver has the credential yet. One deployed later gets it on the engine's next sync (`gitops.converge_interval_seconds`).
 - A stored update answers `200`, and `apps_sync_error` says when the receiver's bearer secrets were not rewritten.
 - An org update that changes `org_ids` or `enabled` answers `restart_required` and `apps_sync_error` as a credential write does.
+- A refused create or edit opens again each listener it closed. Where it can't, its answer names the listeners still closed.
 - A listener stays closed after its last credential goes. A delete answers `closed_listeners`, and `dry_run` returns them without deleting. On `http` the engine's own synthetic-data token still gets in.
-- A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. The `detail` says what to do, and `Retry-After` is sent only where a retry can work. A rotate, or an edit that keeps its listeners, never needs the list.
+- A credential delete, an edit that drops a listener, and an org disable or delete answer `503 service_unavailable` when the closed list can't be stored in the deploy repo. The `detail` says what to do, and `Retry-After` is sent only where a retry can work. A rotate never needs the list.
 - An org disable or delete stopped after its first check says what had already changed. Send it again once the cause in the `detail` is cleared.
 - An org delete that can't finish removing what is bound to the org, such as its groups or its place in a pack, answers `500` and says the org is gone. A create under that name removes them first, and answers `503` when it cannot.
 - An org delete where a file of those groups, or an API key, account, sign-in provider or pack record file, does not load answers `503` and changes nothing.
@@ -327,7 +328,6 @@ There is no progress stream: poll the operation, and read `metadata` for progres
 - `receiver_in_step` is true only where the receiver's config holds the auth block the listener should have, in the deploy repo as this engine last had it and in the file a Compose stack renders. A dry run answers null.
 - `credentials` names those in orgs the caller reads, so it can be shorter than `credential_count`.
 - On a deployment that renders the app config itself, `GET /ingest/listeners` sets `restart_required` on a listener whose change the receiver takes only at a restart. It clears once the receiver's telemetry reports a start after the change. With no telemetry it stays set.
-- A create that fails after closing a listener leaves it closed, and its error names the `open` call.
 - A listener is every org's, so an operator closes it before an org's admin adds a credential to it. Below system scope, an apply that lists an open listener answers `409 listener_open` and changes nothing.
 - A caller holding `org:ingest_credentials:write` at system scope also closes a listener by applying a credential that lists it.
 - `close` and `open` need `org:ingest_credentials:write` at system scope and a re-auth grant of kind `setting`, target `ingest_listeners`. `open` answers `409 listener_in_use` while a credential lists the listener, and `409 ingest_credentials_unreadable` while a credential file can't be read, naming the file only to a caller who reads every org.

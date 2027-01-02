@@ -22,7 +22,7 @@ import secrets
 
 import pytest
 
-from dfe_engine.auth.accounts import Account, AccountStore
+from dfe_engine.auth.accounts import Account, AccountStore, LinkedIdentity
 from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
 from dfe_engine.auth.breakglass import GROUP as RECOVERY_GROUP
 from dfe_engine.auth.breakglass import USERNAME as BREAKGLASS
@@ -565,10 +565,98 @@ class TestScimUsers:
 
         resp = client.request(method, f"{BASE}/Users/leaver", json=body, headers=admin_headers)
 
-        assert resp.status_code == 500, resp.text
-        assert store.get("leaver").enabled is False
+        assert (resp.status_code, resp.json()["active"]) == (200, False), resp.text
+        after = store.get("leaver")
+        assert (after.enabled, after.email, after.email_verified) == (False, "n@x.com", True)
         (event,) = [e for e in audit_events if e["event"] == "auth.account.updated"]
-        assert event["details"] == {"via": "scim", "fields": ["enabled"], "enabled": False}
+        changed = {"via": "scim", "fields": ["enabled", "email"], "enabled": False}
+        if method == "PUT":
+            changed["fields"] = ["enabled", "email", "external_id"]
+        assert event["details"] == changed
+
+    @pytest.mark.parametrize("content", ["{not: [yaml", "enabled: maybe\n"])
+    def test_a_damaged_account_file_holds_up_only_its_own_name(
+        self, app, client, admin_headers, content
+    ):
+        store = app.state.account_store
+        before = self._mailed(app)
+        (store._dir / "broken.yaml").write_text(content)
+
+        def send(method: str, path: str, **fields: object):
+            body = {"schemas": [USER_SCHEMA], **fields}
+            return client.request(method, f"{BASE}/{path}", json=body, headers=admin_headers)
+
+        made = send("POST", "Users", userName="joiner")
+        assert made.status_code == 201, made.text
+        listed = client.get(f"{BASE}/Users", headers=admin_headers)
+        assert {"joiner", "leaver"} <= {user["id"] for user in listed.json()["Resources"]}
+
+        files = sorted(store._dir.rglob("*.yaml"))
+        assert send("POST", "Users", userName="Broken").is_error
+        assert send("PUT", "Users/leaver", userName="broken", active=True).is_error
+        assert sorted(store._dir.rglob("*.yaml")) == files
+        assert store.get("leaver") == before
+
+        off = send("PUT", "Users/leaver", userName="broken", active=False)
+        assert (off.status_code, off.json()["active"]) == (200, False), off.text
+        after = store.get("leaver")
+        assert (after.enabled, after.scim_user_name) == (False, before.scim_user_name)
+
+    def test_an_address_a_damaged_account_still_shows_is_not_vouched_for(
+        self, app, client, admin_headers
+    ):
+        store = app.state.account_store
+        (store._dir / "broken.yaml").write_text("email: W@example.com\nenabled: maybe\n")
+        emails = [{"type": "work", "value": "w@example.com"}]
+        body = {"schemas": [USER_SCHEMA], "userName": "joiner", "emails": emails}
+
+        resp = client.post(f"{BASE}/Users", json=body, headers=admin_headers)
+
+        assert resp.status_code == 201, resp.text
+        joiner = store.get("joiner")
+        assert (joiner.email, joiner.email_verified) == ("w@example.com", False)
+
+    def test_a_delete_answers_204_beside_a_damaged_link_record(
+        self, app, client, admin_headers, audit_events
+    ):
+        store = app.state.account_store
+        self._mailed(app)
+        link = LinkedIdentity(key="s-1", provider="idp", subject="s-1")
+        store.change_identities("leaver", lambda _account: [link])
+        (store._dir / "links").mkdir(exist_ok=True)
+        (store._dir / "links" / "s-1.yaml").write_text("{not: [yaml")
+
+        resp = client.delete(f"{BASE}/Users/leaver", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        assert store.get("leaver") is None
+        assert [e for e in audit_events if e["event"] == "auth.account.deleted"]
+
+    @pytest.mark.parametrize("method", ["PUT", "PATCH"])
+    def test_a_member_whose_account_takes_no_write_comes_out_of_a_group(
+        self, app, client, admin_headers, method, monkeypatch
+    ):
+        store, groups = app.state.account_store, app.state.group_store
+        for name in ("gone", "zed"):
+            store.create(name, "p" * 14, groups=["team"])
+        groups.create("team", [], members=["gone", "zed"])
+        update = store.update
+
+        def full_disk_for_gone(username: str, **fields: object) -> Account:
+            if username == "gone":
+                raise OSError(28, "No space left on device")
+            return update(username, **fields)
+
+        monkeypatch.setattr(store, "update", full_disk_for_gone)
+        body = {"schemas": [GROUP_SCHEMA], "displayName": "team", "members": []}
+        if method == "PATCH":
+            body = {"schemas": [PATCH_SCHEMA], "Operations": [{"op": "remove", "path": "members"}]}
+
+        resp = client.request(method, f"{BASE}/Groups/team", json=body, headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert groups.get("team").members == []
+        assert store.get("zed").groups == []
 
     @pytest.mark.parametrize("method", ["PUT", "PATCH"])
     def test_a_taken_user_name_is_refused_but_never_stops_a_disable(
@@ -1224,8 +1312,11 @@ class TestScimGroups:
             },
             headers=admin_headers,
         )
+        keys = app.state.api_key_store
+        keys.create(name="both", groups=["del-grp", "dfe-admins"])
         resp = client.delete(f"{BASE}/Groups/del-grp", headers=admin_headers)
         assert resp.status_code == 204
+        assert {key.name: key.groups for key in keys.list()}["both"] == ["dfe-admins"]
         assert app.state.group_store.get("del-grp") is None
         assert "del-grp" not in app.state.account_store.get("dg-1").groups
 
@@ -1458,6 +1549,32 @@ class TestScimBreakglassDoesNotHoldTheAdminFloor:
 
 
 class TestScimProtectedNamesStillWork:
+    @pytest.mark.parametrize("sent", ["put", "put-emails", "patch"])
+    @pytest.mark.parametrize("email", ["admin@dfe.local", "admin@example.com"])
+    def test_a_recovery_account_keeps_its_email(
+        self, recovery_accounts, client, admin_headers, sent, email
+    ):
+        store = recovery_accounts.state.account_store
+        before = store.update(BREAKGLASS, email=email)
+        emails = [{"type": "work", "value": email}]
+        body: dict = {"schemas": [USER_SCHEMA], "userName": BREAKGLASS, "active": True}
+        if sent == "put-emails":
+            body["emails"] = emails
+        if sent == "patch":
+            operation = {"op": "replace", "path": "emails", "value": emails}
+            body = {"schemas": [PATCH_SCHEMA], "Operations": [operation]}
+
+        resp = client.request(
+            sent.partition("-")[0].upper(),
+            f"{BASE}/Users/{BREAKGLASS}",
+            json=body,
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        after = store.get(BREAKGLASS)
+        assert (after.email, after.email_verified) == (email, before.email_verified)
+
     def test_a_protected_account_keeps_its_contact_fields_editable(
         self, recovery_accounts, client, admin_headers
     ):

@@ -14,9 +14,11 @@ import hashlib
 
 import pytest
 
+from dfe_engine.appmgmt import library
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
+from tests.support.deploy_remote import write_meanwhile
 
 VRL = "dfe-transform-vrl"
 LIB = "/api/v1/library"
@@ -673,6 +675,62 @@ class TestGovernedWrite:
         allowed = client.delete(f"{LIB}/parse-syslog/tags/stable", headers=admin_headers)
         assert allowed.status_code == 200, allowed.text
 
+    def test_deleting_a_protected_artefact_is_refused_without_the_override(
+        self, client, app, api_settings, admin_headers, tmp_path
+    ):
+        from tests.unit.test_api.test_governed_ops import _scoped_headers
+
+        gc = _wire(app, tmp_path)
+        _create(client, admin_headers)
+        client.post(
+            "/api/v1/governance/admin/policies",
+            json={"name": "lock", "protected": ["library:*:state"]},
+            headers=admin_headers,
+        )
+        writer = _scoped_headers(
+            app,
+            api_settings,
+            username="libdel",
+            role="lib-deleter",
+            permissions=["library:read", "library:write"],
+        )
+
+        resp = client.delete(f"{LIB}/parse-syslog", headers=writer)
+
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == "protected_var"
+        assert gc.list("library") == ["parse-syslog"]
+        allowed = client.delete(f"{LIB}/parse-syslog", headers=admin_headers)
+        assert allowed.status_code == 200, allowed.text
+
+    @pytest.mark.parametrize(
+        ("folder", "manifest"),
+        [
+            pytest.param("torn", "state: [\n", id="not_yaml"),
+            pytest.param("torn", "labels: 7\n", id="labels_no_mapping"),
+            pytest.param("torn", "labels: {tier: 1}\n", id="label_not_text"),
+            pytest.param("torn", "tags: [a]\n", id="tags_a_list"),
+            pytest.param("torn", "versions: [1]\n", id="versions_a_list"),
+            pytest.param("torn", "current: 5\n", id="current_not_held"),
+            pytest.param("torn", "current: .inf\n", id="current_infinite"),
+            pytest.param("foo bar", "state: enabled\n", id="invalid_name"),
+        ],
+    )
+    def test_the_list_leaves_out_and_logs_a_manifest_that_cant_be_read(
+        self, client, app, admin_headers, audit_events, tmp_path, folder, manifest
+    ):
+        gc = _wire(app, tmp_path)
+        _create(client, admin_headers)
+        filename = next(gc.repo.path.glob("config/library/parse-syslog/*.yaml")).name
+        gc.repo.publish({f"config/library/{folder}/{filename}": manifest}, "a hand edit")
+
+        resp = client.get(LIB, headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert [item["name"] for item in resp.json()["items"]] == ["parse-syslog"]
+        left_out = [e["artefact"] for e in audit_events if e["event"] == "artefact left out"]
+        assert left_out == [folder]
+
     def test_a_stale_if_match_conflicts(self, client, app, admin_headers, tmp_path):
         gc = _wire(app, tmp_path)
         _create(client, admin_headers, content=V1)
@@ -685,3 +743,38 @@ class TestGovernedWrite:
         )
         assert resp.status_code == 409
         assert resp.json()["code"] == "conflict"
+
+    @pytest.mark.parametrize(
+        ("method", "path", "body", "versions"),
+        [
+            pytest.param("POST", "/versions", {"content": ". = 4\n"}, [1, 2, 3, 4], id="publish"),
+            pytest.param("POST", "/rollback", {"version": 1}, [1, 2, 3], id="rollback"),
+            pytest.param("PATCH", "", {"description": "new"}, [1, 2, 3], id="metadata"),
+            pytest.param("PUT", "/state", {"state": "deprecated"}, [1, 2, 3], id="state"),
+            pytest.param("PUT", "/tags/stable", {"version": 2}, [1, 2, 3], id="tag"),
+            pytest.param("DELETE", "/tags/old", None, [1, 2, 3], id="untag"),
+        ],
+    )
+    def test_a_version_published_meanwhile_is_kept(
+        self, client, app, admin_headers, tmp_path, monkeypatch, method, path, body, versions
+    ):
+        gc = _wire(app, tmp_path)
+        _create(client, admin_headers, content=V1)
+        _publish(client, admin_headers, content=V2)
+        url = f"{LIB}/parse-syslog"
+        client.put(f"{url}/tags/old", json={"version": 1}, headers=admin_headers)
+
+        def another_writer_publishes() -> None:
+            doc = gc.get("library", "parse-syslog")
+            _, _, plan = library.publish(doc, content=". = 3\n", actor="peer")
+            gc.put_bundle("library", "parse-syslog", doc, "peer", writes=dict(plan.writes))
+
+        write_meanwhile(monkeypatch, gc, "put_bundle", another_writer_publishes)
+
+        resp = client.request(method, url + path, json=body, headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["changed"] is True
+        assert client.get(url, headers=admin_headers).json()["versions"] == versions
+        third = client.get(f"{url}/versions/3", headers=admin_headers).json()
+        assert (third["content"], third["published_by"]) == (". = 3\n", "peer")

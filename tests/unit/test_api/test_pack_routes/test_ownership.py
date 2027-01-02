@@ -82,11 +82,12 @@ def test_an_edited_hunt_never_reads_an_org_the_install_dropped(
     assert bench.states(BAKERY)[COLD] == "edited"
 
 
-def test_an_edited_hunt_takes_the_org_an_update_adds(bench: Bench) -> None:
-    bench.install(BAKERY, orgs=["org_a"])
+@pytest.mark.parametrize(("first", "added"), [("org_a", "org_b"), ("org_b", "org_a")])
+def test_an_edited_hunt_takes_the_org_an_update_adds(bench: Bench, first: str, added: str) -> None:
+    bench.install(BAKERY, orgs=[first])
     _set(bench, "hunts", HUNT, enabled=False)
 
-    bench.ok(bench.act(BAKERY, "update", {"orgs": ["org_a", "org_b"]}))
+    bench.ok(bench.act(BAKERY, "update", {"orgs": [first, added]}))
 
     hunt = bench.crud.get("hunts", HUNT)
     assert (hunt["customers"], hunt["enabled"]) == (["org_a", "org_b"], False)
@@ -153,6 +154,18 @@ def test_an_edited_source_never_keeps_an_org_the_install_drops(
         assert named in answer.json()["detail"]
         assert bench.crud.head_revision() == before
     assert bench.crud.get("sources", "bgp-updates")["description"] == "Mine now"
+
+
+def test_an_update_that_drops_an_org_names_a_source_that_doesnt_load(bench: Bench) -> None:
+    bench.install(TELCO, orgs=["org_a", "org_b"], parameters=BGP)
+    _set(bench, "sources", "bgp-updates", state="no-such-state")
+    before = bench.crud.head_revision()
+
+    refused = bench.act(TELCO, "update", {"orgs": ["org_b"], "parameters": {"bgp_org": "org_b"}})
+
+    assert (refused.status_code, refused.json()["code"]) == (422, "pack_content_refused")
+    assert refused.json()["detail"].startswith("sources/bgp-updates: state")
+    assert bench.crud.head_revision() == before
 
 
 def test_an_edited_source_the_pack_drops_never_keeps_an_org_that_goes(bench: Bench) -> None:
@@ -569,6 +582,19 @@ def test_an_edit_the_pack_later_ships_is_the_packs_again(bench: Bench) -> None:
     bench.ok(bench.act(BAKERY, "update"))
 
     assert bench.states(BAKERY)[COLD] == "installed"
+
+
+def test_a_source_edit_the_pack_does_not_ship_is_never_the_packs(bench: Bench) -> None:
+    bench.install(BAKERY)
+    _set(bench, "sources", "deliveries", from_catalogue_item="bakery-import")
+    bench.ship(BAKERY, "1.1.0")
+
+    updated = bench.ok(bench.act(BAKERY, "update"))
+    removed = bench.ok(bench.act(BAKERY, "remove"))
+
+    assert actions(updated)["sources/deliveries"] == "keep"
+    assert actions(removed)["sources/deliveries"] == "release"
+    assert bench.crud.get("sources", "deliveries")["from_catalogue_item"] == "bakery-import"
 
 
 def test_an_edit_the_packs_own_form_cannot_follow_blocks_no_update(bench: Bench) -> None:

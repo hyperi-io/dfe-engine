@@ -23,7 +23,7 @@ import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from dfe_engine.yaml_utils import YAMLError, yaml_load_string
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_load_string
 
 from .catalogue import ConsumedFileSet
 
@@ -213,7 +213,7 @@ def _validate_vector_yaml(content: str) -> ValidationResult:
     """
     try:
         parsed = yaml_load_string(content)
-    except YAMLError as exc:
+    except STORED_YAML_ERRORS as exc:
         return ValidationResult(
             status=ValidationStatus.INVALID,
             backend="yaml",

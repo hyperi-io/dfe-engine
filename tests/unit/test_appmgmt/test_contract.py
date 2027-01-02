@@ -298,12 +298,19 @@ class TestFlattening:
         assert by_path["config.clickhouse.hosts"].type == "array"
         assert by_path["config.clickhouse.hosts"].default == ["localhost:8123"]
 
-    def test_a_leaf_default_beats_the_parent_object_default(self):
-        by_path = {f.path: f for f in contract.resolve_config(_contract("dfe-loader"), {}).fields}
-        # ClickHouseConfig sets protocol, and the $ref site repeats it in a whole
-        # object default. They agree here. The rule has to pick one regardless.
-        assert by_path["config.clickhouse.protocol"].default == "http"
-        assert by_path["config.batch_processing.max_chunk_size"].default == 10000
+    def test_a_section_default_beats_the_defaults_of_its_fields(self):
+        """An absent section takes its own default, and both reads of the config say so."""
+        receiver = _contract("dfe-receiver")
+        by_path = {f.path: f for f in contract.resolve_config(receiver, {}).fields}
+        assert by_path["config.health.report_only"].default == ["circuit_breaker"]
+        built = contract.config_defaults(receiver.schema)
+        assert built["health"] == {"report_only": ["circuit_breaker"]}
+        assert built["ingest_bindings"]["listeners"] == {}
+
+    def test_the_defaults_are_the_callers_own_copy(self):
+        loader = _contract("dfe-loader")
+        contract.config_defaults(loader.schema)["kafka"]["librdkafka_overrides"]["a"] = "1"
+        assert contract.config_defaults(loader.schema)["kafka"]["librdkafka_overrides"] == {}
 
     def test_a_rust_enum_is_offered_as_a_closed_set(self):
         # The apps spell an enum as a oneOf of consts, not as `enum`.
@@ -2737,6 +2744,9 @@ class TestANullTheAppRefusesIsFound:
         assert contract.refused_nulls(absent, "config.routing.default_db", None) == []
 
 
+_EXCEPTION = "config.server.tls.exception"
+
+
 class TestJudge:
     """A config block is judged as the app would load it, inside maps and lists too."""
 
@@ -2761,6 +2771,19 @@ class TestJudge:
             ),
             ("dfe-loader", {"routing": {"default_db": None}}, ["config.routing.default_db"]),
             ("dfe-loader", {"buffer": {"flush_rows": "lots"}}, ["config.buffer.flush_rows"]),
+            (
+                "dfe-fetcher",
+                {"extractors": {"vector": {"instances": [{"name": "a", "mode": "sidcar"}]}}},
+                ["config.extractors.vector.instances[0].mode"],
+            ),
+            *(
+                ("dfe-receiver", {"server": {"tls": {"exception": held}}}, [f"{_EXCEPTION}{key}"])
+                for held, key in (
+                    ("bogus", ""),
+                    ({"typo": "x"}, ".typo"),
+                    ({"name": None}, ".name"),
+                )
+            ),
         ],
     )
     def test_what_the_app_stops_on_is_refused(self, service, config, refused):
@@ -2772,6 +2795,9 @@ class TestJudge:
             ("dfe-fetcher", {"sources": {"rest": {"acme": {"profile": "okta", "topic": "a"}}}}),
             ("dfe-loader", {"buffer": {"flush_rows": 5000}, "routing": {"default_db": "dfe"}}),
             ("dfe-loader", {}),
+            ("dfe-fetcher", {"extractors": {"vector": {"instances": [{"mode": "sidecar"}]}}}),
+            ("dfe-receiver", {"server": {"tls": {"exception": "public-rest"}}}),
+            ("dfe-receiver", {"server": {"tls": {"exception": {"name": "a"}}}}),
         ],
     )
     def test_a_config_the_app_loads_is_not_refused(self, service, config):

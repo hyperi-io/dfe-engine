@@ -333,6 +333,23 @@ def test_the_loop_answers_while_a_password_is_checked(seeded, monkeypatch, metho
     assert status in (401, 403), status
 
 
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/v1/auth/login", {"username": "admin", "password": _ADMIN_OWN_PASSWORD}),
+        ("/api/v1/auth/refresh", None),
+    ],
+    ids=["login", "refresh"],
+)
+def test_the_loop_answers_while_the_default_password_is_checked(seeded, monkeypatch, path, body):
+    client, headers = seeded
+    park = _Park.on_function(auth, "admin_on_default_password", monkeypatch)
+
+    status = _assert_the_loop_answers(client, park, "POST", path, body, headers)
+
+    assert status == 200
+
+
 def test_the_loop_answers_while_the_break_glass_switch_is_read(seeded, monkeypatch):
     client, headers = seeded
     park = _Park.on_function(auth.breakglass, "is_enabled", monkeypatch)

@@ -232,14 +232,17 @@ def hunt_alerts(hunt_dir: str | Path, hunt_id: str) -> dict[str, Any] | None:
     Raises:
         CheckoutMovingError: The checkout is gone, or moved on during both reads, so
             neither the block nor a missing file is the hunt's latest.
+        OSError: The file is there and can't be read.
         ValueError: The file isn't a mapping.
         yaml.YAMLError: The file doesn't parse.
     """
     for _ in range(2):
         directory = Path(hunt_dir).resolve()
-        path = directory / f"{hunt_id}.yaml"
-        found = path.is_file()
-        definition = yaml_load(path) if found else None
+        found = True
+        try:
+            definition = yaml_load(directory / f"{hunt_id}.yaml")
+        except FileNotFoundError:
+            found = False
         # git-sync empties the old checkout only after its link has moved.
         emptied = not found and not _is_whole(directory)
         if emptied or Path(hunt_dir).resolve() != directory:

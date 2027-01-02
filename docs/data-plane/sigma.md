@@ -150,12 +150,14 @@ A fetch reads the whole feed or nothing, and commits the difference from the cat
 
 - Where writes are reviewed, that change is one pull request. While it is open, the next fetch waits and the feed shows its branch. Closing the pull request turns down that change alone, and a fetch that differs opens a new one. Keep the closed pull request's branch, because once it is deleted the next fetch proposes the same change again. Where the forge can't be asked, the branch counts as open until it is merged or deleted. A review another engine replica opened shows after this one's next pass.
 - An item goes when its id has left the feed or upstream has retired it (`deprecated` or `unsupported`). An item with a person's edit stays.
-- A file that doesn't parse is named in the feed's `problems`, and its items stay.
-- A file skipped for its size or encoding is named there too. While there is one, only what upstream retired is removed.
+- A file that doesn't parse, or is skipped for its size or encoding, is named in the feed's `problems`. The items read from that path, or from a file of the same name, stay. Every other removal goes ahead.
+- An item holding a character the deploy repo can't keep is named there too, and stays as it was.
 - After a change of location, branch or directory, an item the new place doesn't show goes, whatever couldn't be read there.
 - Two files that give one id different texts are both named, and the item stays as it was.
 - A fetch that would stop more than `feeds.large_removal_rules` running rules, and more than `large_removal_share` of them, is held. The feed's `last_fetch` lists them in `stops`, with each one's title in `stops_titles`. Sync again and send the `stops_hash` you were shown as `confirm`. Where writes are reviewed nothing is held, and merging the pull request is the confirmation.
 - A feed with `enabled: false` isn't fetched, and its rules run on.
+
+`DFE_ENGINE_FEEDS_MAX_BYTES` sets `feeds.max_bytes`, and every other `feeds` setting has a variable named the same way.
 
 Each fetch is bounded:
 

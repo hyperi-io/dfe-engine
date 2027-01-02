@@ -36,7 +36,7 @@ import functools
 import hashlib
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import Any
 from urllib.parse import quote
 
@@ -92,6 +92,7 @@ from dfe_engine.api.v1.account_groups import (
 from dfe_engine.auth.accounts import (
     Account,
     AccountExistsError,
+    AccountFileError,
     AccountStore,
     delete_link_records,
 )
@@ -107,10 +108,12 @@ from dfe_engine.auth.identity_links import link_candidates
 from dfe_engine.auth.jit import API_KEY_SUBJECT_PREFIX, JitProvisioner
 from dfe_engine.auth.membership import (
     delete_group_with_members,
+    drop_group_from_keys,
     forget_account,
     groups_held,
     groups_held_by,
     linked_providers,
+    sync_account_groups_for_membership_change,
 )
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
@@ -337,15 +340,25 @@ def _stored_user(*, store: AccountStore, user_id: str) -> Account | None:
 
 
 def _user_name_taken(*, excluding: str = "", store: AccountStore, user_name: str) -> bool:
-    """Whether an account other than *excluding* has the ``userName`` *user_name*, or it is a recovery credential's."""
+    """Whether an account other than *excluding* has the ``userName`` *user_name*, or it is a recovery credential's.
+
+    Raises:
+        AccountFileError: The account stored under a name made from *user_name* does not load, so whose it is can't be told.
+    """
     if store.protected.matching(user_name) is not None:
         return True
     held = {
         ascii_fold(account.provisioned_name)
-        for account in store.scan()
+        for account in store.scan(skip_unreadable=True)
         if account.username != excluding and not account.is_link_record
     }
-    return ascii_fold(user_name) in held
+    if ascii_fold(user_name) in held:
+        return True
+    for name in _account_names(store=store, user_name=user_name):
+        stored = store.stored_name(name)
+        if stored is not None:
+            store.get(stored)
+    return False
 
 
 def _account_names(*, store: AccountStore, user_name: str) -> list[str]:
@@ -365,9 +378,17 @@ def _email_fields(*, address: str, store: AccountStore, username: str) -> dict[s
         reason = "the address isn't valid or its domain is special-use"
         logger.warning("SCIM sent an email that can't be stored", account=username, reason=reason)
     holders = link_candidates(
-        accounts=store.scan(), email=email, protected=store.protected.usernames
+        accounts=store.scan(skip_unreadable=True), email=email, protected=store.protected.usernames
     )
     others = [holder.username for holder in holders if holder.username != username]
+    if email:
+        # A damaged account that still shows this address holds it once it is restored.
+        others += [
+            name
+            for name, held in store.damaged().items()
+            if ascii_fold(held.strip()) == ascii_fold(email)
+            and not store.protected.is_protected(name)
+        ]
     if others:
         logger.warning(
             "SCIM sent an email another account holds. Sign-ins with it go to that account until "
@@ -405,22 +426,20 @@ def _identity_changes(
             return _user_exists(user_name)
         # A disable goes through and the account keeps its userName.
         del fields["scim_user_name"]
-    if "email" in updates:
+    if "email" in updates and not store.protected.is_protected(username):
         fields |= _email_fields(address=updates["email"], store=store, username=username)
     return {name: value for name, value in fields.items() if getattr(account, name) != value}
 
 
 def _write_user(
     *, account: Account, admin_id: str, enabled: bool | None, request: Request, updates: dict
-) -> JSONResponse | None:
-    """Write what a PUT or PATCH changes on *account* and audit it once, or return the refusal.
+) -> Account | JSONResponse:
+    """Write what a PUT or PATCH changes on *account* in one write, audit it and return the account, or the refusal.
 
-    A disable is written before the other changes.
+    A disable goes through without the changes that can't be made.
     """
     store = request.app.state.account_store
     username = account.username
-    if enabled is False:
-        store.update(username, enabled=False)
     try:
         changes = _identity_changes(
             account=account,
@@ -429,22 +448,21 @@ def _write_user(
             store=store,
             updates=updates,
         )
-        if isinstance(changes, JSONResponse):
-            return changes
-        written = {**changes, "enabled": True} if enabled else changes
-        if written:
-            store.update(username, **written)
-    except Exception:
-        if enabled is False:
-            details = _audit_details(fields=["enabled"], enabled=False)
-            audit_account_change(admin_id, username, "updated", details)
-        raise
-    details = _audit_details(fields=sorted(changes))
-    if enabled is not None:
-        details = _audit_details(fields=["enabled", *sorted(changes)], enabled=enabled)
-    if changes or enabled is not None:
-        audit_account_change(admin_id, username, "updated", details)
-    return None
+    except Exception as exc:
+        if enabled is not False:
+            raise
+        logger.warning(_DISABLED_ALONE, account=username, error=type(exc).__name__)
+        changes = {}
+    if isinstance(changes, JSONResponse):
+        return changes
+    state = {} if enabled is None else {"enabled": enabled}
+    if not changes and not state:
+        return account
+    stored = store.update(username, **changes, **state)
+    audit_account_change(
+        admin_id, username, "updated", _audit_details(fields=[*state, *sorted(changes)], **state)
+    )
+    return stored
 
 
 _DISABLED_ALONE = "SCIM sent a disable beside a change it can't make"
@@ -667,7 +685,7 @@ async def list_users(user: CurrentUser, request: Request) -> Response:
     """List users (SCIM ListResponse). Supports ``userName eq``, ``externalId eq`` + paging."""
     store = request.app.state.account_store
     group_store = request.app.state.group_store
-    users = [account for account in store.list() if not (account.is_link_record)]
+    users = [a for a in store.scan(skip_unreadable=True) if not a.is_link_record]
     accounts = _filtered(request, users, _USER_FILTERS)
     if isinstance(accounts, JSONResponse):
         return accounts
@@ -847,17 +865,17 @@ async def replace_user(user_id: str, user: CurrentUser, request: Request) -> Res
     refused = _refused_state(account=existing, enabled=enabled, request=request, user=user)
     if refused is not None:
         return refused
-    refused = _write_user(
+    listed = group_store.list()
+    account = _write_user(
         account=existing,
         admin_id=user.user_id,
         enabled=enabled,
         request=request,
         updates=updates,
     )
-    if refused is not None:
-        return refused
-    account = store.get(user_id)
-    groups = groups_held(account, group_store.list(), bindings=provider_bindings(request))
+    if isinstance(account, JSONResponse):
+        return account
+    groups = groups_held(account, listed, bindings=provider_bindings(request))
     scim_user = account_to_scim_user(
         account, groups=groups, location=_location(request, "Users", user_id)
     )
@@ -892,18 +910,17 @@ async def patch_user(user_id: str, user: CurrentUser, request: Request) -> Respo
     refused = _refused_state(account=existing, enabled=enabled, request=request, user=user)
     if refused is not None:
         return refused
-    refused = _write_user(
+    listed = group_store.list()
+    account = _write_user(
         account=existing,
         admin_id=user.user_id,
         enabled=enabled,
         request=request,
         updates=updates,
     )
-    if refused is not None:
-        return refused
-
-    account = store.get(user_id)
-    groups = groups_held(account, group_store.list(), bindings=provider_bindings(request))
+    if isinstance(account, JSONResponse):
+        return account
+    groups = groups_held(account, listed, bindings=provider_bindings(request))
     scim_user = account_to_scim_user(
         account, groups=groups, location=_location(request, "Users", user_id)
     )
@@ -953,12 +970,44 @@ async def delete_user(user_id: str, user: CurrentUser, request: Request) -> Resp
             attributes=request.app.state.account_sensitive_attributes,
         ),
     )
-    delete_link_records(store, existing)
+    try:
+        delete_link_records(store, existing)
+    except (AccountFileError, OSError) as exc:
+        # A sign-in drops a record whose account is gone.
+        logger.warning(
+            "A deleted account's link records are still stored",
+            account=user_id,
+            error=type(exc).__name__,
+        )
     audit_account_change(user.user_id, user_id, "deleted", _audit_details(groups=held))
     return Response(status_code=204)
 
 
 # -- /Groups --------------------------------------------------
+
+
+def _mirror_members(
+    *, added: Collection[str], group_id: str, removed: Collection[str], store: AccountStore
+) -> None:
+    """Write a stored membership change onto the members' own accounts.
+
+    An account it can't be written on is logged, since roles follow the group's own list.
+    """
+    for username in [*added, *removed]:
+        try:
+            sync_account_groups_for_membership_change(
+                store,
+                group_id,
+                added=[username] if username in added else [],
+                removed=[username] if username in removed else [],
+            )
+        except (AccountFileError, KeyError, OSError) as exc:
+            logger.warning(
+                "A membership change is not on the member's account",
+                account=username,
+                error=type(exc).__name__,
+                group=group_id,
+            )
 
 
 @router.get(
@@ -1019,8 +1068,6 @@ async def get_group(group_id: str, user: CurrentUser, request: Request) -> Respo
 )
 async def create_group(user: CurrentUser, request: Request) -> Response:
     """Provision a group with its member set (member Account.groups kept in sync)."""
-    from dfe_engine.auth.membership import sync_account_groups_for_membership_change
-
     body = await _parse_body(request)
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
@@ -1064,7 +1111,7 @@ async def create_group(user: CurrentUser, request: Request) -> Response:
         return scim_error(409, f"Group '{name}' already exists", "uniqueness")
     store.update(name, source_id=fields["source_id"], source_provider=fields["source_provider"])
     request_ch_rbac_reconcile(request.app.state)
-    sync_account_groups_for_membership_change(account_store, name, added=group.members)
+    _mirror_members(added=group.members, group_id=name, removed=(), store=account_store)
     group = store.get(name)
     details = _audit_details(roles=group.roles, scope=group.scope, members=group.members)
     audit_group_change(user.user_id, name, "created", details)
@@ -1082,8 +1129,6 @@ async def create_group(user: CurrentUser, request: Request) -> Response:
 )
 async def replace_group(group_id: str, user: CurrentUser, request: Request) -> Response:
     """Replace a group's member set (SCIM PUT)."""
-    from dfe_engine.auth.membership import sync_account_groups_for_membership_change
-
     body = await _parse_body(request)
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
@@ -1151,9 +1196,7 @@ async def replace_group(group_id: str, user: CurrentUser, request: Request) -> R
         source_id=fields["source_id"],
         source_provider=provider,
     )
-    sync_account_groups_for_membership_change(
-        account_store, group_id, added=new - old, removed=old - new
-    )
+    _mirror_members(added=new - old, group_id=group_id, removed=old - new, store=account_store)
     details = _audit_details(
         fields=["members", "source_id"], added=sorted(new - old), removed=sorted(old - new)
     )
@@ -1173,8 +1216,6 @@ async def replace_group(group_id: str, user: CurrentUser, request: Request) -> R
 )
 async def patch_group(group_id: str, user: CurrentUser, request: Request) -> Response:
     """Apply a PatchOp on group membership (add/remove/replace members)."""
-    from dfe_engine.auth.membership import sync_account_groups_for_membership_change
-
     body = await _parse_body(request)
     if body is None:
         return scim_error(400, "Malformed JSON body", "invalidSyntax")
@@ -1215,9 +1256,7 @@ async def patch_group(group_id: str, user: CurrentUser, request: Request) -> Res
             return last_admin
         # One write for the whole set. The store refuses it whole if it drops a recovery credential.
         store.update(group_id, members=members)
-        sync_account_groups_for_membership_change(
-            account_store, group_id, added=added, removed=removed
-        )
+        _mirror_members(added=added, group_id=group_id, removed=removed, store=account_store)
         details = _audit_details(fields=["members"], added=sorted(added), removed=sorted(removed))
         audit_group_change(user.user_id, group_id, "updated", details)
     group = store.get(group_id)
@@ -1267,6 +1306,15 @@ async def delete_group(group_id: str, user: CurrentUser, request: Request) -> Re
     )
     audit_group_change(
         admin_id=user.user_id, change="deleted", details=details, group_name=group_id
+    )
+    # Last, so a key that can't be written leaves the delete audited and its access taken away.
+    await run_blocking(
+        functools.partial(
+            drop_group_from_keys,
+            actor=user.user_id,
+            group=group,
+            key_store=request.app.state.api_key_store,
+        )
     )
     return Response(status_code=204)
 

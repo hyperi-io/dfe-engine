@@ -248,7 +248,7 @@ async def list_api_keys(
 ):
     """List API keys, paginated. No key hashes or full keys returned."""
     store: APIKeyStore = request.app.state.api_key_store
-    rows = [APIKeyResponse(**_response_fields(k)).model_dump() for k in store.list()]
+    rows = [APIKeyResponse(**_response_fields(k)).model_dump() for k in store.readable()]
     rows = filter_by_search(rows, query)
     rows = sort_by_order(rows, query.order_by)
     summaries = [APIKeyResponse.model_validate(row) for row in rows]
@@ -271,7 +271,7 @@ async def revoke_api_key(
     """Revoke (delete) an API key by short token."""
     store: APIKeyStore = request.app.state.api_key_store
     # Read the name first: the revoke deletes the only record that carries it.
-    key_name = next((k.name for k in store.list() if k.short_token == short_token), "")
+    key_name = next((k.name for k in store.readable() if k.short_token == short_token), "")
     try:
         # Off the loop, since the store's lock may be held by an org delete's key sweep.
         await run_blocking(functools.partial(store.revoke, short_token))

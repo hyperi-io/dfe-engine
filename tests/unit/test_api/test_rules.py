@@ -406,6 +406,39 @@ class TestRulesUpdateAndDelete:
         assert (resp.status_code, resp.json()["code"]) == (409, code), resp.text
         assert file.read_text(encoding="utf-8") == now
 
+    @pytest.mark.parametrize("api", ["rules", "rules-v2"])
+    @pytest.mark.parametrize("damage", ["rules: [", "- a list"])
+    def test_an_unreadable_hunt_refuses_the_rule_delete_and_no_other_write(
+        self, client, admin_headers, tmp_path, api, damage
+    ):
+        assert client.app.state.source_delete_retry.close(30.0)
+        crud = GitCrud(GitopsRepo(local_path=str(tmp_path / "deploy"), push=False))
+        _registries.pop("rules").close()
+        _registries["rules"] = RuleRegistry(
+            deploy_repo=DeployRepoStore(crud, "rules", environment="dev", mode="team")
+        )
+        _registries["hunt_configs"] = HuntConfigRegistry(
+            deploy_repo=DeployRepoStore(crud, "hunts", environment="dev", mode="team")
+        )
+        hunts = crud.repo_path / "config" / "hunts"
+        hunts.mkdir(parents=True, exist_ok=True)
+        broken = hunts / "broken.yaml"
+        broken.write_text(damage, encoding="utf-8")
+
+        made = client.post("/api/v1/rules", json=_sample_create_payload(), headers=admin_headers)
+        assert made.status_code == 201, made.text
+        name = made.json()["rule"]["name"]
+        edit = {"severity": "high", "where_clause": "status = 500"}
+        edited = client.put(f"/api/v1/{api}/{name}", json=edit, headers=admin_headers)
+        assert edited.status_code == 200, edited.text
+
+        removed = client.delete(f"/api/v1/{api}/{name}", headers=admin_headers)
+
+        assert (removed.status_code, removed.json()["code"]) == (409, "file_unreadable")
+        assert get_rule_registry().exists(name)
+        broken.unlink()
+        assert client.delete(f"/api/v1/{api}/{name}", headers=admin_headers).status_code < 300
+
     def test_update_keeps_the_description_it_cant_carry(self, client, admin_headers):
         created = client.post(
             "/api/v1/rules", json=_sample_create_payload(), headers=admin_headers

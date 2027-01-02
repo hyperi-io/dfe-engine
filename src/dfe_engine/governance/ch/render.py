@@ -76,6 +76,20 @@ class FencedGrant(str):
         return stmt
 
 
+class TenantGrant(FencedGrant):
+    """The role grant of a user pinned to its orgs, which mustn't keep wider reads if refused."""
+
+    user: str
+    pin: str
+
+    def __new__(cls, sql: str, *, after: Collection[str], user: str, pin: str) -> Self:
+        """The grant *sql* to *user*, pinned to *pin*."""
+        stmt = super().__new__(cls, sql, after=after)
+        stmt.user = user
+        stmt.pin = pin
+        return stmt
+
+
 class ReplacingGrant(str):
     """A statement leaving a role holding exactly ``grants``, and what to run if it is refused.
 
@@ -436,7 +450,11 @@ def render_pinned_user(
         pinned = f"ALTER USER {qu} SETTINGS {settings}, {_QUERY_LOG_HELD}"
         stmts.append(pinned)
         after = [*after, pinned]
-    grant = FencedGrant(f"GRANT {granted} TO {qu} WITH REPLACE OPTION", after=after)
+    sql = f"GRANT {granted} TO {qu} WITH REPLACE OPTION"
+    if pin:
+        grant = TenantGrant(sql, after=after, user=user, pin=pin)
+    else:
+        grant = FencedGrant(sql, after=after)
     stmts.append(grant)
     if not pin:
         # It lifts a former pin, so it waits until the grant has taken the tenant role away.

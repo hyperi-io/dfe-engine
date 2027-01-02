@@ -9,6 +9,7 @@
 """The deploy repo's auth settings: the break-glass hash and switch, and the admin's retirement."""
 
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -17,6 +18,7 @@ from scalo.logger import logger
 
 from dfe_engine.auth.password_reviews import PASSWORD_STATE, note_unreadable
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, UnreadableResourceError
+from dfe_engine.gitops.branch_history import DamagedHistoryError
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsUnavailableError
 from dfe_engine.yaml_utils import yaml_fault, yaml_keeps, yaml_load_string
 
@@ -148,6 +150,7 @@ def _unread_because(exc: Exception) -> str:
     """Why a read failed, in words that hold nothing from the file or the forge."""
     if isinstance(exc, GitopsRemoteError):
         return "the deploy repo's remote did not answer"
+    exc = exc.__cause__ if isinstance(exc.__cause__, OSError) else exc
     return (exc.strerror if isinstance(exc, OSError) else None) or type(exc).__name__
 
 
@@ -167,13 +170,13 @@ def check_writable(crud: GitCrud) -> None:
     except GitopsUnavailableError:
         raise
     except Exception as exc:
-        try:
-            text = (crud.repo_path / path(crud)).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        fault = yaml_fault(text)
-        if text and not fault and isinstance(exc, UnreadableResourceError):
-            fault = "it is not a mapping"
+        if not isinstance(exc, UnreadableResourceError):
+            with suppress(OSError):
+                text = (crud.repo_path / path(crud)).read_text(encoding="utf-8", errors="replace")
+                fault = yaml_fault(text)
+        elif not isinstance(exc.__cause__, OSError):
+            # Said without reading the file, which may be a link out of the repo or oversize.
+            fault = str(exc).replace(path(crud), "it", 1)
         if not fault:
             raise AuthSettingsError(
                 f"{path(crud)} in the deploy repo can't be read right now: {_unread_because(exc)}"
@@ -196,7 +199,8 @@ def read(crud: GitCrud) -> RecoverySettings:
     """The auth settings, or while the file doesn't load, the strictest of the versions before it that do.
 
     Raises:
-        AuthSettingsError: The file is there, and no version of it loads.
+        AuthSettingsError: The file is there, and no version of it loads or one on the way back
+            is damaged.
         GitopsUnavailableError: The deploy repo isn't cloned.
     """
     settings = current(crud)
@@ -205,7 +209,10 @@ def read(crud: GitCrud) -> RecoverySettings:
     file = path(crud)
     note_unreadable(crud.repo_path, crud.repo.branch, file)
     with crud.repo.history(crud.repo.branch_heads(fetch=False)) as history:
-        versions = history.nearest_that_load(file, _load)
+        try:
+            versions = history.nearest_that_load(file, _load)
+        except DamagedHistoryError as exc:
+            raise AuthSettingsError(str(exc)) from exc
     if not any(versions):
         raise AuthSettingsError(
             f"{file} in the deploy repo does not load, nor does any version before it"

@@ -444,6 +444,18 @@ class TestProductionTeamWritesReportReview:
         unchanged = {"kept": (None, None)}
         assert waiting == unchanged | ({"oncall": ("remove", "http://forge/pr/48")} if held else {})
 
+        # Another hunt's review with a damaged commit leaves this one's change on the list.
+        torn = "dfe/hunt/other_hunt/1"
+        deploy_repo.repo.publish({"governance/hunts/other_hunt.yaml": "a: 1\n"}, "r", branch=torn)
+        sha = deploy_repo.repo.branch_heads().refs[f"refs/heads/{torn}".encode()].decode()
+        commit = deploy_repo.repo.path / ".git" / "objects" / sha[:2] / sha[2:]
+        commit.chmod(0o644)
+        commit.write_bytes(b"torn")
+        listed = client.get("/api/v1/alerts/destinations", **listing).json()["items"]
+        assert {item["name"]: item["pending_change"] for item in listed} == {
+            name: change for name, (change, _url) in waiting.items()
+        }
+
         # Deleted everywhere since, it is still on the hunt until the review merges.
         destinations.remove("oncall")
         listed = client.get("/api/v1/alerts/destinations", **listing).json()["items"]
@@ -911,7 +923,7 @@ class TestARepeatedCreateFromSearchUnderReview:
         app.state.group_store.remove_member("author-group", "author")
         app.state.group_store.delete("author-group")
 
-        later = _caller_of(app, api_settings, "author", "theirs", days_old=0)
+        later = _caller_of(app, api_settings, "author", "theirs", days_old=-1)
         answer = self._create(later, None, body)
 
         assert answer.json()["id"] == "slow-search-2"

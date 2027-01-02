@@ -32,7 +32,7 @@ from dfe_engine.settings import (
     DRY_RUN_MAX_OUTPUT_BYTES,
     DRY_RUN_TIMEOUT_SECONDS,
 )
-from dfe_engine.yaml_utils import YAMLError, yaml_load_string
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_load_string
 
 
 class DryRunStatus(StrEnum):
@@ -216,7 +216,7 @@ def _vector_remap_source(content: str) -> tuple[str, str]:
     """
     try:
         parsed = yaml_load_string(content)
-    except YAMLError as exc:
+    except STORED_YAML_ERRORS as exc:
         return "", f"not valid YAML: {exc}"
     if not isinstance(parsed, dict):
         return "", "a Vector transform file must be a mapping"

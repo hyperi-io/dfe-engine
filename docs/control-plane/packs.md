@@ -44,7 +44,7 @@ The plan and install warn of a deployed source that matches one of the endpoint 
 
 ### TLS compliance
 
-The `compliance` source takes TLS check results, scan summaries and product records. Its dashboard shows the state of each host, and a host that sends endpoint events and no compliance record shows as `No report`. So does a host whose last scan is more than 26 hours older than the range's end. Its rules run from two hunts of the pack's own, which need an alert destination too.
+The `compliance` source takes TLS check results, scan summaries and product records. Its dashboard shows the state of each host, and a host that sends endpoint events and no compliance record shows as `No report`. So does a host whose last scan is more than 26 hours older than the range's end. A host where only some check sets are that old shows as `Partly reported`, unless a newer set failed or checked nothing. Its rules run from two hunts of the pack's own, which need an alert destination too.
 
 | Shipper | What it sends |
 | --- | --- |
@@ -55,7 +55,6 @@ The `compliance` source takes TLS check results, scan summaries and product reco
 | Another HyperI reporter | A compliance finding or lifecycle record (`class_uid` 2003 or 6002) as the whole event, over HTTPS |
 
 - Leave hyperi-agent's `agent.routing_tags` at `true`: with it off, a record names no dataset and doesn't reach the source.
-- Where hyperi-agent reads the Windows channel, set its `sink.type` to `http` or `syslog`: over `otlp`, an event with a rendered message goes to `windows`.
 - A Linux record's host is only as good as mutual TLS on the syslog listener makes it: without client certificates, anyone who reaches the listener can name any host.
 
 ## What a change writes
@@ -84,7 +83,7 @@ A background pass brings what runs into step with the sources and packs on `main
 
 - It creates the sources' tables. The response lists those sources in `sources_pending`, and each one's `applied` turns true once its table is there. A source with no table of its own has null.
 - It takes down the Search entry of a deleted source, which the response lists in `sources_removing`. Its tables and Kafka topics stay with what they hold. `topics_left` in the response lists the topics, to delete on the broker once nothing needs them.
-- It commits the app overlays compiled from the sources, such as a fetcher's, each in a commit of its own. A source is in them once its table is made. Where the engine can't read a source, or can't ask ClickHouse for its table, the overlays stay as they are and `unfinished` says so.
+- It commits the app overlays compiled from the sources, such as a fetcher's, each in a commit of its own. A source is in them once its table is made. Where the engine can't read a source, or can't ask ClickHouse for its table, no overlay loses a route that source may own and `unfinished` says so. The app of a disabled or deleted source still goes. The receiver's source routes stay as they are, and its ingest bindings and listener auth are still written.
 - It gives the results table of each hunt its tenant policy.
 - It sends the dashboards and saved searches to the console, into the team of each org the pack is installed for. `applied` turns true once the console has them.
 
@@ -180,7 +179,7 @@ parameters:
 - Each content file is the body of that object's create call, named after the object.
 - A hunt has no `customers` and a rule group no `orgs`. Both come from the install.
 - A pack reads its own sources, rules and feeds, an operator's, and those of a pack in `needs.packs`. Content that reads any other pack's is rejected.
-- `covers` lists the datasets each source takes, with `*` at the end for any ending. The plan and the install then warn of each deployed source with a match on one of them. It rejects nothing. A deployed source that matches on what a record holds, such as how its line starts, gets no warning. A test holds every shipped pack's datasets to those in the dfe-schemas catalogue.
+- `covers` lists the datasets each source takes, with `*` at the end for any ending. The plan and the install then warn of each deployed source with a match on one of them. It rejects nothing. A deployed source that matches on what a record holds, such as how its line starts, gets no warning. A test holds every shipped pack's datasets to those in the dfe-schemas catalogue and to hyperi-agent's own names, which the test lists.
 - `needs.dfe` is a version range. Where the engine can't tell which DFE version runs, the response has a warning in place of the check.
 - A pack holds YAML and JSON files alone. A symlink, any other file, an unknown directory or an unknown manifest key makes the whole pack invalid.
 - A file is at most 1 MiB, a pack 8 MiB, and nothing nests more than 64 deep.

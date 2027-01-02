@@ -195,10 +195,10 @@ class SourceTables:
         """
         # Built here, not read from the stored artefact: that keeps no columns, and
         # the TTL cannot be placed without the column it is declared over.
-        result = self._builder.build_for_source_version(source, source_version=version)
+        columns = self._builder.load_columns_for_source_version(source, source_version=version)
         cfg = self._builder.build_ddl_config_for_version(source, version)
-        change = self.applier.ensure_table(self.database, source.table_name, result.columns, cfg)
-        return TableApply(change=change, columns=result.columns, config=cfg)
+        change = self.applier.ensure_table(self.database, source.table_name, columns, cfg)
+        return TableApply(change=change, columns=columns, config=cfg)
 
     def header_nullability_kept(
         self, source: Source, version: str, columns: list[SchemaColumn]

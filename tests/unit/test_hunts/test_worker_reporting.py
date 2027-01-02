@@ -314,7 +314,8 @@ def _alerting_worker(found: list, command: Callable[..., object], **coord: objec
     """A worker with a destination, whose one batched read finds *found*."""
 
     def query(sql: str, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(result_rows=[found] if "groupArraySortedIf" in sql else [[0]])
+        now = [[7 if "now64" in sql else 0]]
+        return SimpleNamespace(result_rows=[found] if "groupArraySortedIf" in sql else now)
 
     return HuntWorker(
         SimpleNamespace(query=query, command=command),
@@ -332,11 +333,11 @@ def _alerting_worker(found: list, command: Callable[..., object], **coord: objec
 @pytest.mark.parametrize(
     ("matches", "stored", "first", "lands", "want", "want_marks"),
     [
-        pytest.param(1, 0, 1, 9, "detected **1** result", [1, 0], id="stored_by_this_try"),
+        pytest.param(1, 0, 1, 9, "detected **1** result", [7, 0], id="stored_by_this_try"),
         pytest.param(0, 1, 0, 9, None, [], id="stored_by_an_earlier_try"),
         pytest.param(5, 3, 0, 9, None, [], id="over_a_cap_an_earlier_try_filled"),
         # What the last write stored isn't known, so the mark stays.
-        pytest.param(3, 0, 3, 2, "detected **2** result", [1], id="a_later_chunk_not_stored"),
+        pytest.param(3, 0, 3, 2, "detected **2** result", [7], id="a_later_chunk_not_stored"),
     ],
 )
 def test_a_failed_fire_of_shared_rules_alerts_only_what_this_try_stored(
@@ -530,3 +531,80 @@ def test_matches_past_the_cap_that_cant_be_counted_are_named():
 
     assert seen.partly == {"edited"}
     assert "it stored 1 matches, its cap" in seen.missed["edited"]
+
+
+_SOLO = HuntStatement(
+    sql="INSERT INTO d.det SELECT * FROM d.src WHERE {window} AND {unseen}",
+    rule_id="solo",
+    source=("d", "src"),
+    target=("d", "det"),
+    tenant_ids=("acme",),
+)
+
+
+@pytest.mark.parametrize(
+    ("beside_a_batch", "mark", "answered", "counts", "since"),
+    [
+        pytest.param(False, 0, 0, 3, 2_000_000_000, id="alone"),
+        pytest.param(True, 0, 0, 3, 2_000_000_000, id="beside_a_batch"),
+        pytest.param(True, 1, 0, 3, 1_000_000_000, id="marked_before_its_window"),
+        pytest.param(True, 0, 3, 0, 2_000_000_000, id="counted_on_a_replica_that_lags"),
+    ],
+)
+def test_a_solo_write_with_no_answer_is_alerted_by_what_the_table_took(
+    beside_a_batch, mark, answered, counts, since
+):
+    """The first write's answer is lost, and the second says it stored *answered* rows."""
+    marks: dict[str, int] = {"untold": mark}
+    counted: list[str] = []
+    runs: list = []
+    lost = [DatabaseError("Code: 159. TIMEOUT_EXCEEDED: Timeout exceeded")]
+
+    def query(sql: str, **_kwargs: object) -> SimpleNamespace:
+        if "groupArraySortedIf" in sql:
+            return SimpleNamespace(result_rows=[])
+        if sql.startswith("SELECT rule_id, count()"):
+            counted.append(sql)
+            held = "`det`" in sql and counts
+            return SimpleNamespace(result_rows=[["solo", counts, counts]] if held else [])
+        return SimpleNamespace(result_rows=[[2_000_000_000 if "now64" in sql else 0]])
+
+    def command(_sql: str, **_kwargs: object) -> _FakeSummary:
+        if lost:
+            raise lost.pop()
+        return _FakeSummary(answered)
+
+    worker = HuntWorker(
+        SimpleNamespace(query=query, command=command),
+        SimpleNamespace(  # ty: ignore[invalid-argument-type]
+            now=lambda: 0,
+            check_lease=lambda _hunt_id: None,
+            get_watermark=lambda _hunt_id: 1_000_000,
+            set_watermark=lambda *_args: None,
+            get_safe_horizon_mark=lambda _hunt_id, mark: marks.get(mark) or None,
+            set_safe_horizon_mark=lambda _hunt_id, mark, value: marks.update({mark: value}),
+            record_misses=lambda *_args, **_kwargs: None,
+            record_run=lambda *_args, alert=None, **_kwargs: runs.append(alert),
+            waiting_alert=lambda _hunt_id, _fire: (None, 0),
+            record_alert=lambda *_args: True,
+        ),
+        notifier=MatchNotifier(global_channels=["json://127.0.0.1:9/x"]),
+    )
+    spec = batch_spec([batch_rule("r0", "dfe")] if beside_a_batch else [])
+    spec = spec.model_copy(
+        update={"queries": [_SOLO], "customers": ["acme"], "tenant_ids": ["acme"]}
+    )
+
+    if not beside_a_batch:
+        with pytest.raises(DatabaseError):
+            worker.run(spec, 1_000_000 + INTERVAL)
+        assert worker.failed_alert(spec, None) is None
+        assert marks["untold"] == since
+    worker.run(spec, 1_000_000 + INTERVAL)
+
+    [alert] = runs
+    assert alert is not None
+    assert "detected **3** result" in alert.body
+    assert "- solo (3)" in alert.body
+    assert f"fromUnixTimestamp64Milli({since})" in counted[0]
+    assert marks["untold"] == 0

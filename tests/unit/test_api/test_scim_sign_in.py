@@ -233,11 +233,7 @@ _DAMAGED = {
     ),
     "someone_elses_emptied": ("u-7", "", (503, "service_unavailable")),
     "someone_elses_not_yaml": ("u-7", "{not: [yaml", (503, "service_unavailable")),
-    "someone_elses_email": (
-        "u-7",
-        f"email: {_ELSE}\nenabled: [no]\n",
-        (503, "service_unavailable"),
-    ),
+    "an_empty_email": ("u-7", "email: ''\nenabled: [no]\n", (503, "service_unavailable")),
 }
 
 
@@ -264,6 +260,27 @@ def test_a_first_sign_in_waits_while_a_damaged_account_may_be_theirs(
     assert idp.landed("s-2", "ann@example.com")["username"] == "ann"
     path.write_text(before)
     assert idp.sign_in("s-1", JANE).json()["code"] == "account_disabled"
+
+
+@pytest.mark.parametrize(
+    ("file", "content"),
+    [
+        ("u-7.yaml", f"email: {_ELSE}\nenabled: [no]\n"),
+        ("links/u-7.yaml", "{not: [yaml"),
+        ("breakglass.yaml", "{not: [yaml"),
+    ],
+)
+@pytest.mark.parametrize("email", [JANE, "new@example.com"])
+def test_a_first_sign_in_goes_past_a_damaged_file_that_is_not_theirs(
+    idp: Idp, file: str, content: str, email: str
+):
+    idp.groups.create("staff", ["data_viewer"], members=["s-1"])
+    user_id = idp.provision(entra_user(JANE))
+    path = idp.store._dir / file
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(content)
+
+    assert idp.landed("s-1", email)["username"] == (user_id if email == JANE else "s-1")
 
 
 def test_the_first_subject_joins_and_every_later_one_is_refused(idp: Idp, audit_events: list[dict]):

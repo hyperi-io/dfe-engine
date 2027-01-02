@@ -222,3 +222,32 @@ class TestAHeldCallersRuleRunsAsTheHuntDoes:
         assert resp.json()["valid"] is True, resp.text
         assert [sql for sql, _settings in engine.sent if "PLAN SELECT _org_id" in sql]
         assert runner.sent == []
+
+
+_CHECKS = {
+    "a preview": (
+        f"{RULES}/preview",
+        {"source": "main", "condition": {"field": "a", "value": "b"}},
+    ),
+    "a v2 preview": (
+        "/api/v1/rules-v2/preview",
+        {"source": "main", "condition": {"field": "a", "value": "b"}},
+    ),
+    "a search": (f"{RULES}/from-hyperdx/validate", {"raw_sql": _SQL}),
+}
+
+
+@pytest.mark.parametrize(("path", "body"), _CHECKS.values(), ids=list(_CHECKS))
+def test_a_caller_who_may_only_validate_has_its_check_planned(
+    app, api_settings, clickhouse, acme_hunt, monkeypatch, path, body
+):
+    define_role(app, "checker", ["rule:validate"], scoped=True)
+    held = caller_in_group(app, api_settings, "checker1", roles=["checker"], org_ids=["acme"])
+    runner = _PlanningClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: _PlanningClickHouse())
+    monkeypatch.setattr(RuleCreationService, "_rule_client", lambda _self: runner)
+
+    resp = held.post(path, json=body)
+
+    assert resp.is_success, resp.text
+    assert [sql for sql, _settings in runner.sent if "PLAN SELECT _org_id" in sql]

@@ -117,7 +117,7 @@ _.correlation_methods, _.finalize_query_default, _.finish_query, _.formats
 
 # Reached by Python or a library through a protocol or hook.
 _.__getattr__, _._rendering_index, _._shape_only, _.context_settings, _.default_flow_style
-_.external_topics, _.log_errors, _.preserve_quotes, _.show
+_.external_topics, _.log_errors, _.preserve_quotes, _.Representer, _.show
 
 # Declared by a base class for its subclasses to implement or fill.
 _.healthcheck, _.Output

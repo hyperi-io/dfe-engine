@@ -7,17 +7,25 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """An object is edited when its content differs, whatever order its keys are in."""
 
+import os
+from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from dfe_engine.gitcrud.engine import GitCrud, UnreadableResourceError
+from dfe_engine.gitcrud.registry import default_registry
+from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.packs.orgs import _names_org
 from dfe_engine.packs.record import (
     InstallRecord,
     content_hash,
     differing_paths,
+    scan_records,
     shared_objects,
 )
+from tests.support.producer_contract import in_ci
 
 pytestmark = pytest.mark.unit
 
@@ -27,6 +35,8 @@ _RECORD: dict[str, Any] = {
     "version": "1.0.0",
     "orgs": ["acme"],
     "objects": [_OWNED],
+    "console": [],
+    "lost_sources": [],
 }
 
 
@@ -84,6 +94,58 @@ def test_a_record_that_could_lose_an_object_is_refused(changes: dict[str, Any]) 
 
     with pytest.raises(ValidationError):
         InstallRecord.model_validate({**_RECORD, **changes})
+
+
+@pytest.mark.parametrize("cut", ["console", "lost_sources"])
+def test_a_record_cut_off_before_its_end_is_refused(cut: str) -> None:
+    held = {key: value for key, value in _RECORD.items() if key != cut}
+
+    with pytest.raises(ValidationError):
+        InstallRecord.model_validate(held)
+
+
+def test_a_packs_directory_that_cant_be_listed_is_not_no_packs(tmp_path: Path) -> None:
+    if os.geteuid() == 0:
+        stop = pytest.fail if in_ci() else pytest.skip
+        stop("root lists a directory of any mode")
+    repo = GitopsRepo(local_path=str(tmp_path / "repo"), push=False)
+    repo.ensure()
+    crud = GitCrud(repo, default_registry())
+    crud.put("packs", "bakery", _RECORD, "test")
+    directory = crud.repo_path / "packs"
+    directory.chmod(0o000)
+    try:
+        with pytest.raises(UnreadableResourceError):
+            scan_records(crud)
+    finally:
+        directory.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("cls_name", "text", "named"),
+    [
+        ("packs", "orgs: [acme]", True),
+        ("packs", "orgs: [other]", False),
+        ("packs", "name: acme", False),
+        ("packs", "orgs: 5", True),
+        ("packs", "orgs: [acme, oth", True),
+        ("packs", "orgs: [acme-two, oth", False),
+        ("rule_choices", "orgs: [acme, oth", True),
+    ],
+    ids=[
+        "its-org",
+        "another-org",
+        "no-orgs",
+        "orgs-not-a-list",
+        "unread",
+        "unread-longer-name",
+        "unread-choice",
+    ],
+)
+def test_a_file_in_review_that_cant_be_read_may_name_any_org_in_its_text(
+    cls_name: str, text: str, named: bool
+) -> None:
+    assert _names_org(cls_name, text, "acme") is named
 
 
 def test_a_feed_or_group_two_packs_wrote_is_named_and_a_dashboard_is_not() -> None:

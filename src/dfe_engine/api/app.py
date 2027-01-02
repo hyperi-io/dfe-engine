@@ -607,21 +607,24 @@ def _check_local_admin(crud: Any, settings: DFESettings, *, accounts_dir: Path |
     Args:
         crud: The deploy repo, or None when it isn't cloned or gitops is off.
         settings: The engine's settings.
-        accounts_dir: The live accounts while the deploy repo isn't cloned. With no enabled
-            admin there, whether it is retired can't be told and the check waits.
+        accounts_dir: The live accounts while the deploy repo can't say whether the admin is
+            retired. With no enabled admin there, the check waits.
 
     Raises:
-        AuthSettingsError: The auth settings are there, and no version of them loads.
         DefaultCredentialsError: No admin password was minted.
     """
-    from dfe_engine.auth import auth_settings
-    from dfe_engine.auth.accounts import AccountStore
+    from dfe_engine.auth import admin_retirement
+    from dfe_engine.auth.accounts import AccountFileError, AccountStore
     from dfe_engine.auth.bootstrap import admin_account_name, require_admin_password
 
     local = settings.auth.local
-    retired = crud is not None and auth_settings.read(crud).admin_retired
-    if accounts_dir is not None:
-        admin = AccountStore(accounts_dir).get(admin_account_name(local.admin_name))
+    if accounts_dir is None:
+        retired = admin_retirement.is_retired(crud)
+    else:
+        try:
+            admin = AccountStore(accounts_dir).get(admin_account_name(local.admin_name))
+        except AccountFileError:
+            admin = None
         retired = admin is None or not admin.enabled
     require_admin_password(local.admin_password, settings.env, retired=retired)
 
@@ -642,14 +645,17 @@ def _start_from_stored_content(
     Start calls this when the repo is there and the attach when it arrives, so the two
     cannot differ. With *crud* None only what needs no deploy repo runs.
     """
+    from dfe_engine.auth import admin_retirement
     from dfe_engine.orgs.role_groups import ensure_org_role_groups
 
     awaiting_repo = crud is None and app.state.gitcrud is not None
     with _named_step("local admin"):
-        live = auth_dir / "accounts" if awaiting_repo else None
+        admin_held = awaiting_repo or admin_retirement.sign_in_held(crud)
+        live = auth_dir / "accounts" if admin_held else None
         _check_local_admin(crud, settings, accounts_dir=live)
-    if awaiting_repo:
-        logger.warning("The local admin can't sign in until the deploy repo is cloned")
+    if admin_held:
+        until = "is cloned" if awaiting_repo else "has auth settings that load"
+        logger.warning(f"The local admin can't sign in until the deploy repo {until}")
     if crud is not None:
         from dfe_engine.gitcrud.factory import seed_governance
         from dfe_engine.gitops.support_drift import log_support_drift
@@ -683,9 +689,7 @@ def _start_from_stored_content(
             reconciled, transforms = _compile_deploy_repo(app, settings, crud, source_registry)
 
     with _named_step("accounts"):
-        stores = accounts(
-            gitcrud=crud, awaiting_repo=awaiting_repo, clear_saved=app.state.saved_objects
-        )
+        stores = accounts(gitcrud=crud, admin_held=admin_held, clear_saved=app.state.saved_objects)
     # Seeded orgs skip the lifecycle, so every org's admin and viewer groups are made here.
     group_store = stores[1]
     with _named_step("org role groups"):
@@ -724,10 +728,15 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
     def sync() -> None:
         sync_bearer_tokens(registry, secrets, mirror)
 
-    try:
-        sync()
-    except Exception as exc:  # the secrets backend may come up after the engine
-        logger.warning("receiver bearer tokens not rewritten at startup", error=str(exc))
+    def sync_or_log() -> None:
+        try:
+            sync()
+        except Exception as exc:  # the secrets backend may come up after the engine
+            logger.warning("receiver bearer tokens not rewritten at startup", error=str(exc))
+
+    sync_or_log()
+    # Run again once a deploy repo that was away at the start is there to read.
+    app.state.sync_bearer_tokens = sync_or_log
 
     def revoke(change: Callable[[Tenancy], Tenancy]) -> None:
         mirrored = getattr(app.state, "bearer_mirror", None)
@@ -1463,7 +1472,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 )
                 # The timer settles only what the app's own store lists.
                 app.state.account_store.unsettled.update(taken.stores[0].unsettled)
+                app.state.account_store.unpublished.update(taken.stores[0].unpublished)
                 crud.repo.release()
+        await asyncio.to_thread(app.state.sync_bearer_tokens)
         # Seeding may have finished an org's delete, which takes its sign-in providers.
         await refresh_relying_party(app)
         if state.transient:

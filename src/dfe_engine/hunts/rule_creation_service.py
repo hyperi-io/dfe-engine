@@ -138,6 +138,10 @@ class RuleCreateRequest(BaseModel):
     condition: RuleCondition | None = Field(
         default=None, description="Structured condition, compiled to the rule's SQL"
     )
+    source_columns: bool = Field(
+        default=True,
+        description="Read ``condition`` against the source's columns, off for a rule that names none",
+    )
     cel_filter: str | None = Field(default=None, description="CEL expression for query pushdown")
     hunt_name: str | None = Field(default=None, description="Parent hunt name")
     source: str | None = Field(
@@ -978,7 +982,9 @@ class RuleCreationService:
         if request.user_sql:
             return request
         if request.condition is not None:
-            sql = self.condition_sql(request.source, request.condition)
+            sql = self.condition_sql(
+                request.source, request.condition, source_columns=request.source_columns
+            )
         elif request.where_clause is not None:
             sql = self.where_sql(request.source, request.where_clause)
         elif request.source:
@@ -1090,7 +1096,9 @@ class RuleCreationService:
             )
         return sql
 
-    def condition_sql(self, source: str | None, condition: RuleCondition) -> str:
+    def condition_sql(
+        self, source: str | None, condition: RuleCondition, *, source_columns: bool = True
+    ) -> str:
         """The rule SQL a condition on ``source`` compiles to.
 
         The condition reads the source's table in the data database. A field is a
@@ -1100,6 +1108,7 @@ class RuleCreationService:
         Args:
             source: The source's label, which is also its table's name.
             condition: A validated condition.
+            source_columns: Off to take only a name starting with ``_`` for a column.
 
         Returns:
             ``SELECT * FROM <db>.<table> WHERE <condition>``, every name quoted.
@@ -1109,7 +1118,7 @@ class RuleCreationService:
                 is not a registered table label, or a field that does not fit the table.
         """
         database, table = self._source_table(source)
-        columns = self._table_columns(database, table)
+        columns = self._table_columns(database, table) if source_columns else None
         where = compile_condition(condition, columns)
         target = self._quoted_target(database, table)
         # A negated time bound survives the rule read below, so each ordering test is read on its own.

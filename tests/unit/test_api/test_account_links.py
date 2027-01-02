@@ -144,9 +144,14 @@ class TestDeletes:
 
 
 class TestEmailTaken:
+    @pytest.mark.parametrize("damaged", [False, True])
     def test_a_create_is_refused(
-        self, admin_headers: dict[str, str], client: TestClient, linked: FastAPI
+        self, admin_headers: dict[str, str], client: TestClient, linked: FastAPI, damaged: bool
     ):
+        if damaged:
+            path = linked.state.account_store._dir / "kaz.yaml"
+            text = path.read_text(encoding="utf-8").replace("enabled: true", "enabled: [1]")
+            path.write_text(text, encoding="utf-8")
         body = {
             "name": "Test User",
             "email": _EMAIL.upper(),

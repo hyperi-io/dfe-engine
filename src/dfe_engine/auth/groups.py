@@ -17,14 +17,14 @@ from typing import Any, Literal, Self
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from scalo.logger import logger
 
-from dfe_engine.auth.accounts import write_unless_held
+from dfe_engine.auth.accounts import holds_content, write_unless_held
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.store_names import case_twin, store_key
 from dfe_engine.delete_marks import ClearSaved, DeleteMarks, clear_saved_scopes
 from dfe_engine.names import VALID_NAME
 from dfe_engine.orgs.models import ORG_NAME_PATTERN
 from dfe_engine.yaml_utils import (
-    YAMLError,
+    STORED_YAML_ERRORS,
     yaml_dump,
     yaml_dump_string,
     yaml_load_cached,
@@ -339,7 +339,7 @@ class GroupStore:
         except FileNotFoundError:
             return None
         # A file nested past the parser's recursion limit raises RecursionError, not YAMLError.
-        except (OSError, UnicodeDecodeError, YAMLError, RecursionError) as exc:
+        except (OSError, RecursionError, *STORED_YAML_ERRORS) as exc:
             self._skips.skip(path.name, "unreadable", str(exc), path=str(path))
             return None
         if data is None:
@@ -403,13 +403,14 @@ class GroupStore:
 
         Raises:
             GroupExistsError: A group file already holds this name in any case, loadable or not.
+                An empty one is what an unfinished create leaves, so this one takes it over.
             SavedObjectsLeftError: A deleted group of the name still has saved objects.
             ValueError: The name is not one a group can have, or the scope is not
                 ``system`` / ``org:<name>``.
         """
         if not VALID_NAME.match(name):
             raise ValueError(f"Invalid group name: {name!r}")
-        if self._path(name).exists():
+        if self._read(name) is not None or holds_content(self._path(name)):
             raise GroupExistsError(f"Group '{name}' already exists")
         if (twin := case_twin(self._dir, name)) is not None:
             raise GroupExistsError(f"Group '{twin}' already exists")

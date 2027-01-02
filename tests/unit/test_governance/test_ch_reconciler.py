@@ -30,6 +30,7 @@ from dfe_engine.governance.ch.models import (
     ChTier,
     GroupChBinding,
     default_tiers,
+    hunt_rule_role,
     tenant_policy_name,
     tenant_role,
 )
@@ -707,6 +708,8 @@ class _RenamedAdminClient(_DiscoveringAdminClient):
         if "FROM system.row_policies" in sql:
             rows = [(n, *held, "0") for n, held in self.policies.items()]
             return SimpleNamespace(result_rows=rows)
+        if "FROM system.settings_profile_elements" in sql:
+            return SimpleNamespace(result_rows=[(user, "'acme'") for user in self.holders])
         if "FROM system.role_grants" in sql:
             rows = [(role, user, None) for user, held in self.holders.items() for role in held]
             return SimpleNamespace(result_rows=rows)
@@ -761,6 +764,7 @@ class TestTenantRoleRename:
         )
 
         assert [step for step in client.steps if step[1]] == []
+        assert not [stmt for stmt in client.executed if stmt.startswith("DROP USER")]
         granted = ["dfe_t_role", "dfe_tenant_role"] if moved else ["was_tenant"]
         assert client.holders["dfe_org_acme"] == granted
         assert ("DROP ROLE IF EXISTS `was_tenant`" in client.executed) is retired
@@ -1617,3 +1621,113 @@ class TestFenceTables:
         policies = [stmt for stmt in client.executed if "ROW POLICY" in stmt]
         assert len(policies) == 2
         assert all(f"ON `dfe`.`{table}`" in stmt and using in stmt for stmt in policies)
+
+
+class _Refusing(_DiscoveringAdminClient):
+    """Refuses each statement holding ``refused``. ``pins`` are the ids each tenant user holds."""
+
+    def __init__(
+        self, *, refused: str = "", pins: dict[str, str] | None = None, deny: str = "", **kwargs
+    ) -> None:
+        super().__init__(**kwargs)
+        self._refused = refused
+        self._pins = pins
+        self._deny = deny
+
+    def query(self, sql: str, parameters: dict | None = None) -> SimpleNamespace:
+        if self._pins is not None and "SELECT user_name, value" in sql:
+            return SimpleNamespace(result_rows=[(u, f"'{v}'") for u, v in self._pins.items()])
+        answer = super().query(sql, parameters)
+        if self._deny and "FROM system.row_policies" in sql:
+            answer.result_rows = [
+                (*row[:4], "0" if row[2] == self._deny else row[4]) for row in answer.result_rows
+            ]
+        return answer
+
+    def command(self, stmt: str) -> None:
+        if self._refused and re.search(self._refused, stmt):
+            raise RuntimeError("Code: 497. DB::Exception: refused")
+        super().command(stmt)
+
+
+def _reconcile_acme(client: _FakeAdminClient, tmp_path, *, runner: bool = False) -> None:
+    (analyst,) = [t for t in default_tiers() if t.kind == "analyst" and t.default]
+    store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path)))
+    roles = [ChServiceRole(name="hunt_runner", mint_user=True, grants=["INSERT ON {db}.*"])]
+    ChRbacReconciler(client, database="dfe", secrets_store=store).reconcile(
+        tiers=[analyst],
+        service_roles=roles if runner else [],
+        orgs=[_org("acme", ["acme"])],
+        bindings=[],
+    )
+
+
+_PIN = r"`dfe_org_acme` SETTINGS SQL_current_tenant_id"
+_GRANT = r"TO `dfe_org_acme` WITH REPLACE"
+
+
+@pytest.mark.parametrize(
+    ("refused", "pins", "dropped"),
+    [
+        pytest.param(_PIN, {}, True, id="pin refused, read every org before"),
+        pytest.param(_PIN, {"dfe_org_acme": "other"}, True, id="pin refused, moved org"),
+        pytest.param(_PIN, {"dfe_org_acme": "acme"}, False, id="pin refused, held already"),
+        pytest.param(_GRANT, {}, True, id="grant refused, read every org before"),
+        pytest.param("", {}, False, id="nothing refused"),
+    ],
+)
+def test_a_user_not_held_to_its_orgs_is_dropped_where_its_pin_or_grant_fails(
+    tmp_path, refused, pins, dropped
+):
+    client = _Refusing(refused=refused, pins=pins)
+
+    _reconcile_acme(client, tmp_path)
+
+    assert ("DROP USER IF EXISTS `dfe_org_acme`" in client.executed) is dropped
+
+
+def test_a_user_is_pinned_under_each_setting_a_live_policy_reads(tmp_path):
+    held = [(tenant_policy_name(db, t), db, t) for db, t in ORG_TABLES]
+    client = _Refusing(refused=r"ALTER ROW POLICY .*`main`", held=held, setting="SQL_former")
+
+    _reconcile_acme(client, tmp_path)
+
+    (pinned,) = [stmt for stmt in client.executed if " SETTINGS SQL_" in stmt]
+    assert "SQL_current_tenant_id = 'acme' READONLY" in pinned
+    assert "SQL_former = 'acme' READONLY" in pinned
+
+
+def test_a_rename_is_seen_in_a_database_the_fence_does_not_reach():
+    held = [(tenant_policy_name("elsewhere", "t"), "elsewhere", "t")]
+    client = _DiscoveringAdminClient(held=held, setting="SQL_former", pinned=("dfe_org_acme",))
+
+    with pytest.raises(TenantSettingRenamedError, match="SQL_former"):
+        fence_tables(client, database="dfe")
+
+
+@pytest.mark.parametrize("refused", [r"ALTER ROW POLICY .*`main`", ""], ids=["refused", "taken"])
+def test_a_hunt_rule_does_not_read_a_table_whose_policy_still_denies(tmp_path, refused):
+    held = [(tenant_policy_name(db, t), db, t) for db, t in ORG_TABLES]
+    client = _Refusing(refused=refused, held=held, deny="main")
+
+    _reconcile_acme(client, tmp_path, runner=True)
+
+    rule = f"`{hunt_rule_role()}`"
+    reads = [s for s in client.executed if "SELECT ON `dfe`.`main`" in s and s.count(rule)]
+    assert bool(reads) is (not refused)
+
+
+@pytest.mark.parametrize("require_reads", [True, False])
+def test_a_results_table_still_to_be_made_is_read_where_the_caller_needs_it(require_reads):
+    client = _DiscoveringAdminClient()
+
+    fence_tables(
+        client,
+        database="dfe",
+        tables=["later"],
+        ahead={"later": True},
+        require_reads=require_reads,
+    )
+
+    grant = f"GRANT SELECT ON `dfe`.`later` TO `{hunt_rule_role()}`"
+    assert (grant in client.executed) is require_reads

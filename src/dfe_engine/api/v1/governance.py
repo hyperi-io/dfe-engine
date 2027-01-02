@@ -112,7 +112,7 @@ from dfe_engine.source.flow import stage_instance_ceiling
 from dfe_engine.source.site_writes import SourceBoundError
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
-from dfe_engine.yaml_utils import YAMLError
+from dfe_engine.yaml_utils import YAMLError, YamlValueError, YamlWriteError
 
 _POLICY_CLASS = "policies"
 
@@ -721,6 +721,8 @@ def delete_policy(name: str, user: CurrentUser, request: Request, response: Resp
         gc.get(_POLICY_CLASS, name)
     except ResourceNotFoundError as exc:
         raise ProblemError(404, str(exc), code="not_found") from exc
+    except UnreadableResourceError, YAMLError, UnicodeDecodeError, YamlValueError:
+        pass  # The delete is what repairs it.
 
     def _write(branch: str):
         return gc.delete(_POLICY_CLASS, name, user.user_id, branch=branch)
@@ -959,7 +961,9 @@ def put_hunt_schedule(
             guard = (user.user_id, message, base, branch)
             try:
                 return gc.set_key(*target, SCHEDULE_KEY, value, *guard)
-            except UnreadableResourceError, YAMLError, UnicodeDecodeError:
+            except YamlWriteError:
+                raise  # the other keys read fine, so replacing the file would lose them
+            except UnreadableResourceError, YAMLError, UnicodeDecodeError, YamlValueError:
                 # A file holding no mapping has no other key to keep.
                 return gc.put(*target, {SCHEDULE_KEY: value}, *guard)
 

@@ -18,6 +18,7 @@ asserted the same way, because a wrong one lands a record in another org.
 """
 
 import contextlib
+import copy
 import json
 import sqlite3
 from dataclasses import replace
@@ -40,6 +41,7 @@ from dfe_engine.orgs.tenant_scope import tenant_ids_by_org
 from dfe_engine.services.registry import judge_config
 from dfe_engine.settings import WecSettings
 from dfe_engine.source.alignment import MixedConnectorTypesError
+from dfe_engine.source.models import Source
 
 from .conftest import FakeRegistry, deployment
 
@@ -1673,3 +1675,81 @@ def test_an_external_topics_value_of_another_form_counts_as_none(stored):
     found = routing.compare(catalogue.descriptor(LOADER), doc, compiled)
 
     assert found.compiled == {"routing": {}}
+
+
+def _windows(name: str, host: str) -> IngestCredential:
+    row = {"ca_files": ["/ca.pem"], "names": [host]}
+    return IngestCredential.model_validate(
+        {"name": name, "org": "beta", "orgs": ["beta"], "default_org": "beta", "wec": row}
+    )
+
+
+@pytest.mark.parametrize("readable", [(), ("w",)], ids=["the-only-one", "beside-another"])
+def test_an_unreadable_credential_keeps_its_windows_listener(source_registry, settings, readable):
+    settings.ingest.wec = WecSettings(cert_file="/c.pem", key_file="/k.pem")
+    credentials = [_windows(name, f"{name}.acme.example") for name in ("w", "x")]
+    held = replace(TENANCY, credentials=(*TENANCY.credentials, *credentials))
+    broken = replace(
+        TENANCY,
+        credentials=(*TENANCY.credentials, *(c for c in credentials if c.name in readable)),
+        unreadable_credentials=frozenset({"w", "x"} - set(readable)),
+    )
+    app = catalogue.descriptor(RECEIVER)
+    doc = instances.initial_overlay(instances.instance_of(RECEIVER, "default"))
+    routing.sync(app, doc, source_registry, settings, tenancy=held)
+    before = copy.deepcopy(get_path(doc, "config.wec"))
+    assert [row["credential"] for row in before["listeners"][0]["identities"]] == ["w", "x"]
+
+    routing.sync(app, doc, source_registry, settings, tenancy=broken)
+
+    assert get_path(doc, "config.wec") == before
+
+    disabled = tuple(org.model_copy(update={"enabled": org.name != "beta"}) for org in broken.orgs)
+    unread = replace(broken, orgs=disabled, credentials=TENANCY.credentials)
+    routing.sync(app, doc, source_registry, settings, tenancy=unread)
+
+    assert not get_path(doc, "config.wec.listeners", default=None)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [{"writes": [None]}, {"forwards": 3}],
+    ids=["a-write-that-is-no-mapping", "forwards-a-number"],
+)
+def test_a_stored_binding_of_the_wrong_shape_is_not_kept(source_registry, settings, stored):
+    tenancy = replace(TENANCY, unreadable_credentials=frozenset({"south", "west"}))
+    app = catalogue.descriptor(RECEIVER)
+    doc = instances.initial_overlay(instances.instance_of(RECEIVER, "default"))
+    west = {"orgs": ["beta"], "default_org": "beta"}
+    bound = {"south": {"relay": stored}, "west": west}
+    set_path(doc, "config.ingest_bindings.credentials", bound)
+
+    routing.sync(app, doc, source_registry, settings, tenancy=tenancy)
+
+    assert "relay" not in get_path(doc, "config.ingest_bindings.credentials.south")
+    assert get_path(doc, "config.ingest_bindings.credentials.west") == west
+
+
+def test_a_stored_topic_with_no_org_is_not_kept(settings, monkeypatch):
+    external = Source.model_validate(
+        {
+            "source": "theirs",
+            "state": "active",
+            "deployed_version": "1.0.0",
+            "external": {"org": "acme"},
+        }
+    )
+    app = catalogue.descriptor(LOADER)
+    doc = instances.initial_overlay(instances.instance_of(LOADER, "default"))
+    set_path(doc, "config.routing.external_topics", [{"source": "theirs"}])
+    tenancy = Tenancy(unreadable=frozenset({"acme"}))
+    logged: list[str] = []
+    monkeypatch.setattr(
+        "dfe_engine.services.source_routing.logger.warning", lambda text, **_: logged.append(text)
+    )
+
+    found = routing.status(app, doc, FakeRegistry([external]), settings, tenancy=tenancy)
+    routing.apply(app, doc, found.compiled)
+
+    assert get_path(doc, "config.routing.external_topics") is None
+    assert any("'theirs'" in line and "orgs/acme.yaml" in line for line in logged)

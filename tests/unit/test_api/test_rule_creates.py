@@ -12,6 +12,7 @@ writes in the gap between the app's check of a name and its commit or push.
 """
 
 import contextlib
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,14 +22,15 @@ import pytest
 from dulwich import porcelain
 from dulwich.refs import Ref
 
-from dfe_engine.api.deps import get_rule_registry
+from dfe_engine.api.deps import AuthContext, get_rule_registry
+from dfe_engine.api.v1.rule_creates import _is_author
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.rule_model import Rule
-from dfe_engine.hunts.rule_registry import RuleRegistry
+from dfe_engine.hunts.rule_registry import PendingRule, RuleRegistry
 from tests.support.deploy_remote import seeded_remote
 from tests.support.held_callers import define_role
 from tests.support.present import present
@@ -542,3 +544,15 @@ def _update_branch(replicas: _Replicas, branch: str) -> None:
     porcelain.merge(path, main, author=b"forge <f@f>", committer=b"forge <f@f>")
     porcelain.push(path, replicas.remote, f"refs/heads/{branch}".encode())
     porcelain.checkout(path, main)
+
+
+@pytest.mark.parametrize(
+    ("made", "author"),
+    [(99.5, True), (100.85, True), (101.0, False), (math.inf, False)],
+    ids=["earlier", "in the commit's second", "the next second", "unknown"],
+)
+def test_the_author_of_a_waiting_rule_was_made_before_its_commit(made, author):
+    pending = PendingRule(name="a", branch="b", actor="amy", committed_at=100)
+    user = AuthContext(user_id="amy", roles=[])
+
+    assert _is_author(pending, user, made) is author

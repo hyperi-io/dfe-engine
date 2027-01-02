@@ -29,7 +29,7 @@ from dfe_engine.feeds.types import (
 )
 from dfe_engine.fieldmap.models import LogSources, Renames, Values
 from dfe_engine.fieldmap.registry import FieldMapRegistry
-from dfe_engine.sigma import convert, feed_type
+from dfe_engine.sigma import condition, convert, feed_type
 from dfe_engine.sigma.feed_type import SigmaFeedType
 from dfe_engine.source.models import SourceWriteRequest, source_from_write
 
@@ -101,6 +101,10 @@ def _view(taxonomy: str | None, columns: str = "_json _org_id", name: str = "eve
         pytest.param("title: Bug report\nabout: Say what broke\n", [], id="a_title_alone"),
         pytest.param("id: my-workflow\non: push\n", [], id="an_id_alone"),
         pytest.param("- a\n- b\n", [], id="a_list"),
+        pytest.param("a: &a {b: 1, <<: *a}\n", [], id="a_mapping_merging_itself"),
+        pytest.param(
+            "a: &a {b: 1, <<: &c {<<: *a}}\nd: *c\n", [], id="mappings_merging_each_other"
+        ),
         pytest.param(
             "title: a\ndetection:\n    s:\n        a: b\n    condition: s\n",
             [""],
@@ -161,6 +165,60 @@ _FEWER_ALIASES = _aliases(5)
 def test_a_file_that_cannot_be_read_says_so(sigma, text: str):
     with pytest.raises(UnreadableFileError):
         sigma.parse("a.yml", text)
+
+
+@pytest.mark.parametrize(
+    "merges",
+    [
+        pytest.param("- {<<: *b}\n" * 250, id="in_many_mappings"),
+        pytest.param(f"- {{<<: [{', '.join(['*b'] * 250)}]}}\n", id="many_times_in_one"),
+    ],
+)
+def test_merge_keys_are_measured_before_they_are_merged(sigma, merges: str):
+    keys = ", ".join(f"k{n}: 1" for n in range(1000))
+
+    with pytest.raises(UnreadableFileError, match="merge keys"):
+        sigma.parse("a.yml", f"b: &b {{{keys}}}\nm:\n{merges}")
+
+
+def test_a_condition_changed_by_hand_is_told_from_one_bind_wrote(sigma):
+    bound = sigma.bind(_rule(), (), _view("windows"))
+
+    assert sigma.is_edited(bound.block, bound.where_clause) is False
+    assert sigma.is_edited(bound.block, f"{bound.where_clause} AND 1") is True
+    assert sigma.is_edited(bound.block | {"fields": []}, bound.where_clause) is True
+
+
+def test_other_yaml_with_a_filter_key_holds_no_rule(sigma):
+    assert sigma.parse("settings.yaml", "filter: enabled\n") == []
+
+
+@pytest.mark.parametrize("text", ["- a\n", "a: " + "[" * 5000 + "]" * 5000, _ALIASES])
+def test_an_edit_that_is_no_rule_is_refused(sigma, text: str):
+    with pytest.raises(ValueError, match=r"rule|values|nest"):
+        sigma.describe(text)
+    assert isinstance(sigma.bind(text, (), _view("windows")), Rejected)
+
+
+def test_a_selection_named_over_and_over_is_refused_before_it_is_written_out(
+    sigma, monkeypatch: pytest.MonkeyPatch
+):
+    def convert(*_args):
+        raise AssertionError("written out")
+
+    monkeypatch.setattr(condition.TreeBackend, "convert", convert)
+    values = ", ".join(["x"] * 3000)
+    named = " or ".join(["s", "1 of s*", "all of them"] * 30)
+
+    bound = sigma.bind(
+        f"title: a\nlogsource: {{category: process_creation, product: windows}}\n"
+        f"detection: {{s: {{Image: [{values}]}}, condition: {named}}}\n",
+        (),
+        _view("windows"),
+    )
+
+    assert isinstance(bound, Rejected)
+    assert "tests" in bound.reason
 
 
 def test_a_collection_is_measured_as_it_is_merged(sigma, monkeypatch: pytest.MonkeyPatch):

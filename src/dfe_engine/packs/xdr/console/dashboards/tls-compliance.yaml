@@ -7,8 +7,9 @@
 # Copyright: (c) 2026 HYPERI PTY LIMITED
 
 # A check's record comes once a day, so one more than 26 hours older than the range's end reads
-# No report, never a pass, as does a host with none. Host names are compared without case, in full
-# or by first label where one side has no domain.
+# No report, never a pass, as does a host with none. A host with check sets on both sides of that
+# reads Partly reported, unless a newer set failed or checked nothing. Host names are compared
+# without case, in full or by first label where one side has no domain.
 name: TLS compliance
 tags: [xdr]
 filters:
@@ -102,7 +103,8 @@ tiles:
           SELECT argMax(name, last_record) AS host,
                  multiIf(countIf(code IN ('checks_error', 'profile_error', 'untrusted', 'error')) > 0, 'Nothing checked',
                          countIf(code = 'fail' OR (code = '' AND failed_checks > 0)) > 0, 'Fail',
-                         countIf(code = 'stale') > 0 OR max(last_record) < $__toTime - INTERVAL 26 HOUR, 'No report',
+                         countIf(code = 'stale') > 0 AND countIf(scanned >= $__toTime - INTERVAL 26 HOUR) > 0, 'Partly reported',
+                         max(scanned) < $__toTime - INTERVAL 26 HOUR OR max(last_record) < $__toTime - INTERVAL 26 HOUR, 'No report',
                          countIf(code = 'unknown') > 0, 'Unknown',
                          countIf(code = 'warn') > 0, 'Warning',
                          countIf(code = 'met') > 0, 'Pass',
@@ -159,8 +161,8 @@ tiles:
                      AND has(arrayMap(x -> splitByChar('.', x)[1], listed), lower(host_name)))
           GROUP BY lower(host_name)
         )
-        ORDER BY indexOf(['Nothing checked', 'Fail', 'No report', 'No scan', 'Unknown', 'Warning'], state) = 0,
-                 indexOf(['Nothing checked', 'Fail', 'No report', 'No scan', 'Unknown', 'Warning'], state),
+        ORDER BY indexOf(['Nothing checked', 'Fail', 'No report', 'Partly reported', 'No scan', 'Unknown', 'Warning'], state) = 0,
+                 indexOf(['Nothing checked', 'Fail', 'No report', 'Partly reported', 'No scan', 'Unknown', 'Warning'], state),
                  host
         LIMIT 500
   - id: unchecked

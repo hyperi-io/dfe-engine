@@ -199,9 +199,18 @@ def set_var_governed(
     )
 
     def _write(branch: str):
-        return gc.set_key(
-            cls, name, path, value, user.user_id, message=msg, base_revision=if_match, branch=branch
-        )
+        def _over(base: str | None):
+            return gc.set_key(
+                cls, name, path, value, user.user_id, message=msg, base_revision=base, branch=branch
+            )
+
+        def _over_head():
+            # Bound to a head, so another replica's change to the same file isn't written over.
+            with gc.reading():
+                head = gc.head_revision()
+            return _over(head)
+
+        return _over(if_match) if if_match else gc.retry_on_conflict(_over_head)
 
     # The review PR's text leaves the deploy repo, so a credential is named, not shown.
     shown = contract.shown_var(stored, path, value)

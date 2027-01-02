@@ -20,6 +20,8 @@ _OFS_DELTA = 6
 _REF_DELTA = 7
 # A delta's header: the size of its base and of what it makes, each in under ten bytes.
 _HEAD = 20
+# The bytes of the longest delta offset a 64-bit pack can hold.
+_OFFSET = 10
 
 
 class PackTooLargeError(ValueError):
@@ -111,8 +113,12 @@ def check_pack(stream: BinaryIO, *, most_bytes: int, most_object: int, most_obje
             if shift > 63:
                 raise PackTooLargeError("an object's size is past any size")
         if kind == _OFS_DELTA:
-            while reader.take(1)[0] & 0x80:
-                pass
+            # Each byte taken copies what the reader holds.
+            for _byte in range(_OFFSET):
+                if not reader.take(1)[0] & 0x80:
+                    break
+            else:
+                raise PackTooLargeError("a delta's offset is past any size")
         elif kind == _REF_DELTA:
             reader.take(20)
         total += size

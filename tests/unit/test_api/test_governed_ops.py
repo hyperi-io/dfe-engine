@@ -58,6 +58,31 @@ class TestTier1HelmVars:
         files = client.get("/api/v1/helm/files", headers=admin_headers)
         assert files.json()["items"] == ["receiver-default"]
 
+    def test_a_var_write_keeps_a_change_made_after_its_read(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        gc = _wire_gitcrud(app, tmp_path)
+        gc.put("helmvars", "receiver-default", {"other": 1}, actor="a")
+        dump = gc._yaml
+        raced = []
+
+        def _another_writer_lands(*args):
+            if not raced:
+                raced.append(True)
+                gc.put("helmvars", "receiver-default", {"other": 2}, actor="b")
+            return dump(*args)
+
+        monkeypatch.setattr(gc, "_yaml", _another_writer_lands)
+
+        resp = client.put(
+            "/api/v1/helm/files/receiver-default/vars/keda.maxReplicas",
+            json={"value": 10},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert gc.get("helmvars", "receiver-default") == {"other": 2, "keda": {"maxReplicas": 10}}
+
     def test_replicacount_rejected(self, client, app, admin_headers, tmp_path):
         _wire_gitcrud(app, tmp_path)
         resp = client.put(
@@ -306,6 +331,22 @@ class TestTier2Actions:
         detail = client.get("/api/v1/governance/policies/lock", headers=admin_headers)
         assert detail.status_code == 200
         assert detail.json()["protected"] == body["protected"]
+
+    @pytest.mark.parametrize(
+        "content",
+        ["protected: [\n", "- a\n", "protected: []\nsince: 2026-13-45\n"],
+        ids=["not_yaml", "not_a_mapping", "unbuildable_value"],
+    )
+    def test_a_policy_that_cant_be_read_can_be_deleted(
+        self, client, app, admin_headers, tmp_path, content
+    ):
+        gc = _wire_gitcrud(app, tmp_path)
+        gc.repo.publish({"governance/policies/torn.yaml": content}, "a hand edit")
+
+        resp = client.delete("/api/v1/governance/admin/policies/torn", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        assert gc.list("policies") == []
 
     def test_get_missing_policy_404(self, client, app, admin_headers, tmp_path):
         _wire_gitcrud(app, tmp_path)

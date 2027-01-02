@@ -82,8 +82,8 @@ def _map_files(directory: Path | None) -> dict[str, Path]:
         return {}
     return {
         f"{path.parent.name}/{path.stem}": path
-        for path in sorted(directory.glob("*/*.yaml"))
-        if STANDARD_NAME_PATTERN.match(path.parent.name)
+        for path in sorted(directory.glob("*/*"))
+        if path.suffix in (".yaml", ".yml") and STANDARD_NAME_PATTERN.match(path.parent.name)
     }
 
 
@@ -427,13 +427,16 @@ class FieldMapRegistry:
             raise FieldMapReadOnlyError("no operator field-map directory is configured")
         table = self._table_name(standard, source)
         name = source if source else DEFAULT_MAP_NAME
-        yaml_path = self._directory / standard / f"{name}.yaml"
+        # The store reads either suffix, so a delete takes both.
+        paths = [self._directory / standard / f"{name}{end}" for end in (".yaml", ".yml")]
+        found = [path for path in paths if path.exists()]
 
-        if not yaml_path.exists():
-            logger.warning(f"Field map file does not exist: {yaml_path}")
+        if not found:
+            logger.warning(f"Field map file does not exist: {paths[0]}")
             return
 
-        yaml_path.unlink()
+        for path in found:
+            path.unlink()
 
         self._refresh()
 

@@ -578,11 +578,19 @@ class TestOnCompose:
 
         assert bool(refusal) is read
 
-    @pytest.mark.parametrize("text", ["${DLQ_MODE}", "file_only #kafka_only"])
-    def test_a_value_compose_may_rewrite_is_refused(self, crud, compose, text):
-        refusal = _refusal(crud, RECEIVER, {"extraEnv.DFE_RECEIVER_DLQ_MODE": text})
+    @pytest.mark.parametrize(
+        ("name", "text"),
+        [
+            ("DFE_RECEIVER_DLQ_MODE", "${DLQ_MODE}"),
+            ("DFE_RECEIVER_DLQ_MODE", "file_only #kafka_only"),
+            ("DFE_RECEIVER_DLQ_ENABLED", "${DLQ_ENABLED:-false}"),
+            ("DFE_RECEIVER_DLQ_ENABLED", "false # off"),
+        ],
+    )
+    def test_a_value_compose_may_rewrite_is_refused(self, crud, compose, name, text):
+        refusal = _refusal(crud, RECEIVER, {f"extraEnv.{name}": text})
 
-        assert "DFE_RECEIVER_DLQ_MODE holds" in refusal
+        assert f"{name} holds" in refusal
         assert _refusal(crud, RECEIVER, {"extraEnv.OTHER": text}) == ""
 
     def test_a_stack_that_renders_no_config_is_not_judged(self, crud, compose):
@@ -639,6 +647,13 @@ class TestOnCompose:
         assert service in _create_refusal(crud, compose)
         assert _refusal(crud, service, {**wrong, "replicaCount": 3}, second) == ""
         crud.delete(instances.HELMVARS_CLASS, _name(service), ACTOR)
+
+    @pytest.mark.parametrize("service", TRANSFORMS)
+    def test_the_first_overlay_of_a_transform_is_judged_over_its_base(self, crud, compose, service):
+        _base(compose, service, "source:\n  acknowledgements:\n    enabled: false\n")
+
+        assert "source.acknowledgements.enabled" in _refusal(crud, service)
+        assert _refusal(crud, service, {"config.source.acknowledgements.enabled": True}) == ""
 
     def test_a_fault_in_one_transform_stands_for_no_other(self, crud, compose):
         service, wrong = TRANSFORMS[0], {"config.source.acknowledgements.enabled": False}
@@ -852,6 +867,7 @@ OVERRIDES = [
     pytest.param("extraEnv.DFE_RECEIVER__INGEST_BINDINGS__CREDENTIALS", "x", id="two-underscores"),
     pytest.param("extraEnv.dfe_receiver_Ingest_Bindings", "x", id="mixed-case"),
     pytest.param("extraEnv.ZZ", "1\nDFE_RECEIVER_INGEST_BINDINGS__LISTENERS=x", id="second-line"),
+    pytest.param("extraEnv.ZZ", "1\nexport\tDFE_RECEIVER_INGEST_BINDINGS__X=x", id="export-tab"),
 ]
 
 
@@ -996,3 +1012,11 @@ def test_a_write_in_a_batch_is_judged_before_the_commit(crud, settings):
         crud.put(instances.HELMVARS_CLASS, _name(RECEIVER), _doc(RECEIVER, OFF), ACTOR)
 
     assert crud.list(instances.HELMVARS_CLASS) == []
+
+
+def test_a_direct_deployment_s_loader_acknowledges_grpc(crud, settings):
+    settings.transport.default = "direct"
+
+    refusal = _refusal(crud, LOADER, {"config.grpc.acknowledgements.enabled": False})
+
+    assert "grpc.acknowledgements.enabled" in refusal

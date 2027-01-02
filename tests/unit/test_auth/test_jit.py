@@ -31,6 +31,7 @@ from dfe_engine.auth.jit import (
 from dfe_engine.auth.membership import groups_held
 from dfe_engine.auth.models import AuthenticationError
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.hyperdx.client import HyperDXClient
 from tests.support.failing_stores import StampFailingAccountStore
 from tests.support.loopback import CountingListener
@@ -72,6 +73,21 @@ def stores(tmp_path):
         groups.create(name, roles=[role], source_provider="entra", source_id=name)
     groups.update("acme-viewers", org_ids=["acme"])
     return accounts, groups
+
+
+def test_an_account_signs_in_while_the_delete_marks_cannot_be_read(stores, monkeypatch):
+    accounts, groups = stores
+    accounts.create("jane", "")
+    jit = JitProvisioner(account_store=accounts, group_store=groups)
+
+    def refuse(_markers):
+        raise SavedObjectsLeftError("deletes whose marks can't be read")
+
+    monkeypatch.setattr(accounts.deletes, "claimed", refuse)
+
+    asyncio.run(jit.finish_earlier_deletes("jane"))
+    with pytest.raises(SavedObjectsLeftError):
+        asyncio.run(jit.finish_earlier_deletes("new"))
 
 
 def refusals(events: list[dict]) -> list[tuple[str, str, str]]:

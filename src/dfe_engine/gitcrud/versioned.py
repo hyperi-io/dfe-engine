@@ -64,8 +64,8 @@ def list_versions(crud: GitCrud, cls: str, name: str) -> list[int]:
     except ResourceNotFoundError:
         return []
     try:
-        return sorted(int(key) for key in envelope.get(VERSIONS_KEY) or {})
-    except (TypeError, ValueError) as exc:
+        return sorted(int(key) for key in (envelope.get(VERSIONS_KEY) or {}).keys())
+    except (AttributeError, TypeError, ValueError) as exc:
         raise ValueError(
             "resource carries a self-managed (non-integer) version envelope; "
             "its lifecycle is owned by its own model"

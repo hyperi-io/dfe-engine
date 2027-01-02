@@ -222,6 +222,7 @@ class TestVectorYaml:
         assert result.status is dryrun.DryRunStatus.UNSUPPORTED
         assert "transforms" in result.message
 
-    def test_invalid_yaml_is_unsupported_not_a_crash(self):
-        result = dryrun.run_language("yaml", "type: [unclosed\n", EVENTS, enabled=True)
+    @pytest.mark.parametrize("text", ["type: [unclosed\n", "made: 2020-99-99\n"])
+    def test_invalid_yaml_is_unsupported_not_a_crash(self, text: str):
+        result = dryrun.run_language("yaml", text, EVENTS, enabled=True)
         assert result.status is dryrun.DryRunStatus.UNSUPPORTED

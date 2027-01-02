@@ -13,6 +13,7 @@ from dfe_engine.hunts.alert import (
     AlertDestinationRegistry,
     AlertDispatcher,
     AlertTrigger,
+    UnreadableDestinationError,
     build_alert_config,
 )
 from dfe_engine.secrets import build_secrets
@@ -732,3 +733,16 @@ class TestAlertDestinationNames:
         finally:
             r.close()
         assert planted.exists()
+
+
+def test_a_destination_secret_that_is_not_text_reads_as_unreadable_and_can_be_removed(tmp_path):
+    registry = _engine_registry(tmp_path)
+    registry.add(AlertDestination(name="oncall", url="json://hooks.example.com/a"))
+    stored = [p for p in (tmp_path / "secrets").rglob("*") if p.is_file()]
+    assert stored
+    for path in stored:
+        path.write_bytes(b"\xff\xfe\x00")
+
+    with pytest.raises(UnreadableDestinationError):
+        registry.get("oncall")
+    assert registry.remove("oncall") is True

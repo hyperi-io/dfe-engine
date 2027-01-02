@@ -34,6 +34,7 @@ from dfe_engine.feeds.types import (
     refuse_deep,
 )
 from dfe_engine.fieldmap.registry import FieldMapError, FieldMapRegistry
+from dfe_engine.sigma.bound_condition import from_yaml
 from dfe_engine.sigma.convert import (
     NoReadableFieldError,
     TuningFieldError,
@@ -47,6 +48,7 @@ from dfe_engine.sigma.rule_fields import RuleFields
 from dfe_engine.sigma.source_mapper import rule_fields, serves
 from dfe_engine.sigma.tuning import rule_id
 from dfe_engine.source.models import Source
+from dfe_engine.yaml_utils import YamlLimitError, refuse_nested
 
 SIGMA = "sigma"
 
@@ -107,13 +109,30 @@ class SigmaFeedType:
             raise UnreadableFileError(f"{type(exc).__name__}: {str(exc)[:200]}") from exc
 
     def describe(self, body: str) -> Item:
-        """Return the title, level, author and tags of one rule."""
+        """Return the title, level, author and tags of one rule.
+
+        Raises:
+            UnreadableFileError: The text nests too deep, or isn't a rule.
+            ValueError: It expands too far.
+            yaml.YAMLError: It isn't YAML.
+        """
         read = None if self._read is None else self._read.get(body)
-        return _item(read[0] if isinstance(read, tuple) else self._load(body), body)
+        rule = read[0] if isinstance(read, tuple) else self._load(body)
+        if not isinstance(rule, dict):
+            raise UnreadableFileError("the text isn't a Sigma rule")
+        return _item(rule, body)
 
     def touches(self, tuning: Tuning, item: Item) -> bool:
         """Return whether the filter's log source and rules take in this rule."""
         return tuning.held.touches(item)
+
+    def is_edited(self, block: Mapping[str, Any], where_clause: str) -> bool:
+        """Return whether the condition or its ``where_clause`` was changed by hand."""
+        try:
+            return from_yaml(dict(block), where_clause) is None
+        except ValueError:
+            # Its hash holds, so the engine wrote it, in a form it no longer reads.
+            return False
 
     def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
         """Bind one rule to *source*, with each filter's condition joined to its own."""
@@ -181,7 +200,13 @@ class SigmaFeedType:
         return found
 
     def _load(self, body: str) -> Any:
-        return yaml.load(body, Loader=StrictLoader)  # noqa: S506, RUF100 - StrictLoader is a SafeLoader
+        try:
+            refuse_nested(body, "the rule")
+        except YamlLimitError as exc:
+            raise UnreadableFileError(str(exc)) from None
+        rule = yaml.load(body, Loader=StrictLoader)  # noqa: S506, RUF100 - StrictLoader is a SafeLoader
+        refuse_deep(rule)
+        return rule
 
     def _parsed(self, body: str) -> _Read:
         try:
@@ -228,10 +253,11 @@ def _with_requirement(error: Exception, rule: Mapping[str, Any]) -> str:
 
 
 def _rules(text: str) -> list[Item]:
+    refuse_nested(text, "the file")
     docs = list(yaml.load_all(text, Loader=StrictLoader))
     refuse_deep(docs)
     mappings = [doc for doc in docs if isinstance(doc, dict)]
-    if any("filter" in doc for doc in mappings):
+    if any("logsource" in doc and isinstance(doc.get("filter"), dict) for doc in mappings):
         raise UnreadableFileError("a Sigma filter goes in rule_tunings, not in a feed")
     collected = any("action" in doc for doc in mappings)
     if collected:

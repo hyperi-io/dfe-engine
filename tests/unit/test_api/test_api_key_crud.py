@@ -270,7 +270,7 @@ class TestRevokeAPIKey:
         assert "revoke-key" not in names
 
     @pytest.mark.parametrize("content", ["groups: [", "name: [1]\ngroups: 3\n", ""])
-    def test_a_damaged_key_file_answers_503_to_the_list_and_the_revoke(
+    def test_a_damaged_key_file_is_left_out_of_the_list_and_stops_no_revoke(
         self, client, app, admin_headers, content
     ):
         created = client.post("/api/v1/auth/api-keys", json={"name": "kept"}, headers=admin_headers)
@@ -281,11 +281,10 @@ class TestRevokeAPIKey:
         listed = client.get("/api/v1/auth/api-keys", headers=admin_headers)
         revoked = client.delete(f"/api/v1/auth/api-keys/{short_token}", headers=admin_headers)
 
-        for resp in (listed, revoked):
-            assert resp.status_code == 503, resp.text
-            assert resp.json()["code"] == "service_unavailable"
-            assert "API key file 'broken.yaml' does not load" in resp.json()["detail"]
-        assert app.state.api_key_store.get("kept") is not None
+        assert [key["name"] for key in listed.json()["items"]] == ["kept"]
+        assert revoked.status_code == 204, revoked.text
+        assert app.state.api_key_store.get("kept") is None
+        assert damaged.read_text(encoding="utf-8") == content
 
     def test_revoke_nonexistent_returns_404(self, client, admin_headers):
         resp = client.delete("/api/v1/auth/api-keys/deadbeef", headers=admin_headers)

@@ -282,6 +282,8 @@ class AccountStore:
             refuse a batch before applying any of it.
         unsettled: The live password hash of each account a start kept it for because
             the deploy repo's reviews couldn't be read, by username.
+        unpublished: The hash config gave each account at a start, where the deploy
+            repo's copy didn't load and so doesn't have it, by username.
     """
 
     def __init__(self, accounts_dir: Path, *, admin_name: str = "") -> None:
@@ -291,6 +293,7 @@ class AccountStore:
         self._links = self._dir / "links"
         self.protected = resolve_floor(admin_name)
         self.unsettled: dict[str, str] = {}
+        self.unpublished: dict[str, str] = {}
         self._ignores_case = _ignores_case(self._dir)
         # Each account file's stamp when it was last read, and the account it held if it loads.
         self._kept: dict[str, tuple[_Stamp | None, Account | None]] = {}
@@ -396,7 +399,7 @@ class AccountStore:
                 return twin
         # case_twin reports only another case, so the exact name is looked up in both directories.
         name = self._path(username).name
-        if _holds_account(self._dir / name) or _holds_account(self._links / name):
+        if holds_content(self._dir / name) or holds_content(self._links / name):
             return username
         return None
 
@@ -409,7 +412,7 @@ class AccountStore:
             try:
                 with open(path, encoding="utf-8") as f:
                     fcntl.flock(f, fcntl.LOCK_SH)
-                    if still_named(f.fileno(), path) and not _holds_account(path):
+                    if still_named(f.fileno(), path) and not holds_content(path):
                         return True
             except FileNotFoundError, NotADirectoryError:
                 continue
@@ -483,25 +486,29 @@ class AccountStore:
         return self._read(path)
 
     def list(self) -> builtins.list[Account]:
-        """Return all accounts in the store.
+        """Return the accounts :meth:`scan` yields, as a list.
 
         Returns:
             List of Account objects, ordered by filename. An account deleted while
-            the list is read is absent from it.
+            the list is read is absent from it, and so is one whose file doesn't load.
         """
         return builtins.list(self.scan())
 
-    def scan(self, *, skip_unreadable: bool = False) -> Iterator[Account]:
+    def scan(self, *, skip_unreadable: bool = True) -> Iterator[Account]:
         """Yield accounts one file at a time, so a caller that stops early reads no more.
 
         A file deleted between the directory listing and its read (a soft-delete
         renames the account) is skipped, not raised, and so is an empty one.
 
         Args:
-            skip_unreadable: Log and skip a file that doesn't load, instead of raising.
+            skip_unreadable: Log and skip a file that doesn't load. Pass False where a
+                missing account would let somebody do what they may not.
 
         Yields:
             Each stored Account, ordered by filename.
+
+        Raises:
+            AccountFileError: A file doesn't load and *skip_unreadable* is False.
         """
         paths = [*self._dir.glob("*.yaml"), *self._links.glob("*.yaml")]
         for path in sorted(paths, key=_file_name):
@@ -564,6 +571,21 @@ class AccountStore:
             updates = _access_updates(account, fields)
             account = account.model_copy(update={**updates, "updated_at": _now()})
             self._write(path, account)
+        return account
+
+    def merge(self, username: str, change: Callable[[Account], Account]) -> Account:
+        """Store what *change* makes of *username*'s account as it is stored now, under its lock.
+
+        It may write a recovery credential the floor would refuse, as :meth:`put` does for a
+        reconcile. Returning the account it was given writes nothing.
+
+        Raises:
+            KeyError: If no account with *username* exists.
+        """
+        with self._changing(username) as (path, stored):
+            account = change(stored)
+            if account is not stored:
+                self._write(path, account)
         return account
 
     def change_identities(
@@ -853,7 +875,7 @@ class AccountStore:
         name = self._path(username).name
         for directory in (self._dir, self._links):
             path = directory / name
-            if not _holds_account(path):
+            if not holds_content(path):
                 continue
             # A case-blind filesystem opens bob.yaml for Bob, so the entry's own name must match.
             if self._ignores_case and name not in os.listdir(directory):
@@ -949,7 +971,7 @@ def write_unless_held(path: Path, text: str) -> None:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     with _locked(path) as f:
-        if _holds_account(path):
+        if holds_content(path):
             raise FileExistsError(path)
         try:
             f.truncate(0)
@@ -1021,7 +1043,7 @@ def _yaml_entries(directory: Path) -> builtins.list[os.DirEntry[str]]:
         return []
 
 
-def _holds_account(path: Path) -> bool:
+def holds_content(path: Path) -> bool:
     """Whether *path* is a file with more than space, comments and ``---`` in it, even one that doesn't load."""
     try:
         return bool(yaml_load_cached(path))
@@ -1175,7 +1197,12 @@ def soft_delete_account(
     )
     store.put(rewritten)
     # Old key must go. The account now lives only under the anonymized name.
-    store.delete(username, around_unlink=around_unlink)
+    try:
+        store.delete(username, around_unlink=around_unlink)
+    except Exception:
+        if store._stored(username) is not None:
+            store._unlink(anonymized, store._path(anonymized))
+        raise
     delete_link_records(store, existing)
     return rewritten
 

@@ -237,6 +237,55 @@ def test_a_dial_never_creates_an_instance_the_instance_api_would_refuse(
     assert set(crud.list("helmvars")) == names_before
 
 
+@pytest.mark.parametrize(
+    ("name", "stored", "path", "values", "refused"),
+    [
+        (
+            "receiver-default",
+            {"config": {"kafka": {"brokers": "a", "sasl": {"password": "s3cret"}}}},
+            "config.kafka.brokers",
+            {"first": "a", "second": "b"},
+            contract.CredentialReentryError,
+        ),
+        (
+            FETCHER_OVERLAY,
+            None,
+            "replicaCount",
+            {"first": {"$unset": True}, "second": 3},
+            ActionForbiddenError,
+        ),
+    ],
+    ids=["a moved address", "a new instance"],
+)
+def test_preview_reports_what_invoke_refuses_under_each_branch(
+    crud, name, stored, path, values, refused
+):
+    store = ActionStore(crud, instance_ceiling=lambda _app: None)
+    if stored is not None:
+        crud.put("helmvars", name, stored, actor="admin")
+    action = ActionDef.model_validate(
+        {
+            "name": "branches",
+            "params": {"mode": {"type": "enum", "values": ["first", "second"], "default": "first"}},
+            "changes": [
+                {
+                    "cls": "helmvars",
+                    "name": name,
+                    "path": path,
+                    "value": {"$param": "mode", "map": values},
+                }
+            ],
+        }
+    )
+    store.save(action, actor="admin")
+
+    (error,) = store.preview(action)[1]
+
+    assert "map branch 'second'" in error
+    with pytest.raises(refused):
+        store.invoke("branches", actor="bob", params={"mode": "second"})
+
+
 def test_the_shipped_pause_dial_previews_clean_and_its_diff_is_what_the_commit_writes(
     store, crud, tmp_path
 ):

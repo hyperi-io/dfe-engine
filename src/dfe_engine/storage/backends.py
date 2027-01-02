@@ -390,9 +390,7 @@ def get_storage_backend(
         logger.info(f"Auto-detected S3 storage backend for: {path}")
         return S3StorageBackend(bucket=bucket, prefix=prefix)
 
-    elif path.startswith("http://") or path.startswith("https://"):
-        # HTTP/HTTPS URL
-        logger.info(f"Auto-detected HTTP storage backend for: {path}")
+    elif path.lower().startswith(("http://", "https://")):
         return HTTPStorageBackend(base_url=path, username=username, password=password, tls=tls)
 
     else:

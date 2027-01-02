@@ -5,7 +5,14 @@ from pathlib import Path
 import pytest
 
 from dfe_engine.api.settings_check import check_settings
-from dfe_engine.bootstrap import SEED_MARKER_NAME, _seed_stamp, ensure_storage
+from dfe_engine.bootstrap import (
+    DEFAULT_SCHEMAS_SEED_DIR,
+    SEED_MARKER_NAME,
+    _seed_dir,
+    _seed_stamp,
+    ensure_storage,
+    pending_seed,
+)
 from dfe_engine.settings import DFESettings, SchemasSettings
 
 
@@ -127,6 +134,42 @@ class TestEnsureStorage:
         settings.fieldmap.default_standard = "nosuch"
         with pytest.raises(ValueError, match="Known: newer, older"):
             check_settings(settings)
+
+    @pytest.mark.parametrize("damage", ["bytes", "directory"])
+    def test_a_marker_that_cannot_be_read_seeds_again(
+        self, config_dir, schemas_dir, seed_dir, damage
+    ):
+        settings = make_settings(config_dir=config_dir, schemas_dir=schemas_dir)
+        ensure_storage(settings=settings)
+        marker = schemas_dir / SEED_MARKER_NAME
+        marker.unlink()
+        if damage == "bytes":
+            marker.write_bytes(b"\xff\xfe")
+        else:
+            marker.mkdir()
+        (seed_dir / "new.yaml").write_text("a: 1\n")
+
+        assert pending_seed(settings) == seed_dir
+        ensure_storage(settings=settings)
+
+        assert (schemas_dir / "new.yaml").is_file()
+
+    def test_an_entry_that_cannot_be_copied_leaves_the_rest_seeded(
+        self, config_dir, schemas_dir, seed_dir
+    ):
+        settings = make_settings(config_dir=config_dir, schemas_dir=schemas_dir)
+        schemas_dir.mkdir()
+        (schemas_dir / "meta").write_text("in the way\n")
+
+        ensure_storage(settings=settings)
+
+        assert (schemas_dir / "top.yaml").is_file()
+        assert pending_seed(settings) == seed_dir
+
+    def test_an_empty_seed_variable_is_the_image_seed(self, monkeypatch):
+        monkeypatch.setenv("DFE_ENGINE_SCHEMAS_SEED_DIR", "")
+
+        assert _seed_dir() == Path(DEFAULT_SCHEMAS_SEED_DIR)
 
     def test_marker_records_the_seeding_version(self, config_dir, schemas_dir, seed_dir):
         ensure_storage(settings=make_settings(config_dir=config_dir, schemas_dir=schemas_dir))

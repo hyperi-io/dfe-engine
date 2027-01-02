@@ -144,6 +144,7 @@ def _engine(
     seed_orgs: tuple[str, ...] = (),
     kept_admin: bool = True,
     admin_password: str = ADMIN_PASSWORD,
+    converge_seconds: float = _RETRY_SECONDS,
 ) -> Generator[tuple[TestClient, dict[str, str]]]:
     """A started engine whose forge is not there, and the headers of an admin its store kept."""
     clone = tmp_path / "deploy"
@@ -159,7 +160,7 @@ def _engine(
         mode="solo",
         attach_retry_seconds=_RETRY_SECONDS,
         attach_retry_max_seconds=_RETRY_SECONDS,
-        converge_interval_seconds=_RETRY_SECONDS,
+        converge_interval_seconds=converge_seconds,
     )
     settings.auth.local.admin_password = admin_password
     if kept_admin:
@@ -230,6 +231,24 @@ def test_the_engine_takes_up_a_deploy_repo_that_appears_after_start(
     assert pushed
 
 
+def test_the_engine_starts_on_a_clone_it_cannot_open_and_takes_it_up_once_it_can(tmp_path: Path):
+    remote = _bring_the_forge_up(tmp_path)
+    porcelain.clone(str(remote), str(tmp_path / "deploy")).close()
+    config = tmp_path / "deploy" / ".git" / "config"
+    whole = config.read_bytes()
+    config.write_bytes(b"[core\n")
+
+    with _engine(tmp_path) as (client, headers):
+        held = client.post("/api/v1/sources", headers=headers, json=_SOURCE)
+        config.write_bytes(whole)
+        seeded = _eventually(lambda: _on_master(remote, "governance/actions"))
+        written = client.post("/api/v1/sources", headers=headers, json=_SOURCE)
+
+    assert held.status_code == 503, held.text
+    assert seeded
+    assert written.status_code == 201, written.text
+
+
 def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
     with _engine(tmp_path) as (client, headers):
         store = cast("FastAPI", client.app).state.account_store
@@ -290,7 +309,26 @@ def test_what_needs_the_repo_answers_503_and_changes_nothing(tmp_path: Path):
     assert me.json()["name"] != "Changed In The Outage"
 
 
-def test_the_attach_does_what_start_does(tmp_path: Path):
+def test_the_attach_does_what_start_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    attached_at_sync: list[bool] = []
+
+    def sync(registry: object, secrets: object, mirror: object, **_: object) -> None:
+        attached_at_sync.append(app.state.gitcrud.repo.attached)
+
+    monkeypatch.setattr("dfe_engine.orgs.ingest_tokens.sync_bearer_tokens", sync)
+    # Neither a seeded org nor a timed pass, as each writes the receiver's tokens by itself.
+    with _engine(tmp_path, converge_seconds=3600) as (client, headers):
+        app = cast("FastAPI", client.app)
+        attached_at_sync.clear()
+        _bring_the_forge_up(tmp_path)
+        assert _eventually(lambda: True in attached_at_sync)
+
+    attached_at_sync.clear()
+    (tmp_path / "second").mkdir()
+    _the_attach_reads_what_the_repo_has(tmp_path / "second")
+
+
+def _the_attach_reads_what_the_repo_has(tmp_path: Path):
     with _engine(tmp_path, seed_orgs=("acme",)) as (client, headers):
         # An account the repo carries, which the live store takes at attach.
         AccountStore(tmp_path / "carried").create("dana", _NEW_PASSWORD)
@@ -486,16 +524,22 @@ def test_an_unreadable_organisation_doc_leaves_the_api_up_to_replace_it(tmp_path
 
 
 def test_a_step_that_fails_at_attach_keeps_503_until_it_can_run(tmp_path: Path):
-    bad = "governance/settings/auth.yaml"
-    with _engine(tmp_path) as (client, headers):
+    auth = "governance/settings/auth.yaml"
+    # No admin password was minted, which only a retired admin may go without.
+    with _engine(tmp_path, kept_admin=False, admin_password="") as (client, _):
+        app = cast("FastAPI", client.app)
+        app.state.account_store.create("alice", ADMIN_PASSWORD, groups=["dfe-admins"])
+        app.state.group_store.add_member("dfe-admins", "alice")
+        token = session_token(app, app.state.settings, {"sub": "alice"})
+        headers = {"Authorization": f"Bearer {token}"}
         uncloned = client.get("/api/v1/sources", headers=headers)
-        remote = _bring_the_forge_up(tmp_path, {bad: "name: [unclosed\n"})
-        cloned = _eventually((tmp_path / "deploy" / bad).exists)
+        remote = _bring_the_forge_up(tmp_path, {auth: "{}\n"})
+        cloned = _eventually((tmp_path / "deploy" / auth).exists)
         # Long enough for several more tries of the steps.
         time.sleep(_RETRY_SECONDS * 10)
         held = client.get("/api/v1/sources", headers=headers)
 
-        _push_file(remote, bad, "{}\n")
+        _push_file(remote, auth, "admin_retired: true\n")
         attached = _eventually(
             lambda: client.get("/api/v1/sources", headers=headers).status_code == 200
         )

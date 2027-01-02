@@ -230,7 +230,7 @@ Each linked sign-in also has a small link record under the account store's `link
 
 ## Sign-in while the deploy repo can't be read
 
-- **The local admin** gets `503 service_unavailable` with a `Retry-After` until the deploy repo is cloned, because only the repo says whether the account is retired. A first install creates the account then.
+- **The local admin** gets `503 service_unavailable` with a `Retry-After` until the deploy repo is cloned and a version of `governance/settings/auth.yaml` loads, because only the repo says whether the account is retired. A first install creates the account once the repo is cloned, or at the next start after the file is fixed.
 - **`breakglass`** can sign in with its password while the engine can't read `governance/settings/auth.yaml`, whatever `enabled` says there. That covers a repo that isn't cloned yet and a file with no version that loads. Where an earlier version loads, its `enabled` holds. An engine started on an empty auth directory has no `breakglass` account until the repo is cloned.
 - **Every other local account** signs in as usual.
 

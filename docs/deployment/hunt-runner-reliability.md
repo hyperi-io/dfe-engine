@@ -54,7 +54,7 @@ These hold the window instead, as any failed fire does:
 - ClickHouse didn't record the misses.
 - The runner lost the hunt's lease, so another replica may have it. It stops before its next write and records nothing.
 
-A hunt that is behind, as after an outage, reads one interval a fire and fires again at the next poll until it has caught up. Each statement of a batch, one that was cut up included, may run for a fifth of the interval, at least a minute, times the intervals its window covers, and at most 30 minutes. Every other statement the runner sends, a hand-written rule's included, has 300 seconds.
+A hunt that is behind, as after an outage, reads up to an hour or two intervals in one fire, whichever is longer. After a fire that fails, or once the runner has started, it reads one interval and doubles that with each fire that completes. It fires again at the next poll until it has caught up, and the detection cap is for a fire, however long its window. Each statement of a batch, one that was cut up included, may run for a fifth of the interval, at least a minute, times the intervals its window covers, and at most 30 minutes. Every other statement the runner sends, a hand-written rule's included, has 300 seconds.
 
 | Metric | Labels | Records |
 | --- | --- | --- |
@@ -71,8 +71,7 @@ A hunt that is behind, as after an outage, reads one interval a fire and fires a
 - An alert ends unsent when its hunt is deleted, and for a destination that is disabled or taken off the hunt.
 - A fire that runs again adds its new matches to the message still waiting. That message holds the first ten and counts the rest, and always says when the runner stopped the hunt. The day counts from the first message.
 - A fire that runs again waits at most one lease (300 seconds) for a resend of its alert, then writes its row, so a destination can get that message twice.
-- After a runner is killed, or a write of rules that share a read isn't confirmed, the next try's alert counts every match in the window again.
-- For a rule that runs by itself, a runner killed after its detections are stored and before the run is recorded sends no alert ([#1506](https://github.com/hyperi-io/dfe-engine/issues/1506)). The detections are there.
+- After a runner is killed, or a write isn't confirmed, the next try's alert counts every detection stored since that fire first wrote. Some may have been in an earlier message.
 - An org added to a hunt is read from the hunt's watermark on, so its earlier events aren't.
 
 ## Late rows: the safe horizon and the overlap

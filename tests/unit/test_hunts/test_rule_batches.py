@@ -34,6 +34,7 @@ from dfe_engine.hunts.rule_batches import (
     PartQueue,
     detections,
     failing_seconds,
+    fault_message,
     group_rules,
     statement_seconds,
 )
@@ -841,3 +842,20 @@ def test_the_orgs_of_a_rule_cut_up_for_its_size_stay_cut_for_an_hour():
     runs.worker._join_after(kept, runs.spec, 0, {"r0"}, settled=True)
 
     assert kept.join_at == 3600
+
+
+@pytest.mark.parametrize(
+    ("orgs", "want"),
+    [
+        pytest.param(("acme", "bob"), "code 47; the log has the reason", id="of_two_orgs"),
+        pytest.param(("acme",), "IN ('acme')", id="the_one_org"),
+        pytest.param(("zed", "bob"), "IN ('acme')", id="neither_is_named"),
+    ],
+)
+def test_a_miss_gives_only_the_code_of_an_error_that_names_one_of_several_orgs(orgs, want):
+    error = DatabaseError(
+        "Code: 47. DB::Exception: Unknown identifier x in scope SELECT 1 WHERE _org_id "
+        "IN ('acme'). (UNKNOWN_IDENTIFIER)"
+    )
+
+    assert want in fault_message(error, orgs=orgs)

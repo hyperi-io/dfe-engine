@@ -20,7 +20,7 @@ PUT    /api/v1/alerts/destinations/{name}     -> Update destination
 DELETE /api/v1/alerts/destinations/{name}     -> Delete destination
 """
 
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, Field
@@ -63,9 +63,13 @@ from dfe_engine.hunts.alert_hunt_link import (
     require_hunt,
 )
 from dfe_engine.hunts.customers import hunt_customers
+from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
 from dfe_engine.hunts.hunt_config_registry import HuntConfigNotFoundError
 from dfe_engine.outbound_url import confine_apprise_url
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
+
+if TYPE_CHECKING:
+    from dfe_engine.gitcrud.routing import WriteOutcome
 
 # Writes take the engine's write turn: each one syncs the whole mirror Secret, and a
 # hunt write or delete changes destinations too, so two in flight could land an older view.
@@ -259,9 +263,17 @@ def create_destination(
     )
     _write_destination(registry, body, hunt_name=body.hunt_name)
     if body.hunt_name is not None and hunt_registry is not None:
-        apply_review_headers(
-            response, add_destination_to_hunt(hunt_registry, body.hunt_name, body.name)
-        )
+        try:
+            apply_review_headers(
+                response, _link_to_hunt(hunt_registry, body.hunt_name, body.name, user)
+            )
+        except Exception as exc:
+            # A push that may have landed leaves a hunt naming the destination, so it stays.
+            if getattr(exc, "unconfirmed", False):
+                audit_resource_change(user.user_id, "alert_destination", body.name, "created")
+            else:
+                _take_back(registry, body.name)
+            raise
     audit_resource_change(user.user_id, "alert_destination", body.name, "created")
     return _destination_from_registry(registry.get(body.name))
 
@@ -320,9 +332,9 @@ def update_destination(
     )
     stored_hunt_name = hunt_to_link if hunt_to_link is not None else existing.hunt_name
     _write_destination(registry, body, hunt_name=stored_hunt_name)
-    if hunt_to_link is not None and hunt_registry is not None:
-        apply_review_headers(response, add_destination_to_hunt(hunt_registry, hunt_to_link, name))
     audit_resource_change(user.user_id, "alert_destination", name, "updated")
+    if hunt_to_link is not None and hunt_registry is not None:
+        apply_review_headers(response, _link_to_hunt(hunt_registry, hunt_to_link, name, user))
     return _destination_from_registry(registry.get(name))
 
 
@@ -375,6 +387,36 @@ def delete_destination(
 # -- Helpers --------------------------------------------------
 
 
+def hunt_changed_meanwhile(name: str) -> ProblemError:
+    """The 409 for a hunt another writer changed while this request was writing it."""
+    return ProblemError(
+        409,
+        f"Hunt '{name}' changed while this request was writing it: read it again",
+        code="conflict",
+    )
+
+
+def _link_to_hunt(
+    hunt_registry: Any, hunt_name: str, name: str, user: CurrentUser
+) -> WriteOutcome | None:
+    try:
+        return add_destination_to_hunt(hunt_registry, hunt_name, name, created_by=user.user_id)
+    except EditedMeanwhileError as exc:
+        raise hunt_changed_meanwhile(hunt_name) from exc
+
+
+def _take_back(registry: Any, name: str) -> None:
+    """Remove the destination a refused create stored, so the same create can be sent again."""
+    try:
+        registry.remove(name)
+    except (SecretsError, OSError) as exc:
+        logger.warning(
+            "alert destination left behind by a refused create",
+            destination=name,
+            error=type(exc).__name__,
+        )
+
+
 def refuse_other_orgs_hunts(
     request: Request,
     user: CurrentUser,
@@ -387,7 +429,8 @@ def refuse_other_orgs_hunts(
 
     A destination has no org, so changing it changes what every hunt using it does:
     those that name it, and those in *also*, its owner or one it is being linked to.
-    A hunt that does not load counts as another org's, because nothing says whose it is.
+    A hunt that does not load or names no org counts as another org's, because nothing
+    says whose it is, and so does a change to one that waits for review.
 
     Raises:
         ProblemError: 403 ``org_not_granted``, which names no other org or hunt.
@@ -399,17 +442,20 @@ def refuse_other_orgs_hunts(
     ):
         return
     held = {org.name for org in held_orgs(request, user, action)}
-    naming, unread = hunt_registry.hunts_that_may_use(name)
-
-    def out_of_reach(hunt_name: str) -> bool:
+    using, unread = hunt_registry.configs_that_may_use(name)
+    for hunt_name in filter(None, also):
         try:
-            return bool(set(hunt_customers(hunt_registry.get(hunt_name))) - held)
+            using.append(hunt_registry.get(hunt_name))
         except HuntConfigNotFoundError:
-            return False
+            continue
         except STORED_YAML_ERRORS:
-            return True
+            unread.append(hunt_name)
 
-    if unread or any(map(out_of_reach, {*naming, *filter(None, also)})):
+    def out_of_reach(config: dict[str, Any]) -> bool:
+        customers = set(hunt_customers(config))
+        return not customers or not customers <= held
+
+    if unread or any(map(out_of_reach, using)):
         reason = (
             f"a hunt using alert destination '{name}' reads an org '{action}' doesn't reach, "
             "or doesn't load"

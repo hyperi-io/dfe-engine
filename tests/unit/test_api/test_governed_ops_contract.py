@@ -54,7 +54,7 @@ class TestClassesListing:
         # helmvars is a legal action target. Every governance-prefixed class is not
         assert by_name["helmvars"]["action_writable"] is True
         assert by_name["sources"]["action_writable"] is True
-        for cls in ("accounts", "groups", "roles", "actions", "policies", "gov_settings"):
+        for cls in ("accounts", "groups", "roles", "actions", "policies", "gov_settings", "packs"):
             assert by_name[cls]["action_writable"] is False, cls
         # descriptor fields the UI needs
         assert by_name["helmvars"]["rbac_prefix"] == "helmvars"

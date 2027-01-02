@@ -20,6 +20,7 @@ every doc-level operation keeps working against the manifest unchanged.
 """
 
 import builtins
+import os
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
@@ -31,11 +32,11 @@ from pydantic import ValidationError
 from scalo.logger import logger
 
 from dfe_engine.derived_files import DerivedFiles, Unreadable
+from dfe_engine.gitops.dulwich_auth import redact_credentials
 from dfe_engine.gitops.repo import (
     GitopsFileExistsError,
     GitopsHeadMovedError,
     GitopsPutBackError,
-    GitopsRemoteError,
     GitopsRepo,
     PublishResult,
 )
@@ -69,6 +70,15 @@ class ResourceNotFoundError(FileNotFoundError):
 
 class UnreadableResourceError(ValueError):
     """A resource's file is there, but it can't be read as a YAML mapping."""
+
+
+def _mapping(doc: Any, rel: str) -> dict:
+    """*doc* as the mapping it has to be, where an empty file is an empty one."""
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        raise UnreadableResourceError(f"{rel} is not a YAML mapping")
+    return doc
 
 
 def _oversize(cls: ResourceClass, rel: str, size: int) -> str:
@@ -228,13 +238,13 @@ class GitCrud:
             return
         try:
             repo.ensure()
-        except GitopsRemoteError as exc:
+        except Exception as exc:  # a server starts whatever is wrong with its clone
             if not wait_for_clone:
                 raise
             repo.hold()
-            logger.warning(
-                "Deploy repo not cloned: every read and write of it answers 503 until it is",
-                error=str(exc),
+            logger.error(
+                "Deploy repo not opened: every read and write of it answers 503 until it is",
+                error=redact_credentials(str(exc)),
             )
 
     def _cls(self, cls_name: str) -> ResourceClass:
@@ -434,9 +444,13 @@ class GitCrud:
         FILE layout: filenames minus the suffix. BUNDLE layout: subdirectories
         holding a manifest, so a half-written directory is not reported as a
         resource.
+
+        Raises:
+            UnreadableResourceError: A directory of the class is there and can't be listed.
         """
         cls = self._cls(cls_name)
         with self.reading():
+            self._require_listable(cls)
             directory = self._repo.path / cls.directory
             if not directory.is_dir():
                 return []
@@ -451,6 +465,18 @@ class GitCrud:
                 for p in directory.glob(pattern)
                 if self._there(p)
             )
+
+    def _require_listable(self, cls: ResourceClass) -> None:
+        """Refuse a directory that a listing would read as empty. Caller holds the guard."""
+
+        def refuse(exc: OSError) -> None:
+            if not isinstance(exc, FileNotFoundError | NotADirectoryError):
+                raise UnreadableResourceError(f"the {cls.name} directory can't be listed") from exc
+
+        top = str(self._repo.path / cls.directory)
+        for folder, folders, _files in os.walk(top, onerror=refuse):
+            if not cls.nested and not (cls.is_bundle and folder == top):
+                folders.clear()
 
     def get(self, cls_name: str, name: str) -> dict:
         """Read a resource's YAML doc.
@@ -474,12 +500,10 @@ class GitCrud:
         try:
             if fault := _oversize(cls, rel, f.stat().st_size):
                 raise UnreadableResourceError(fault)
-            doc = yaml_load_scoped(f) or {}
+            doc = yaml_load_scoped(f)
         except OSError as exc:
             raise UnreadableResourceError(f"{rel} can't be read") from exc
-        if not isinstance(doc, dict):
-            raise UnreadableResourceError(f"{rel} is not a YAML mapping")
-        return doc
+        return _mapping(doc, rel)
 
     def derived[T](
         self, cls_name: str, names: Iterable[str], derive: Callable[[str, dict], T]
@@ -497,6 +521,9 @@ class GitCrud:
         Returns:
             By name, what *derive* made of the doc, or :class:`Unreadable` where the file
             doesn't read, or *derive* raised one of ``STORED_YAML_ERRORS``.
+
+        Raises:
+            UnreadableResourceError: A directory of the class is there and can't be listed.
         """
         return self.taken(cls_name, names, derive)()
 
@@ -515,14 +542,13 @@ class GitCrud:
             try:
                 if fault := _oversize(cls, rel, len(raw)):
                     raise UnreadableResourceError(fault)
-                doc = yaml_load_stored(raw, str(self._repo.path / rel)) or {}
-                if not isinstance(doc, dict):
-                    raise UnreadableResourceError(f"{rel} is not a YAML mapping")
-                return derive(name, doc)
+                doc = yaml_load_stored(raw, str(self._repo.path / rel))
+                return derive(name, _mapping(doc, rel))
             except STORED_YAML_ERRORS as exc:
                 return Unreadable(load_fault(exc))
 
         with self.reading():
+            self._require_listable(cls)
             contents = builtins.list(self._contents(cls, names))
         return lambda: self._derived.values((cls_name, derive), contents, from_bytes)
 
@@ -555,15 +581,17 @@ class GitCrud:
 
         A write another replica pushed reaches this clone only on its next fetch, so a
         caller that must not act on a stale absence reads through here instead of
-        :meth:`get`. Empty when there is no remote, the resource is absent there, or
-        the file holds something other than a mapping.
+        :meth:`get`. Empty when there is no remote or the resource is absent there.
+
+        Raises:
+            ValueError: Or another of ``STORED_YAML_ERRORS``: it holds no YAML mapping.
         """
         cls = self._cls(cls_name)
-        raw = self._repo.read_remote_file(self._rel(cls, name))
+        rel = self._rel(cls, name)
+        raw = self._repo.read_remote_file(rel)
         if raw is None:
             return {}
-        doc = yaml_load_string(raw)
-        return doc if isinstance(doc, dict) else {}
+        return _mapping(yaml_load_string(raw), rel)
 
     def vars(self, cls_name: str, name: str) -> dict[str, Any]:
         """Flatten a resource to dot-path vars (enumeration for Tier-1)."""
@@ -619,8 +647,38 @@ class GitCrud:
         # One guard over both, so the doc handed back is the one at that head.
         with self.reading():
             head = self._repo.head_revision()
-            current = self._read_doc(cls, name) if self._readable(self._file(cls, name)) else {}
+            try:
+                current = self._doc_or_empty(cls, name)
+            except STORED_YAML_ERRORS:  # still a conflict, which a repairing write retries
+                current = {}
         return ConcurrencyConflictError(cls_name, name, current, head)
+
+    def _doc_or_empty(self, cls: ResourceClass, name: str) -> dict:
+        """The resource's doc, empty where there is no file to read. Caller holds the guard."""
+        return self._read_doc(cls, name) if self._readable(self._file(cls, name)) else {}
+
+    def _edit(
+        self,
+        base_revision: str | None,
+        read: Callable[[], dict],
+        write: Callable[[dict, str | None], PublishResult],
+    ) -> PublishResult:
+        """Change a doc as read, so a write that lands in between is never written over.
+
+        *write* takes what *read* gave and the revision to condition on. With no
+        *base_revision* of the caller's, a conflict reads and writes again.
+        """
+
+        def attempt() -> PublishResult:
+            # One guard over both, so the doc is the one at that head.
+            with self.reading():
+                doc, head = read(), self._repo.head_revision()
+            # A batch lands as one commit, so a condition of ours would fail all of it.
+            if base_revision is not None or _BATCH_CONDITIONAL.get() is not None:
+                head = base_revision
+            return write(doc, head)
+
+        return attempt() if base_revision is not None else self.retry_on_conflict(attempt)
 
     def _publish(
         self,
@@ -842,22 +900,22 @@ class GitCrud:
     ) -> PublishResult:
         """Set a single dot-path (creating intermediates) and commit."""
         cls = self._cls(cls_name)
-        # The doc is read before it is written, so a stale tree here writes back a
-        # resource another replica's doc has moved on from.
-        with self.reading():
-            doc = self._read_doc(cls, name) if self._readable(self._file(cls, name)) else {}
-        _set_path(doc, dotpath, value)
         msg = with_actor(message or f"{cls.name}({name}): set {dotpath} by {actor}", actor)
         rel = self._rel(cls, name)
-        with self._holding(cls):
-            return self._publish(
-                cls_name,
-                name,
-                {rel: self._yaml(cls, name, rel, doc)},
-                msg,
-                base_revision=base_revision,
-                branch=branch,
-            )
+
+        def write(doc: dict, on: str | None) -> PublishResult:
+            _set_path(doc, dotpath, value)
+            with self._holding(cls):
+                return self._publish(
+                    cls_name,
+                    name,
+                    {rel: self._yaml(cls, name, rel, doc)},
+                    msg,
+                    base_revision=on,
+                    branch=branch,
+                )
+
+        return self._edit(base_revision, lambda: self._doc_or_empty(cls, name), write)
 
     def delete_key(
         self,
@@ -870,10 +928,13 @@ class GitCrud:
     ) -> PublishResult:
         """Remove a single dot-path (revert to default) and commit."""
         cls = self._cls(cls_name)
-        doc = self.get(cls_name, name)
-        _del_path(doc, dotpath)
         msg = message or f"{cls.name}({name}): delete {dotpath} by {actor}"
-        return self.put(cls_name, name, doc, actor, msg, branch=branch)
+
+        def write(doc: dict, on: str | None) -> PublishResult:
+            _del_path(doc, dotpath)
+            return self.put(cls_name, name, doc, actor, msg, base_revision=on, branch=branch)
+
+        return self._edit(None, lambda: self._read_doc(cls, name), write)
 
     def delete(
         self,

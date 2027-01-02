@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from scalo.config import DirectoryConfigStore
 from scalo.logger import logger
 
-from dfe_engine.gitcrud.engine import ResourceExistsError
+from dfe_engine.gitcrud.engine import ResourceExistsError, UnreadableResourceError, load_fault
 from dfe_engine.hunts.deploy_repo import read_mapping, read_stored, refuse_edited
 from dfe_engine.hunts.hunt_config_registry import (
     resolve_display_name,
@@ -25,7 +25,7 @@ from dfe_engine.hunts.hunt_config_registry import (
 )
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_names import RuleNameError, rule_file
-from dfe_engine.yaml_utils import yaml_dump
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -48,6 +48,9 @@ def rule_to_yaml_dict(rule: Rule) -> dict[str, Any]:
 
 
 def _rule_from_stored(name: str, config: dict[str, Any]) -> Rule:
+    # Every field has a default, so an emptied or cut-short file would load as a rule.
+    if not config:
+        raise ValueError("the rule file is empty")
     display = resolve_display_name(config, name)
     payload = strip_identity_fields_from_yaml(config)
     payload["rule_id"] = name
@@ -342,17 +345,24 @@ class RuleRegistry:
 
     def name_exists(self, name: str) -> bool:
         """True if a rule file stem is taken (exact or case-insensitive)."""
-        if self.exists(name):
-            return True
         key = name.casefold()
-        return any(table.casefold() == key for table in self.names())
+        # The names first: a file that doesn't read still holds its name.
+        return any(table.casefold() == key for table in self.names()) or self.exists(name)
 
     def get(self, name: str) -> Rule:
-        """The named rule, raising RuleNotFoundError."""
-        config_data = self._get_raw(name)
-        if config_data is None:
-            raise RuleNotFoundError(f"Rule not found: '{name}'")
-        return _rule_from_stored(name, dict(config_data))
+        """The named rule.
+
+        Raises:
+            RuleNotFoundError: There is no such rule.
+            UnreadableResourceError: Its file holds no rule.
+        """
+        try:
+            config_data = self._get_raw(name)
+            if config_data is None:
+                raise RuleNotFoundError(f"Rule not found: '{name}'")
+            return _rule_from_stored(name, dict(config_data))
+        except STORED_YAML_ERRORS as exc:
+            raise UnreadableResourceError(f"rule '{name}': {load_fault(exc)}") from exc
 
     def read(self, name: str) -> tuple[str, Rule | None]:
         """A rule's file as it stands, for a :meth:`save` made from it, and the rule in it.
@@ -363,7 +373,7 @@ class RuleRegistry:
         """
         path = rule_file(self._rules_directory, name, ".yaml")
         text, config = read_stored(path, name, self._deploy)
-        return text, _rule_from_stored(name, config) if config is not None else None
+        return text, None if config is None else _rule_from_stored(name, config)
 
     def get_storing(self, name: str, where: str) -> Rule | None:
         """The named rule, or None when it is absent, unreadable or stores no condition *where*."""

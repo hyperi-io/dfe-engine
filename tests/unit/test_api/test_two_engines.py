@@ -31,7 +31,6 @@ from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
 from dfe_engine.orgs.ingest_credentials import IngestCredential
 from dfe_engine.orgs.ingest_tokens import (
     bearer_secret_path,
-    credential_secret_path,
     resync_bearer_tokens,
 )
 from dfe_engine.orgs.registry import OrgBoundError, OrgChangedError
@@ -604,31 +603,6 @@ def test_a_rotate_whose_syncs_time_out_is_synced_once_the_lock_is_free(
     assert client.app.state.mirror_retry.wait_idle(30)
     assert agents not in _bearer(client)
     assert rotated.json()["token"] in _bearer(client)
-
-
-def test_a_create_whose_put_back_times_out_leaves_no_live_token(
-    client, admin_headers, agents, monkeypatch
-):
-    registry, secrets = client.app.state.org_registry, client.app.state.dfe_secrets
-    client.app.state.mirror_retry._retry_initial = 30
-    held = _taken_once_stored(client, monkeypatch)
-
-    refused = _create_second(client, admin_headers)
-    held.release()
-
-    assert refused.status_code == 503, refused.text
-    record = registry.ingest_credentials.get("second")
-    assert secrets.get_or_none(credential_secret_path(record)) is None
-    resync_bearer_tokens(registry, secrets, None)
-    assert "second:" not in _bearer(client)
-
-    _quick_retries(client)
-    client.app.state.mirror_retry.retry()
-    client.app.state.mirror_retry.request()
-    assert client.app.state.mirror_retry.wait_idle(30)
-
-    assert registry.ingest_credentials.get("second") is None
-    assert _create_second(client, admin_headers).status_code == 201
 
 
 @pytest.mark.parametrize("gone", ["removed", "moved aside"])

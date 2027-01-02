@@ -248,6 +248,9 @@ def _entry_from(*, path: Path, tag: str) -> CatalogueEntry:
         raise SourceCatalogueError("its catalogue block lists no variants for its transform")
     if listed == ["receiver"]:
         _require_shipper_match(match=request.match)
+    elif catalogue.intakes == ["receiver"]:
+        # Its match is for an intake left out, so the receiver tests the source label.
+        request = request.model_copy(update={"match": None})
     unnamed = sorted(OWN_MATCH_INTAKES.intersection(catalogue.intakes))
     if unnamed and request.match is None:
         raise SourceCatalogueError(

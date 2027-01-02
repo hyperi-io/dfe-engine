@@ -51,7 +51,13 @@ from scalo.secrets import SecretsError, SecretsManager
 from dfe_engine.kube_health import kube_health
 from dfe_engine.names import MAX_NAME_LENGTH, VALID_NAME
 from dfe_engine.outbound_url import confine_apprise_url
-from dfe_engine.secrets import MIRROR_PROVIDER, DfeSecrets, mirror_put, mirror_remove
+from dfe_engine.secrets import (
+    MIRROR_PROVIDER,
+    DfeSecrets,
+    SecretNameHeldError,
+    mirror_put,
+    mirror_remove,
+)
 from dfe_engine.text_template import render_template
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump
 
@@ -219,11 +225,11 @@ class AlertDestinationRegistry:
             return self._memory[name]
         if not is_destination_name(name):
             raise KeyError(name)
-        stored = self._secrets.get_or_none(destination_secret_path(name))
-        if stored is None:
-            raise KeyError(name)
         metadata = (_stored(self._store, name) if self._store is not None else None) or {}
         try:
+            stored = self._secrets.get_or_none(destination_secret_path(name))
+            if stored is None:
+                raise KeyError(name)
             return AlertDestination.model_validate({**metadata, **json.loads(stored), "name": name})
         except (TypeError, ValueError) as exc:
             raise UnreadableDestinationError(
@@ -264,7 +270,12 @@ class AlertDestinationRegistry:
         if not is_destination_name(name):
             return False
         path = destination_secret_path(name)
-        existed = self._secrets.exists(path)
+        try:
+            existed = self._secrets.exists(path)
+        except UnicodeDecodeError:  # the backend decodes what it finds
+            existed = True
+        except SecretNameHeldError:  # deleted already, and its recovery window holds the name
+            existed = False
         self._secrets.delete(path)
         self.sync_mirror()
         if self._store is not None:
@@ -326,7 +337,8 @@ class AlertDestinationRegistry:
         for name in sorted(self._store.list_tables()) if self._store is not None else ():
             try:
                 readable.append(self.get(name))
-            except KeyError:
+            # A store with a recovery window answers the second for a secret just deleted.
+            except KeyError, SecretNameHeldError:
                 logger.warning("alert destination metadata has no stored secret", name=name)
             except UnreadableDestinationError:
                 logger.warning("alert destination secret holds no destination", name=name)

@@ -406,6 +406,40 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
         ch_client.command(f"DROP USER IF EXISTS `{user}`, `{org_user_name('leaving')}`")
 
 
+@pytest.mark.parametrize("shared_role", [False, True], ids=["another role", "this role"])
+def test_a_deploy_waits_only_for_users_holding_its_own_tenant_role(ch_client, world, shared_role):
+    """Another deployment on the server has its own tenant setting and users pinned under it."""
+    db = world["db"]
+    other, user = f"{db}_other", f"{world['user']}_other"
+    role = tenant_role() if shared_role else f"{other}_role"
+    setting = "SQL_dfe_test_other_setting"
+    policy = f"`{tenant_policy_name(other, TABLE)}` ON `{other}`.`{TABLE}`"
+    ch_client.command(f"ALTER TABLE {db}.{TABLE} ADD COLUMN _org_id String")
+    ch_client.command(f"CREATE DATABASE {other}")
+    try:
+        for stmt in (
+            f"CREATE TABLE {other}.{TABLE} (_org_id String) ENGINE = MergeTree ORDER BY _org_id",
+            f"CREATE ROLE IF NOT EXISTS `{role}`",
+            f"CREATE USER `{user}` IDENTIFIED WITH no_password SETTINGS {setting} = 'orgz' READONLY",
+            f"GRANT `{role}` TO `{user}`",
+            f"CREATE ROW POLICY {policy} FOR SELECT "
+            f"USING has(splitByChar(',', getSetting('{setting}')), _org_id) TO `{role}`",
+        ):
+            ch_client.command(stmt)
+        if shared_role:
+            with pytest.raises(TenantFenceError, match=setting):
+                fence_tables(ch_client, tiers=[world["tier"]], database=db)
+        else:
+            fence_tables(ch_client, tiers=[world["tier"]], database=db)
+        assert ("_org_id" in (_filter(ch_client, db) or "")) is not shared_role
+    finally:
+        ch_client.command(f"DROP USER IF EXISTS `{user}`")
+        ch_client.command(f"DROP ROW POLICY IF EXISTS {policy}")
+        if not shared_role:
+            ch_client.command(f"DROP ROLE IF EXISTS `{role}`")
+        ch_client.command(f"DROP DATABASE IF EXISTS {other}")
+
+
 def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client, tmp_path, monkeypatch):
     """A plain view that names no org reads through to tables that hold their own policy."""
     db = f"dfe_test_shipped_{uuid.uuid4().hex[:10]}"
@@ -436,3 +470,51 @@ def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client, tmp_pa
     assert fenced == due
     assert "MaterializedView" in {engine for _, engine, _ in shipped}
     assert len({name for name in due if name.startswith("usage_")}) > 4
+
+
+def test_a_refused_policy_keeps_a_new_user_pinned_under_the_setting_it_reads(
+    ch_client, ch_params, world, tmp_path, rename_tenant
+):
+    db, tier = world["db"], world["tier"]
+    ch_client.command(f"ALTER TABLE {db}.{TABLE} ADD COLUMN _org_id String")
+    rows = "VALUES ('a1', 'orga'), ('a2', 'orga'), ('b1', 'orgb')"
+    ch_client.command(f"INSERT INTO {db}.{TABLE} {rows}")
+    store = build_secrets(SecretsSettings(provider="file", path=str(tmp_path / "secrets")))
+    org = SimpleNamespace(name="orga", org_ids=["orga"])
+    user = org_user_name("orga")
+
+    class _RefusesPolicy:
+        def query(self, *args, **kwargs):
+            return ch_client.query(*args, **kwargs)
+
+        def command(self, stmt, *args, **kwargs):
+            if stmt.startswith("ALTER ROW POLICY") and f"`{TABLE}`" in stmt:
+                raise RuntimeError("refused")
+            return ch_client.command(stmt, *args, **kwargs)
+
+    def reconcile(client) -> list[str]:
+        reconciler = ChRbacReconciler(client, secrets_store=store, database=db)
+        return reconciler.reconcile(tiers=[tier], service_roles=[], orgs=[org], bindings=[]).errors
+
+    def reads(chosen: str = "") -> int:
+        password = store.get("ch/orgs/orga")
+        using = f" SETTINGS {chosen} = 'orga,orgb'" if chosen else ""
+        try:
+            return _count_as(ch_params, user, password, f"{db}.{TABLE}{using}")
+        except DatabaseError:
+            return 0
+
+    former = tenant_setting()
+    new = "SQL_dfe_test_renamed"
+    try:
+        assert reconcile(ch_client) == []
+        rename_tenant("setting", new)
+        ch_client.command(f"DROP USER `{user}`")
+
+        assert reconcile(_RefusesPolicy())
+        assert [reads(), reads(former)] == [2, 0]
+
+        assert reconcile(ch_client) == []
+        assert [reads(), reads(new)] == [2, 0]
+    finally:
+        ch_client.command(f"DROP USER IF EXISTS `{user}`")

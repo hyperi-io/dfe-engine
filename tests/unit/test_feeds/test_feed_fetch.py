@@ -11,10 +11,12 @@ import asyncio
 import base64
 import contextlib
 import gzip
+import io
 import json
 import os
 import re
 import socket
+import struct
 import threading
 import time
 from collections.abc import Callable, Generator
@@ -45,6 +47,7 @@ from dfe_engine.feeds import upstream
 from dfe_engine.feeds.fetch import FetchDeps, FetchState, fetch_feed, review_waiting
 from dfe_engine.feeds.lease import Held, LeaseLostError, _renew
 from dfe_engine.feeds.models import SECRET_PREFIX, Feed
+from dfe_engine.feeds.pack_bounds import PackTooLargeError, check_pack
 from dfe_engine.feeds.reach import check_reach
 from dfe_engine.feeds.schedule import FeedFetcher
 from dfe_engine.feeds.upstream import (
@@ -134,6 +137,13 @@ class Lab:
         root = str(self.source.parent / "secrets")
         self.secrets = build_secrets(SecretsSettings(provider="file", path=root))
         self.feed(secret_path=f"{SECRET_PREFIX}/absent")
+
+    def secret_holding_nothing(self) -> None:
+        """Name a secret whose stored value is blank."""
+        root = str(self.source.parent / "secrets")
+        self.secrets = build_secrets(SecretsSettings(provider="file", path=root))
+        self.secrets.put(f"{SECRET_PREFIX}/blank", " \n")
+        self.feed(secret_path=f"{SECRET_PREFIX}/blank")
 
     def upstream(self, path: str, *items: dict[str, Any]) -> None:
         (self.source / path).write_text(item_file(*items), encoding="utf-8")
@@ -260,6 +270,12 @@ def test_a_fetch_commits_the_difference_as_one_change(lab):
             "from the file backend: SecretNotFoundError, No such file or directory",
             id="no_secret_stored",
         ),
+        pytest.param(
+            Lab.secret_holding_nothing,
+            FetchState.FAILED,
+            "secret_path holds no value",
+            id="blank_secret",
+        ),
         pytest.param(lambda lab: setattr(lab, "held", None), FetchState.BUSY, "", id="leased"),
         pytest.param(lambda lab: lab.held.lost.set(), FetchState.FAILED, "lease", id="lease_lost"),
     ],
@@ -346,6 +362,38 @@ def test_only_a_rule_an_org_runs_counts_as_stopped(lab, held, stops, state):
 
     assert lab.fetch(dry_run=True).stops == tuple(stops.split())
     assert lab.fetch().state is state
+
+
+@pytest.mark.parametrize("text", ["rules: [\n", "# cut\n"])
+def test_a_hunt_that_does_not_read_counts_its_sources_rules_as_run(lab, text):
+    lab.settings.feeds.large_removal_rules = 1
+    lab.upstream("a.yaml", *[{"id": f"i{at}"} for at in range(4)])
+    lab.fetch()
+    lab.running(4)
+    lab.upstream("a.yaml", {"id": "i0"})
+    lab.crud.repo.publish({"config/hunts/feeds_other.yaml": text}, "cfg: by hand")
+    assert lab.fetch(dry_run=True).stops == ("wef_1", "wef_2", "wef_3")
+    lab.crud.repo.publish({"config/hunts/feeds_wef.yaml": text}, "cfg: by hand")
+
+    held = lab.fetch()
+
+    assert (held.state, held.stops) == (FetchState.HELD, ("wef_1", "wef_2", "wef_3"))
+
+
+def test_a_group_with_no_org_asks_for_nothing(lab):
+    lab.settings.feeds.large_removal_rules = 1
+    ids = [f"i{at}" for at in range(4)]
+    lab.upstream("a.yaml", *[{"id": name, "labels": {"k": "a"}} for name in ids])
+    lab.fetch()
+    lab.running(4)
+    lab.put("rule_groups", "all", {"feed": "core", "match": {"k": ["a"]}, "orgs": ["acme"]})
+    lab.put("rule_groups", "none", {"feed": "core", "match": {}, "orgs": []})
+    lab.upstream("a.yaml", *[{"id": name, "labels": {"k": "b"}} for name in ids])
+
+    result = lab.fetch()
+
+    assert result.state is FetchState.HELD, result.detail
+    assert result.stops == ("wef_0", "wef_1", "wef_2", "wef_3")
 
 
 def _break(lab: Lab, name: str) -> None:
@@ -1082,6 +1130,14 @@ def test_a_repository_past_the_bounds_is_not_read(tmp_path, files, bounds, says)
     assert list((tmp_path / "work").iterdir()) == []
 
 
+def test_a_delta_offset_that_never_ends_is_refused():
+    # One object, an offset delta of one byte, whose offset runs on.
+    pack = b"PACK" + struct.pack(">LL", 2, 1) + b"\x61" + b"\x80" * 100
+
+    with pytest.raises(PackTooLargeError, match="offset"):
+        check_pack(io.BytesIO(pack), most_bytes=MIB, most_object=MIB, most_objects=10)
+
+
 def test_git_fetches_the_tip_without_its_history(tmp_path):
     origin = _repository(tmp_path / "origin", {"a.yaml": os.urandom(3 * MIB)})
     (origin / "a.yaml").write_bytes(b"a: 1\n")
@@ -1375,7 +1431,11 @@ def test_a_git_feed_s_redirect_stays_on_its_own_address(
     assert [file.path for file in found.files] == ["rules/a.yaml"]
 
 
-_RULES = json.dumps({"rules": [{"id": "one"}, {"id": "two"}]}).encode()
+def _rule(rule_id: str, **fields: Any) -> dict[str, Any]:
+    return {"id": rule_id, "detection": {"s": {"a": "b"}, "condition": "s"}, **fields}
+
+
+_RULES = json.dumps({"rules": [_rule("one"), _rule("two")]}).encode()
 
 
 @pytest.mark.parametrize(
@@ -1389,6 +1449,7 @@ _RULES = json.dumps({"rules": [{"id": "one"}, {"id": "two"}]}).encode()
         pytest.param(b'[{"id": "one"}]', None, ROOMY, "set of rules", id="bare_list"),
         pytest.param(b'{"rules": [{"id": "one"}, null]}', None, ROOMY, "isn't a rule", id="null"),
         pytest.param(b'{"rules": [{"error": "x"}]}', None, ROOMY, "isn't a rule", id="other"),
+        pytest.param(b'{"rules": [{"title": "x"}]}', None, ROOMY, "isn't a rule", id="title"),
     ],
 )
 async def test_an_answer_from_valhalla_past_the_bounds_is_not_read(body, encoding, bounds, says):
@@ -1405,9 +1466,18 @@ async def test_valhalla_gives_one_file_a_rule():
     assert [file.path for file in found.files] == ["one.yaml", "two.yaml"]
 
 
+async def test_a_valhalla_rule_s_file_name_is_printable():
+    body = json.dumps({"rules": [_rule("a\x85b")]}).encode()
+    with _valhalla(body) as url:
+        found = await read_valhalla(url, ".yaml", known=None, bounds=ROOMY)
+
+    assert found is not None
+    assert [file.path for file in found.files] == ["a\\x85b.yaml"]
+
+
 async def test_a_valhalla_rule_keeps_its_strings_and_the_one_file_limit():
-    text = {"id": "one", "title": "on", "description": "1:23", "author": "a\u2028b\x7fc"}
-    big = {"id": "big", "title": "x" * MAX_FILE_BYTES}
+    text = _rule("one", title="on", description="1:23", author="a\u2028b\x7fc")
+    big = _rule("big", title="x" * MAX_FILE_BYTES)
     body = json.dumps({"rules": [text, big]}).encode()
     with _valhalla(body) as url:
         found = await read_valhalla(url, ".yaml", known=None, bounds=ROOMY)
@@ -1415,6 +1485,20 @@ async def test_a_valhalla_rule_keeps_its_strings_and_the_one_file_limit():
     assert found is not None
     assert [yaml.safe_load(file.text) for file in found.files] == [text]
     assert list(found.skipped) == ["big.yaml"]
+
+
+async def test_a_valhalla_rule_that_cannot_be_read_is_left_out():
+    deep: Any = "x"
+    for _ in range(60):
+        deep = [deep]
+    rules = [_rule("one"), _rule("deep", title=deep), {"id": "bare"}]
+    body = json.dumps({"rules": rules}).encode()
+    with _valhalla(body) as url:
+        found = await read_valhalla(url, ".yaml", known=None, bounds=ROOMY)
+
+    assert found is not None
+    assert [file.path for file in found.files] == ["one.yaml"]
+    assert list(found.skipped) == ["deep.yaml", "bare.yaml"]
 
 
 @contextmanager
@@ -1860,6 +1944,48 @@ class _WritesOnce(Deadline):
         if self.checks == 2:
             with self.path.open("a", encoding="utf-8") as file:
                 file.write("b: 2\n")
+
+
+class _MovesUp(Deadline):
+    """Moves a file to a directory already listed, before its own one is."""
+
+    def __init__(self, root: Path, name: str) -> None:
+        super().__init__()
+        self.root, self.name, self.checks = root, name, 0
+
+    def check(self) -> None:
+        self.checks += 1
+        if self.checks == 1:
+            (self.root / "sub" / self.name).rename(self.root / self.name)
+
+
+@pytest.mark.parametrize(
+    ("moved", "outcome"),
+    [
+        pytest.param(
+            "a.yaml", pytest.raises(UpstreamError, match="changed while it was read"), id="read"
+        ),
+        pytest.param("a.tmp", contextlib.nullcontext(), id="of_another_suffix"),
+    ],
+)
+def test_a_file_moved_while_a_directory_is_listed_fails_the_read(tmp_path: Path, moved, outcome):
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / moved).write_text("a: 1\n", encoding="utf-8")
+    deadline = _MovesUp(tmp_path, moved)
+
+    with outcome:
+        read_directory(tmp_path, "", (".yaml",), known=None, bounds=ROOMY, deadline=deadline)
+
+
+def test_a_file_whose_name_is_not_utf8_is_read_under_a_printable_one(tmp_path: Path):
+    Path(os.fsdecode(os.path.join(os.fsencode(tmp_path), b"caf\xe9.yaml"))).write_text(
+        "a: 1\n", encoding="utf-8"
+    )
+
+    found = read_directory(tmp_path, "", (".yaml",), known=None, bounds=ROOMY)
+
+    assert found is not None
+    assert [file.path for file in found.files] == ["caf\\xe9.yaml"]
 
 
 @pytest.mark.parametrize(

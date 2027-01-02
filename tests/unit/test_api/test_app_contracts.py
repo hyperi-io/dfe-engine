@@ -21,7 +21,8 @@ from dfe_engine.governance import PolicyStore
 FIXTURES = Path(__file__).parents[2] / "fixtures" / "contract"
 
 LOADER = "dfe-loader"
-CONFIG = f"/api/v1/apps/{LOADER}/default/config"
+INSTANCE = f"/api/v1/apps/{LOADER}/default"
+CONFIG = f"{INSTANCE}/config"
 CONTRACT = f"/api/v1/app-contracts/{LOADER}"
 
 ARCHIVER = "dfe-archiver"
@@ -1131,6 +1132,52 @@ class TestWritingCustomEnv:
         _write(client, admin_headers, {"extraEnv.DFE_LOADER_HOUSE_KEY": None})
         written = tmp_path / "app-env" / f"{LOADER}{appconfig.CUSTOM_ENV_SUFFIX}"
         assert written.read_text() == ""
+
+
+def test_a_write_the_containers_do_not_get_says_so(client, app, admin_headers, tmp_path):
+    gc = _wire(app, tmp_path)
+    deployment = app.state.settings.deployment
+    deployment.target = "docker"
+    deployment.app_env_dir = str(tmp_path / "app-env")
+    deployment.app_config_dir = str(tmp_path / "app-config")
+    _deploy(client, admin_headers)
+    blocked = tmp_path / "blocked"
+    blocked.write_text("a file, so nothing renders below it", encoding="utf-8")
+
+    rendered = _write(client, admin_headers, {"config.kafka.group_id": "first"})
+    deployment.app_config_dir = str(blocked / "app-config")
+    written = _write(
+        client, admin_headers, {"config.kafka.group_id": "second", "extraEnv.TZ": "UTC"}
+    )
+    removed = client.delete(INSTANCE, headers=admin_headers)
+
+    for resp, error in (
+        (rendered, None),
+        (written, appconfig.NOT_RENDERED),
+        (removed, appconfig.NOT_RENDERED),
+    ):
+        assert resp.status_code == 200, resp.text
+        assert (resp.json()["changed"], resp.json()["error"]) == (True, error)
+    assert rendered.json()["reload"] is not None
+    assert (written.json()["reload"], written.json()["custom_env"]) == (None, "")
+    assert gc.head_revision() == removed.json()["commit_sha"]
+
+
+def test_an_overlay_write_over_an_unreadable_contract_is_409(
+    client, app, admin_headers, tmp_path, monkeypatch
+):
+    gc = _wire(app, tmp_path)
+    _deploy(client, admin_headers, {"config": {"kafka": {"group_id": "mine"}}})
+    head = gc.head_revision()
+    (tmp_path / "contract" / LOADER).mkdir(parents=True)
+    (tmp_path / "contract" / LOADER / contract.SCHEMA_FILE).write_text("{", encoding="utf-8")
+    monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(tmp_path / "contract"))
+
+    resp = client.put(f"{INSTANCE}/scaling", json={"max_replicas": 4}, headers=admin_headers)
+
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "conflict"
+    assert gc.head_revision() == head
 
 
 class TestANewInstanceRefusesTheMask:

@@ -19,7 +19,13 @@ from functools import partial
 from types import MappingProxyType
 from typing import Any
 
-from dfe_engine.clickhouse.errors import caller_message
+from scalo.logger import logger
+
+from dfe_engine.clickhouse.errors import (
+    caller_message,
+    passed_its_own_limit,
+    unknown_identifier,
+)
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.feeds.trial import Condition, DayCounts, TrialUnavailableError
 from dfe_engine.feeds.types import SourceView
@@ -47,6 +53,9 @@ from dfe_engine.hunts.rule_rewriter import strip_time_placeholder
 from dfe_engine.settings import FeedsSettings
 from dfe_engine.sigma.bound_condition import BoundCondition, from_yaml
 
+_MOST_IDLE_TRIES = 12
+"""How many tries in a row may count nothing before a trial misses the rules left."""
+
 
 @contextmanager
 def _reading(source: SourceView, check: Callable[[], None] = lambda: None) -> Generator[None]:
@@ -67,6 +76,13 @@ def _reading(source: SourceView, check: Callable[[], None] = lambda: None) -> Ge
         raise TrialUnavailableError(
             f"source {source.name} can't be read: {caller_message(exc)}"
         ) from exc
+
+
+def _why(error: Exception, tenants: Sequence[str]) -> str:
+    """What a trial over *tenants* says of *error*."""
+    if column := unknown_identifier(error):
+        return f"ClickHouse doesn't know the identifier {column!r}"
+    return fault_message(error, orgs=tenants)
 
 
 class RunnerTrials:
@@ -136,7 +152,8 @@ class RunnerTrials:
         failed: dict[str, dict[str, str]] = {}
 
         def miss(version: str, why: str, orgs: Iterable[str] = tenants) -> None:
-            failed.setdefault(version, {}).update(dict.fromkeys(orgs, why))
+            # A refusal can quote the rule, and a hunt file holds this on one line.
+            failed.setdefault(version, {}).update(dict.fromkeys(orgs, " ".join(why.split())))
 
         batch: list[BatchRule] = []
         edited: dict[str, str] = {}
@@ -169,8 +186,17 @@ class RunnerTrials:
             def read(part: Part) -> list[Found]:
                 return part.found(ask(part.sql, READ_LIMITS))
 
+            faults: dict[int, Exception] = {}
+            tried: list[Part] = []
+
             def run(part: Part) -> dict[str, Miss]:
-                for one in read(part):
+                tried.append(part)
+                try:
+                    rows = read(part)
+                except Exception as exc:
+                    faults[id(part)] = exc
+                    raise
+                for one in rows:
                     found[one.rule.rule_id][one.org] = one.matches
                 return {}
 
@@ -181,9 +207,47 @@ class RunnerTrials:
                 return {str(org): int(events) for org, events in ask(part.group.by_org_sql)}
 
             patience = failing_seconds(self._settings().trial_seconds)
-            # One org's events are read last where they are most of a day, and still read.
-            queue = PartQueue(parts, patience=patience, apart_allowance=patience)
-            queue.work(Calls(run, read, probe, by_org))
+            waiting, idle = parts, 0
+            while waiting:
+                # One org's events are read last where they are most of a day, and still read.
+                queue = PartQueue(waiting, patience=patience, apart_allowance=patience)
+                cause: Exception | None = None
+                try:
+                    queue.work(Calls(run, read, probe, by_org))
+                    waiting = []
+                except HuntFaultError as exc:
+                    # A statement past its own limit is its rules' miss, and the rest go on.
+                    own = isinstance(exc.__cause__, Exception)
+                    if not own or not passed_its_own_limit(exc.__cause__):
+                        raise
+                    cause = exc.__cause__
+                    ran = {id(part) for part, _ in queue.ended}
+                    waiting = [part for part in queue.parts if id(part) not in ran]
+                    counted = any(not missed for _part, missed in queue.ended)
+                    idle = 0 if counted else idle + 1
+                for version, why in queue.refused.items():
+                    miss(version, why)
+                for part, missed in queue.ended:
+                    for version, one in missed.items():
+                        orgs = one.orgs or part.orgs_of(version)[0]
+                        miss(version, _why(faults[id(part)], tenants), orgs)
+                if cause is None:
+                    for part in queue.waiting:
+                        for version in part.rule_ids:
+                            late = "its events take longer to read than a trial has for them"
+                            miss(version, late, part.orgs_of(version)[0])
+                    continue
+                given_up: list[Part] = []
+                if idle >= _MOST_IDLE_TRIES:
+                    given_up, waiting = waiting, []
+                elif not (queue.ended or queue.cut):
+                    # Nothing got further, so the part tried last is given up.
+                    given_up = [tried[-1]]
+                    waiting = [part for part in waiting if part is not tried[-1]]
+                for part in given_up:
+                    logger.warning("A trial gave up on a statement", error=repr(cause))
+                    for version in part.rule_ids:
+                        miss(version, _why(cause, tenants), part.orgs_of(version)[0])
 
             def alone(version: str, where: str) -> None:
                 rows = ask(_by_org(source, where, tenants, start, end))
@@ -194,20 +258,13 @@ class RunnerTrials:
                 try:
                     alone(version, where)
                 except Exception as exc:
+                    # What ended the trial is no fault of the rule.
+                    check()
                     fault = tried_alone(
                         partial(alone, version, where), exc, partial(ask, probe_sql)
                     )
                     if fault is not None:
-                        miss(version, fault_message(fault))
-        for version, why in queue.refused.items():
-            miss(version, why)
-        for part, missed in queue.ended:
-            for version, one in missed.items():
-                miss(version, one.reason, one.orgs or part.orgs_of(version)[0])
-        for part in queue.waiting:
-            for version in part.rule_ids:
-                late = "its events take longer to read than a trial has for them"
-                miss(version, late, part.orgs_of(version)[0])
+                        miss(version, _why(fault, tenants))
         return DayCounts(found, failed)
 
     def _runnable(self, where_clause: str) -> str:

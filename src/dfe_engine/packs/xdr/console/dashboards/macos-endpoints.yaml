@@ -51,6 +51,7 @@ tiles:
           AND _timestamp_load >= $__fromTime - INTERVAL 1 HOUR
           AND $__filters
           AND event_action = 'exec'
+  # Any program can claim an Apple id. Only macOS sets the flag, which an older sender leaves out.
   - id: unsigned
     x: 12
     y: 0
@@ -69,7 +70,9 @@ tiles:
           AND $__filters
           AND event_action = 'exec'
           AND ifNull(process_code_signature_team_id, '') = ''
-          AND NOT startsWith(ifNull(process_code_signature_signing_id, ''), 'com.apple.')
+          AND NOT if(ifNull(toString(_json.macos.is_platform_binary), '') = '',
+                     startsWith(ifNull(process_code_signature_signing_id, ''), 'com.apple.'),
+                     toString(_json.macos.is_platform_binary) = 'true')
   - id: launch-items
     x: 18
     y: 0

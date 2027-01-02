@@ -36,6 +36,7 @@ from scalo.http import AsyncHttpClient
 
 from dfe_engine.feeds.models import ambiguous_address
 from dfe_engine.feeds.pack_bounds import PackTooLargeError, check_pack
+from dfe_engine.feeds.types import UnreadableFileError, printable, refuse_deep
 from dfe_engine.gitops.dulwich_auth import authed_https_url
 from dfe_engine.gitops.dulwich_transport import as_path_bytes, pool_manager, tls_context
 from dfe_engine.outbound_tls import OutboundTls
@@ -48,8 +49,8 @@ _TOO_LARGE = f"it is larger than {MAX_FILE_BYTES} bytes"
 _VALHALLA_PATH = "/api/v1/getsigma"
 # Valhalla's public key, which gives the public set.
 _VALHALLA_DEMO_KEY = "1" * 64
-# A getsigma entry with none of these isn't a rule.
-_RULE_KEYS = frozenset({"title", "id", "logsource", "detection", "correlation"})
+# A getsigma entry with neither holds no rule.
+_RULE_KEYS = frozenset({"detection", "correlation"})
 # The longest wait for a connection, or for the next bytes of a reply.
 _IDLE_SECONDS = 30
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
@@ -543,7 +544,7 @@ def _read_commit(
     held = 0
     for name_bytes, mode, sha in _entries(repo, tree_id, bounds.files, deadline):
         name = name_bytes.decode("utf-8", errors="replace")
-        path = f"{subdir}/{name}" if subdir else name
+        path = printable(f"{subdir}/{name}" if subdir else name)
         if not stat.S_ISREG(mode) or not _within(path, suffixes):
             continue
         blob = repo[sha]
@@ -637,13 +638,15 @@ def read_directory(
     files: list[UpstreamFile] = []
     digest = hashlib.sha256()
     held = 0
-    for found, state in _listed(root, directory, bounds.files, deadline):
-        path = found.relative_to(directory).as_posix()
+    listing = _listed(root, directory, bounds.files, deadline)
+    for found, state in listing:
+        path = printable(_inside(found, directory))
         if not _within(path, suffixes):
             continue
         deadline.check()
         data = _read_listed(found, directory, state)
-        digest.update(f"{path}\0{state.st_size}\0".encode())
+        stored = os.fsencode(found.relative_to(directory).as_posix())
+        digest.update(stored + f"\0{state.st_size}\0".encode())
         if len(data) > MAX_FILE_BYTES:
             skipped[path] = _TOO_LARGE
             continue
@@ -653,6 +656,14 @@ def read_directory(
         digest.update(hashlib.sha256(data).digest())
         if (file := _text(data, path, skipped)) is not None:
             files.append(file)
+    # A file moved between two of its directories is in neither's listing.
+    again = _listed(root, directory, bounds.files, deadline)
+    before, after = (
+        [found for found, _ in each if _within(printable(_inside(found, directory)), suffixes)]
+        for each in (listing, again)
+    )
+    if before != after:
+        raise UpstreamError("the directory changed while it was read")
     revision = digest.hexdigest()
     if revision == known:
         return None
@@ -662,12 +673,13 @@ def read_directory(
 def _valhalla_rules(data: Any) -> list[dict[str, Any]]:
     """The rules of a getsigma answer, ``{"rules": [...]}``.
 
+    An entry with an id and no detection stays in, for the caller to leave out by name.
     Anything else is an error, since a short answer would read as rules withdrawn.
     """
     rules = data.get("rules") if isinstance(data, dict) else None
     if not isinstance(rules, list) or not rules:
         raise UpstreamError(_NOT_RULES)
-    if not all(isinstance(rule, dict) and rule.keys() & _RULE_KEYS for rule in rules):
+    if not all(isinstance(r, dict) and (r.get("id") or r.keys() & _RULE_KEYS) for r in rules):
         raise UpstreamError("Valhalla's answer holds an entry that isn't a rule")
     return rules
 
@@ -757,7 +769,17 @@ async def read_valhalla(
     files: list[UpstreamFile] = []
     for at, rule in enumerate(rules):
         deadline.check()
+        name = printable(f"{rule.get('id') or at}{suffix}")
+        if not rule.keys() & _RULE_KEYS:
+            skipped[name] = "it has no detection, so it may be cut short"
+            continue
+        try:
+            # Indented output grows with the square of the nesting.
+            refuse_deep(rule)
+        except UnreadableFileError as exc:
+            skipped[name] = str(exc)
+            continue
         text = _json_text(rule).encode("utf-8", errors="surrogatepass")
-        if (file := _text(text, f"{rule.get('id') or at}{suffix}", skipped)) is not None:
+        if (file := _text(text, name, skipped)) is not None:
             files.append(file)
     return Upstream(revision, tuple(files), skipped)

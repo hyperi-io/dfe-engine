@@ -54,7 +54,7 @@ import shutil
 import stat
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -65,6 +65,7 @@ from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.engine import ResourceNotFoundError, del_path, get_path, set_path
 from dfe_engine.orgs.ingest_credentials import LISTENER_SECTIONS, IngestListener
 from dfe_engine.yaml_utils import (
+    STORED_YAML_ERRORS,
     YAMLError,
     deep_merge,
     yaml_dump_string,
@@ -336,7 +337,7 @@ def _auth_block(rendered: str, listener: IngestListener) -> Any:
     """A bearer listener's auth block in a rendered receiver config."""
     try:
         loaded = yaml_load_string(rendered)
-    except YAMLError:  # an unreadable previous render shows no listener closed
+    except STORED_YAML_ERRORS:  # an unreadable previous render shows no listener closed
         return None
     config = loaded if isinstance(loaded, dict) else {}
     return get_path(config, f"{LISTENER_SECTIONS[listener]}.auth")
@@ -415,6 +416,9 @@ def base_config(settings: Any, service: str) -> dict[str, Any]:
     Injected rather than stored: brokers, warehouse credentials and spool paths
     belong to the deployment, and a copy of them in the deploy repo would be a
     second place to keep them right.
+
+    Raises:
+        AppConfigError: The file is there and cannot be read as a mapping.
     """
     base_dir = str(settings.deployment.app_config_base_dir or "").strip()
     if not base_dir:
@@ -422,7 +426,10 @@ def base_config(settings: Any, service: str) -> dict[str, Any]:
     path = Path(base_dir) / f"{service}.yaml"
     if not path.is_file():
         return {}
-    loaded = yaml_load(path)
+    try:
+        loaded = yaml_load(path)
+    except (OSError, *STORED_YAML_ERRORS) as exc:
+        raise AppConfigError(f"{path} cannot be read, so {service} has no config") from exc
     if loaded is None:
         return {}
     if not isinstance(loaded, dict):
@@ -441,9 +448,9 @@ def delivered_configs(
 ) -> list[dict[str, Any]]:
     """Each copy of *instance*'s config the engine holds, shaped as an overlay.
 
-    The overlay in the deploy repo, ``configOverrides`` merged over it as the chart
-    merges them, and on Compose the file the engine renders. Empty on a Compose stack
-    with no ``app_config_dir``, where nothing delivers an overlay.
+    The overlay in the deploy repo, with ``configOverrides`` merged over it where a
+    chart merges them, and on Compose also the file the engine renders. Empty on a
+    Compose stack with no ``app_config_dir``, where nothing delivers an overlay.
 
     Raises:
         ResourceNotFoundError: The instance has no overlay.
@@ -451,10 +458,13 @@ def delivered_configs(
         YAMLError: A file cannot be loaded.
     """
     doc = instances.read_overlay(gc, instance)
-    config = deep_merge(_config_block(doc), doc.get("configOverrides") or {})
-    held = [{CONFIG_ROOT: config}]
     if DeployTarget(settings.deployment.target) is not DeployTarget.DOCKER:
-        return held
+        overrides = doc.get("configOverrides")
+        config = _config_block(doc)
+        if isinstance(overrides, dict):
+            config = deep_merge(config, overrides)
+        return [{CONFIG_ROOT: config}]
+    held = [{CONFIG_ROOT: _config_block(doc)}]
     if not enabled(settings):
         return []
     app = instances.descriptor(instance.service)
@@ -579,7 +589,7 @@ def write_custom_env(settings: Any, container: str, env: dict[str, Any]) -> bool
     if (
         target.is_file()
         and stat.S_IMODE(target.stat().st_mode) == CUSTOM_ENV_MODE
-        and target.read_text(encoding="utf-8") == rendered
+        and target.read_text(encoding="utf-8", errors="replace") == rendered
     ):
         return False
     try:
@@ -653,7 +663,9 @@ def _write_file_set(directory: Path, entries: list[files.AppFile]) -> bool:
     existed = directory.is_dir()
     if existed:
         present = {
-            p.name: p.read_text(encoding="utf-8") for p in directory.iterdir() if p.is_file()
+            p.name: p.read_text(encoding="utf-8", errors="replace")
+            for p in directory.iterdir()
+            if p.is_file()
         }
         if present == wanted:
             return False
@@ -687,7 +699,20 @@ def _apply_file_sets(
             set_path(config, _inner_path(file_set.dir_path), mounted)
         elif file_set.entries_path:
             _apply_entries(config, file_set, entries, mounted)
+        elif file_set.mount_path and entries:
+            moved = {f"{file_set.mount_path}/{e.name}": f"{mounted}/{e.name}" for e in entries}
+            for key, value in config.items():
+                config[key] = _repointed(value, moved)
     return changed
+
+
+def _repointed(value: Any, moved: Mapping[str, str]) -> Any:
+    """*value*, with each path in *moved* replaced wherever it is named whole."""
+    if isinstance(value, dict):
+        return {key: _repointed(item, moved) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_repointed(item, moved) for item in value]
+    return moved.get(value, value) if isinstance(value, str) else value
 
 
 def _apply_entries(
@@ -794,7 +819,7 @@ def write_instance_index(settings: Any, service: str, names: list[str]) -> None:
         return
     target = directory / f"{service}{INSTANCE_INDEX_SUFFIX}"
     rendered = "".join(f"{name}\n" for name in names)
-    if target.is_file() and target.read_text(encoding="utf-8") == rendered:
+    if target.is_file() and target.read_text(encoding="utf-8", errors="replace") == rendered:
         return
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -933,9 +958,16 @@ def _contains(outer: Any, inner: Any) -> bool:
 
 
 def _running_first(
-    gc: GitCrud, app: AppDescriptor, settings: Any, *, leave_out: str = ""
+    gc: GitCrud,
+    app: AppDescriptor,
+    settings: Any,
+    *,
+    leave_out: str = "",
+    unread: list[str] | None = None,
 ) -> list[tuple[str, dict]]:
     """Every instance overlay of *app*, the ones its container already runs first.
+
+    One that can't be read is left out and its instance added to *unread*.
 
     An instance runs when the file rendered last carries its whole block, so a
     newcomer that clashes is the one left out and never evicts a running one.
@@ -945,10 +977,7 @@ def _running_first(
     target = _out_root(settings) / app.service / app.config_file
     running: Any = None
     if target.is_file():
-        try:
-            running = get_path(yaml_load_string(target.read_text(encoding="utf-8")) or {}, merge_at)
-        except YAMLError:  # an unreadable last render shows nothing running
-            running = None
+        running = get_path(_last_render(target), merge_at)
     docs: list[tuple[bool, str, dict]] = []
     for instance in instances.list_instances(gc, service=app.service):
         if instance.instance == leave_out:
@@ -956,6 +985,13 @@ def _running_first(
         try:
             doc = instances.read_overlay(gc, instance)
         except ResourceNotFoundError:
+            continue
+        except (OSError, *STORED_YAML_ERRORS) as exc:
+            logger.warning(
+                "app overlay not readable", overlay=instance.overlay_name, error=str(exc)
+            )
+            if unread is not None:
+                unread.append(instance.instance)
             continue
         block = get_path(_config_block(doc), merge_at, default=None)
         runs = running is not None and block is not None and _contains(running, block)
@@ -1003,7 +1039,7 @@ def _keeps_routing(gc: GitCrud, app: AppDescriptor, instance: str, doc: dict) ->
     """Whether *doc* leaves every derived block as the instance's stored overlay has it."""
     try:
         stored = instances.read_overlay(gc, instances.instance_of(app.service, instance))
-    except ResourceNotFoundError, YAMLError:
+    except (ResourceNotFoundError, OSError, *STORED_YAML_ERRORS):
         return False
     return all(
         get_path(stored, path, default=None) == get_path(doc, path, default=None)
@@ -1031,10 +1067,13 @@ def shared_refusal(gc: GitCrud, app: AppDescriptor, instance: str, doc: dict, se
 
 
 def _merged_overlay(
-    gc: GitCrud, app: AppDescriptor, settings: Any
+    gc: GitCrud, app: AppDescriptor, settings: Any, unread: list[str]
 ) -> tuple[dict[str, Any], list[RenderedApp]]:
-    """The one overlay a shared container runs, and a ``not_run`` render per instance left out."""
-    merged, refused = _shared_merge(app, _running_first(gc, app, settings))
+    """The one overlay a shared container runs, and a ``not_run`` render per instance left out.
+
+    An instance whose overlay can't be read is added to *unread*.
+    """
+    merged, refused = _shared_merge(app, _running_first(gc, app, settings, unread=unread))
     app_dir = _out_root(settings) / app.service
     not_run = [
         RenderedApp(
@@ -1050,33 +1089,93 @@ def _merged_overlay(
     return merged, not_run
 
 
-def _held_instances(app: AppDescriptor, settings: Any) -> dict[str, Any]:
-    """The instance block of the shared file rendered last, empty where none reads."""
-    target = _out_root(settings) / app.service / app.config_file
+def _last_render(target: Path) -> dict[str, Any]:
+    """The config last rendered to *target*, empty where none reads."""
     if not target.is_file():
         return {}
     try:
         held = yaml_load_string(target.read_text(encoding="utf-8"))
-    except YAMLError:
+    except STORED_YAML_ERRORS:
         return {}
-    block = get_path(held or {}, _inner_path(app.shared_instance), default=None)
+    return held if isinstance(held, dict) else {}
+
+
+def _held_instances(app: AppDescriptor, settings: Any) -> dict[str, Any]:
+    """The instance block of the shared file rendered last, empty where none reads."""
+    held = _last_render(_out_root(settings) / app.service / app.config_file)
+    block = get_path(held, _inner_path(app.shared_instance), default=None)
     return block if isinstance(block, dict) else {}
 
 
+def _shared_settings_moved(app: AppDescriptor, merged: dict, settings: Any) -> bool:
+    """Whether *merged* changes a setting the last rendered instances all run under."""
+    ours = copy.deepcopy(merged[CONFIG_ROOT])
+    del_path(ours, _inner_path(app.shared_instance))
+    held = _last_render(_out_root(settings) / app.service / app.config_file)
+    if not _contains(held, without_nulls(ours)):
+        return True
+    directory = custom_env_dir(settings)
+    if directory is None:
+        return False
+    env = directory / f"{container_name(app.service, '')}{CUSTOM_ENV_SUFFIX}"
+    rendered = render_custom_env(merged.get(ENV_ROOT) or {})
+    ran = env.read_text(encoding="utf-8", errors="replace") if env.is_file() else ""
+    return ran != rendered
+
+
 def _with_held(
-    app: AppDescriptor, ours: dict[str, Any], held: dict[str, Any], here: set[str]
+    app: AppDescriptor, ours: dict[str, Any], held: dict[str, Any], keeps: Callable[[str], bool]
 ) -> dict[str, Any]:
-    """*ours* with the families it lacks from *held*, and the keyed instances not in *here*."""
+    """*ours* with the families it lacks from *held*, and the keyed instances *keeps* picks."""
     block = {**held, **ours}
     for family in app.keyed_source_types:
         stanzas = held.get(family)
         if not isinstance(stanzas, dict):
             continue
-        lacked = {name: stanza for name, stanza in stanzas.items() if name not in here}
+        lacked = {name: stanza for name, stanza in stanzas.items() if keeps(name)}
         block[family] = {**lacked, **(ours.get(family) or {})}
         if not block[family]:
             del block[family]
     return block
+
+
+def _keep_held(
+    gc: GitCrud,
+    app: AppDescriptor,
+    settings: Any,
+    merged: dict[str, Any],
+    unread: list[str],
+    *,
+    prune: bool,
+) -> bool:
+    """Keep in *merged* what the shared file runs for an instance this clone can't give.
+
+    Returns:
+        Whether *merged* may be written. Where it may not, the file already there stands.
+    """
+    held = _held_instances(app, settings)
+    if not held:
+        # An unread instance may still run in a container of its own, which the index names.
+        return not (unread and _listed(settings, app.service))
+    if prune and not unread:
+        return True
+    if not merged:
+        return False
+    merge_at = _inner_path(app.shared_instance)
+    ours = get_path(merged[CONFIG_ROOT], merge_at, default={})
+    # A flat family names no instance, so the one held may be an unread instance's.
+    if unread and not all(
+        family in app.keyed_source_types or _contains(held.get(family, stanza), stanza)
+        for family, stanza in without_nulls(ours).items()
+    ):
+        return False
+    here = {i.instance for i in instances.list_instances(gc, service=app.service)} - set(unread)
+    block = _with_held(app, ours, held, lambda name: name in unread if prune else name not in here)
+    # A source kept from the last render must not run under another org's settings.
+    if block != ours and _shared_settings_moved(app, merged, settings):
+        return False
+    set_path(merged[CONFIG_ROOT], merge_at, block)
+    return True
 
 
 def _differing_keys(held: dict[str, dict], agreed: dict[str, dict]) -> list[str]:
@@ -1134,26 +1233,34 @@ def _render_one(
 
     target = app_dir / app.config_file
     rendered = yaml_dump_string(without_nulls(config))
-    previous = target.read_text(encoding="utf-8") if target.is_file() else None
+    previous = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
     config_changed = previous != rendered
     auth_owed = False
-    if previous is not None and app.routing_compiler == "receiver":
-        name = reporting_name(instance, settings) if instance is not None else app.service
-        hint = apply_command(settings).format(service=container)
-        pending = ListenerRestart(since=time.time(), command=hint, telemetry_name=name)
-        # Stored ahead of the config, so a stop between the two keeps the restart owed.
-        with _restarts_held(out_root):
+    judges_auth = previous is not None and app.routing_compiler == "receiver"
+    # Held until the config is out, so no restart is confirmed against a file not yet written.
+    with _restarts_held(out_root) if judges_auth else nullcontext():
+        if judges_auth:
+            name = reporting_name(instance, settings) if instance is not None else app.service
+            hint = apply_command(settings).format(service=container)
+            pending = ListenerRestart(since=time.time(), command=hint, telemetry_name=name)
+            # Stored ahead of the config, so a stop between the two keeps the restart owed.
             records = listener_restarts(settings)
             held = dict(records)
             auth_owed = _judge_auth_switches(held, previous, rendered, pending)
             if held != records:
                 _write_listener_restarts(out_root, held)
-    # Rewritten when only a file set changed, so the file's mtime moves: the
-    # config file is the app's trigger surface, and a program appearing in a
-    # directory it already names is invisible to a watcher polling that file.
-    if config_changed or changed_sets:
-        app_dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write(target, rendered)
+        # Rewritten when only a file set changed, so the file's mtime moves: the
+        # config file is the app's trigger surface, and a program appearing in a
+        # directory it already names is invisible to a watcher polling that file.
+        if config_changed or changed_sets:
+            app_dir.mkdir(parents=True, exist_ok=True)
+            _atomic_write(target, rendered)
+        if auth_owed:
+            # A start before the config was out read the old one.
+            published = replace(pending, since=time.time())
+            _write_listener_restarts(
+                out_root, {k: published if v is pending else v for k, v in held.items()}
+            )
 
     # The manifest says which settings an app binds at startup: a hot-reloading
     # app takes a config change where it stands unless the change lands on one
@@ -1196,7 +1303,7 @@ def _rebinds(app: AppDescriptor, previous: str | None, after: dict) -> bool:
         return False
     try:
         before = yaml_load_string(previous)
-    except YAMLError:  # an unreadable previous render is no proof nothing moved
+    except STORED_YAML_ERRORS:  # an unreadable previous render is no proof nothing moved
         return True
     before = before if isinstance(before, dict) else {}
     for path in map(_inner_path, app.reload_paths):
@@ -1266,7 +1373,9 @@ def _prune_custom_env(settings: Any, service: str, keep: list[str]) -> None:
     index = directory / f"{service}{INSTANCE_INDEX_SUFFIX}"
     if not index.is_file():
         return
-    listed = {line.strip() for line in index.read_text(encoding="utf-8").splitlines()}
+    listed = {
+        line.strip() for line in index.read_text(encoding="utf-8", errors="replace").splitlines()
+    }
     for name in sorted(listed - set(keep)):
         try:
             instances.validate_instance(name)
@@ -1292,7 +1401,10 @@ def _retire_instance_containers(
     index = directory / f"{app.service}{INSTANCE_INDEX_SUFFIX}" if directory else None
     listed: set[str] = set()
     if index is not None and index.is_file():
-        listed = {line.strip() for line in index.read_text(encoding="utf-8").splitlines()}
+        listed = {
+            line.strip()
+            for line in index.read_text(encoding="utf-8", errors="replace").splitlines()
+        }
     dropped = _prune_instance_dirs(out_root / app.service, [fs.name for fs in app.files])
     if index is not None and index.is_file():
         _prune_custom_env(settings, app.service, [])
@@ -1322,7 +1434,9 @@ def _listed(settings: Any, service: str) -> set[str]:
     index = directory / f"{service}{INSTANCE_INDEX_SUFFIX}" if directory else None
     if index is None or not index.is_file():
         return set()
-    return {line.strip() for line in index.read_text(encoding="utf-8").splitlines()} - {""}
+    return {
+        line.strip() for line in index.read_text(encoding="utf-8", errors="replace").splitlines()
+    } - {""}
 
 
 def render(
@@ -1346,53 +1460,110 @@ def render(
     mount_root = _mount_root(settings)
     out_root.mkdir(parents=True, exist_ok=True)
     written: list[RenderedApp] = [] if into is None else into
+    failed: list[str] = []
     for app in renderable(settings):
-        if shares_one_container(app, settings):
-            merged, not_run = _merged_overlay(gc, app, settings)
-            if not prune and (held := _held_instances(app, settings)):
-                if not merged:  # this clone has no instance to render over the file
-                    continue
-                merge_at = _inner_path(app.shared_instance)
-                ours = get_path(merged[CONFIG_ROOT], merge_at, default={})
-                here = {i.instance for i in instances.list_instances(gc, service=app.service)}
-                set_path(merged[CONFIG_ROOT], merge_at, _with_held(app, ours, held, here))
-            written.append(_render_one(gc, app, None, settings, out_root, mount_root, doc=merged))
-            written.extend(not_run)
-            if prune:
-                written.extend(_retire_instance_containers(settings, app, out_root))
-            continue
-        found = _instances_for(gc, app)
-        written.extend(
-            _render_one(gc, app, instance, settings, out_root, mount_root) for instance in found
-        )
-        if app.multiplicity is not Multiplicity.PER_CONFIG:
-            continue
-        names = [i.instance for i in found if i is not None]
-        if not prune:
-            listed = _listed(settings, app.service)
-            write_instance_index(settings, app.service, sorted(listed | set(names)))
-            continue
-        # An app-level render's file-set directories share this parent with the instances.
-        dropped = _prune_instance_dirs(
-            out_root / app.service, [*names, *(fs.name for fs in app.files)]
-        )
-        written.extend(
-            RenderedApp(
-                service=app.service,
-                instance=name,
-                directory=out_root / app.service / name,
-                changed=True,
-                restart_required=False,
-                per_instance=True,
-                removed=True,
-                apply_command=apply_command(settings),
-            )
-            for name in dropped
-        )
-        _prune_custom_env(settings, app.service, names)
-        write_instance_index(settings, app.service, names)
-        _clear_app_level_custom_env(settings, app)
+        try:
+            _render_app(gc, app, settings, out_root, mount_root, written, prune=prune)
+        except (AppConfigError, OSError, *STORED_YAML_ERRORS) as exc:
+            logger.warning("app config not rendered", app=app.service, error=str(exc))
+            failed.append(app.service)
+    if failed:
+        raise AppConfigError(f"no config rendered for {', '.join(failed)}")
     return written
+
+
+def _render_app(
+    gc: GitCrud,
+    app: AppDescriptor,
+    settings: Any,
+    out_root: Path,
+    mount_root: str,
+    written: list[RenderedApp],
+    *,
+    prune: bool,
+) -> None:
+    """Render one app into *written*, as :func:`render` does.
+
+    Raises:
+        AppConfigError: An instance was not rendered.
+    """
+    if shares_one_container(app, settings):
+        unread: list[str] = []
+        merged, not_run = _merged_overlay(gc, app, settings, unread)
+        writes = _keep_held(gc, app, settings, merged, unread, prune=prune)
+        if writes:
+            written.append(_render_one(gc, app, None, settings, out_root, mount_root, doc=merged))
+        written.extend(not_run)
+        if writes and prune:
+            written.extend(_retire_instance_containers(settings, app, out_root))
+        if unread:
+            raise AppConfigError(f"{app.service}: no config rendered for {', '.join(unread)}")
+        if merged and not writes:
+            raise AppConfigError(f"{app.service}: the file there runs sources under other settings")
+        return
+    found = _instances_for(gc, app)
+    # This clone has no overlay for the app, so the file already there stands.
+    if not prune and found == [None] and (out_root / app.service / app.config_file).is_file():
+        return
+    failed: list[str] = []
+    for instance in found:
+        try:
+            written.append(_render_one(gc, app, instance, settings, out_root, mount_root))
+        except (AppConfigError, OSError, *STORED_YAML_ERRORS) as exc:
+            if app.multiplicity is not Multiplicity.PER_CONFIG:
+                raise
+            logger.warning(
+                "instance config not rendered",
+                app=app.service,
+                instance=instance.instance if instance is not None else "",
+                error=str(exc),
+            )
+            failed.append(instance.instance if instance is not None else app.service)
+    if app.multiplicity is Multiplicity.PER_CONFIG:
+        _settle_instances(
+            settings,
+            app,
+            [i.instance for i in found if i is not None],
+            out_root,
+            written,
+            prune=prune,
+        )
+    if failed:
+        raise AppConfigError(f"{app.service}: no config rendered for {', '.join(failed)}")
+
+
+def _settle_instances(
+    settings: Any,
+    app: AppDescriptor,
+    names: list[str],
+    out_root: Path,
+    written: list[RenderedApp],
+    *,
+    prune: bool,
+) -> None:
+    """Index a per-config app's instances, dropping what *prune* says it no longer has."""
+    if not prune:
+        listed = _listed(settings, app.service)
+        write_instance_index(settings, app.service, sorted(listed | set(names)))
+        return
+    # An app-level render's file-set directories share this parent with the instances.
+    dropped = _prune_instance_dirs(out_root / app.service, [*names, *(fs.name for fs in app.files)])
+    written.extend(
+        RenderedApp(
+            service=app.service,
+            instance=name,
+            directory=out_root / app.service / name,
+            changed=True,
+            restart_required=False,
+            per_instance=True,
+            removed=True,
+            apply_command=apply_command(settings),
+        )
+        for name in dropped
+    )
+    _prune_custom_env(settings, app.service, names)
+    write_instance_index(settings, app.service, names)
+    _clear_app_level_custom_env(settings, app)
 
 
 def restart_hints(rendered: list[RenderedApp]) -> list[str]:

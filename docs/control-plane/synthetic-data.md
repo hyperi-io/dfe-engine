@@ -114,7 +114,7 @@ The two modes differ in what they read and where realism comes from.
 - In a reference pack, `@source:` expressions give the event fields and name and type heuristics pick typed generators. Schema-authored `synthetic:` hints and scenarios hold vocabularies and message templates.
 - Lookalike reads the sampler's output, parsed `rows` or raw `lines`.
 - In lookalike, enums replay weighted, numerics fit the observed range and free text keeps its structure with identity tokens substituted in place.
-- A lookalike keeps the dataset a source matches on: `data_stream.dataset`, `event.dataset`, `_tags.hyperi.dataset`, the OTLP attribute `hyperi_dataset`, and a `msgid` that names a hyperi-agent dataset in the source catalogue. Any other `msgid` is scrubbed.
+- A lookalike keeps the dataset a source matches on: `data_stream.dataset`, `event.dataset`, `_tags.hyperi.dataset`, the OTLP attribute `hyperi_dataset`, and a `msgid` that names a hyperi-agent dataset in the source catalogue or equals the row's `_tags.hyperi.dataset`. Any other `msgid` is treated as an ordinary field, so one of a few repeated words can be replayed.
 
 Both draw from a seeded entity pool: a generated host keeps its FQDN, IP, MAC and users across the whole stream, and an identical seed reproduces an identical stream. Lookalike mode never replays sample identities. IPs, MACs, UUIDs, emails and name-identified user and host keys are synthesised, so it doubles as a scrub.
 

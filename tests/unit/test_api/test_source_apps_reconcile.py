@@ -27,6 +27,8 @@ from dulwich.objects import ObjectID
 from dulwich.repo import Repo
 from fastapi import Request
 
+from dfe_engine.api.v1 import sources
+from dfe_engine.appmgmt.contract import RefusedConfigError
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
@@ -385,6 +387,29 @@ class TestFetcherInstancesFollowTheSources:
             "topics_pending_removal": [],
         }
         assert _rules(gc) == ["kvproof"]
+
+    def test_an_overlay_its_contract_refuses_costs_only_its_own_app(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        gc = _wire(app, tmp_path)
+        ghost = "dfe-fetcher-ghost-values"
+        deploy = {"service": "dfe-fetcher", "instance": "ghost"}
+        gc.put("helmvars", ghost, {"deploy": deploy}, "test", message="test: deploy ghost")
+        commit = sources.commit_overlay
+
+        def refuse_receiver(request, user, change, *args, **kwargs):
+            if change.overlay_name == RECEIVER_OVERLAY:
+                raise RefusedConfigError({"config.rules": "config.rules holds 7"})
+            return commit(request, user, change, *args, **kwargs)
+
+        monkeypatch.setattr(sources, "commit_overlay", refuse_receiver)
+        created = client.post(
+            "/api/v1/sources", json=_receiver_body("kvproof"), headers=admin_headers
+        )
+
+        said = "an app overlay was not written; the engine log has the reason"
+        assert created.json()["apps_sync_error"] == said
+        assert ghost not in gc.list("helmvars")
 
     def test_reconcile_apps_without_a_deploy_repo_is_503(self, client, admin_headers):
         resp = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)

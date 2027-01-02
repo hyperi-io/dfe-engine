@@ -10,6 +10,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import bcrypt
 import pytest
@@ -22,10 +23,10 @@ from dfe_engine.auth.accounts import (
     AccountStore,
     LinkedIdentity,
     discard_created,
+    soft_delete_account,
 )
 from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.delete_marks import SavedObjectsLeftError
-from dfe_engine.yaml_utils import YAMLError
 from tests.support.present import present
 
 # ---------------------------------------------------------------------------
@@ -413,13 +414,14 @@ def test_a_password_reset_is_not_undone_by_a_change_in_flight(store, monkeypatch
 
 
 @pytest.mark.parametrize("content", ["{not: [yaml", "- a list\n", "enabled: maybe\n"])
-def test_scan_skips_an_unreadable_file_only_when_asked(store, content):
+def test_a_listing_leaves_out_a_file_that_does_not_load_unless_told_to_raise(store, content):
     store.create("alice", "password123")
     (store._dir / "aaa.yaml").write_text(content)
 
-    assert [a.username for a in store.scan(skip_unreadable=True)] == ["alice"]
-    with pytest.raises((ValueError, TypeError, YAMLError)):
-        store.list()
+    assert [a.username for a in store.scan()] == ["alice"]
+    assert [a.username for a in store.list()] == ["alice"]
+    with pytest.raises(AccountFileError):
+        list(store.scan(skip_unreadable=False))
 
 
 class TestList:
@@ -968,3 +970,18 @@ def test_an_account_file_that_does_not_load_keeps_its_subject(tmp_path, damage, 
     store.finish_delete("kim")
 
     assert cleared == [("user", "kim"), ("user", subject)]
+
+
+def test_a_soft_delete_that_fails_leaves_no_second_account(store):
+    store.create("alice", "password123")
+    before = store.get("alice")
+
+    @contextmanager
+    def refused():
+        raise OSError("read-only")
+        yield
+
+    with pytest.raises(OSError, match="read-only"):
+        soft_delete_account(store, "alice", around_unlink=refused)
+
+    assert store.list() == [before]

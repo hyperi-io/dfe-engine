@@ -239,27 +239,23 @@ MALFORMED_SOURCE_ID_CASES: list[MalformedSourceIdCase] = [
 class UnloadableProviderFileCase(TypedDict):
     id: str
     content: bytes
-    expected_error_type: str
 
 
 UNLOADABLE_PROVIDER_FILE_CASES: list[UnloadableProviderFileCase] = [
-    {"id": "malformed_yaml", "content": b"type: [generic\n", "expected_error_type": "ParserError"},
+    {"id": "malformed_yaml", "content": b"type: [generic\n"},
     {
         "id": "not_a_provider",
         "content": b"type: not-a-provider-type\n",
-        "expected_error_type": "ValidationError",
     },
-    {"id": "a_list", "content": b"- generic\n- okta\n", "expected_error_type": "ValidationError"},
-    {"id": "not_utf_8", "content": b"\xff\xfe\xfa", "expected_error_type": "UnicodeDecodeError"},
+    {"id": "a_list", "content": b"- generic\n- okta\n"},
+    {"id": "not_utf_8", "content": b"\xff\xfe\xfa"},
     {
         "id": "invalid_timestamp",
         "content": b"last_sync_at: 2026-13-45\n",
-        "expected_error_type": "ValueError",
     },
     {
         "id": "int_past_the_digit_limit",
         "content": b"sync_interval: " + b"9" * 5000 + b"\n",
-        "expected_error_type": "ValueError",
     },
 ]
 

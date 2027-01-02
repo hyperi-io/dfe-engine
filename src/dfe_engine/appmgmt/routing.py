@@ -54,6 +54,7 @@ from scalo.logger import logger
 from dfe_engine.appmgmt.appconfig import ENV_ROOT
 from dfe_engine.appmgmt.contract import binding_overrides
 from dfe_engine.gitcrud.engine import del_path, get_path, set_path
+from dfe_engine.orgs.models import UNASSIGNED_ORG_ID
 from dfe_engine.orgs.tenancy import (
     Tenancy,
     UnknownOrgError,
@@ -65,7 +66,7 @@ from dfe_engine.source.alignment import require_one_type
 from dfe_engine.source.models import Source, SourceTransform
 from dfe_engine.source.reader import SourceReader
 from dfe_engine.source.registry import SourceNotFoundError, require_equals_route
-from dfe_engine.yaml_utils import YAMLError, yaml_parse_scope
+from dfe_engine.yaml_utils import yaml_parse_scope
 
 from . import catalogue
 from .catalogue import AppDescriptor, CatalogueError
@@ -229,7 +230,7 @@ def _add_relay_settings(app: AppDescriptor, blocks: dict[str, Any], settings: An
 
     try:
         base = appconfig.base_config(settings, app.service) if appconfig.enabled(settings) else {}
-    except (appconfig.AppConfigError, OSError, YAMLError) as exc:
+    except appconfig.AppConfigError as exc:
         logger.error(
             "the deployment's own config cannot be read, so the relay settings are left out",
             app=app.service,
@@ -635,6 +636,14 @@ def _keep_own(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[s
         path = f"{app.routing_paths['ingest_bindings']}.credentials"
         credentials = held_bindings(bindings["credentials"], get_path(doc, path, default=None))
         kept["ingest_bindings"] = {**bindings, "credentials": credentials}
+        # A host whose events no org could read is refused, so it keeps them.
+        unread = {
+            name
+            for name, entry in bindings["credentials"].items()
+            if "may_hold" in entry and credentials[name].get("orgs") != [UNASSIGNED_ORG_ID]
+        }
+        if unread:
+            _keep_windows(app, doc, kept, unread)
     if "routing" in compiled:
         own = get_path(doc, f"{app.routing_paths['routing']}.dlq")
         stated = {k: v for k, v in own.items() if v is not None} if isinstance(own, dict) else {}
@@ -648,22 +657,62 @@ def _keep_own(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[s
     return kept
 
 
+def _keep_windows(app: AppDescriptor, doc: dict, kept: dict[str, Any], unread: set[str]) -> None:
+    """Keep in *kept* the Windows identities *doc* holds for the *unread* credentials."""
+
+    def stored(name: str) -> Any:
+        path = app.routing_paths.get(name)
+        return get_path(doc, path, default=None) if path else None
+
+    held = stored("wec_listeners")
+    listeners = copy.deepcopy(kept.get("wec_listeners", []))
+    found = False
+    for listener in held if isinstance(held, list) else []:
+        identities = listener.get("identities") if isinstance(listener, dict) else None
+        mine = [
+            row
+            for row in (identities if isinstance(identities, list) else [])
+            if isinstance(row, dict) and str(row.get("credential")) in unread
+        ]
+        if not mine:
+            continue
+        found = True
+        bound = listener.get("bind_address")
+        same = next((each for each in listeners if each.get("bind_address") == bound), None)
+        if same is None:
+            listeners.append({**listener, "identities": mine})
+        else:
+            rows = [*same["identities"], *mine]
+            same["identities"] = sorted(rows, key=lambda row: str(row["credential"]))
+    if not found:
+        return
+    kept["wec_listeners"] = listeners
+    for name in ("wec_enabled", "wec_store", "wec_deployment"):
+        if name not in kept and (value := stored(name)) is not None:
+            kept[name] = copy.deepcopy(value)
+
+
 def _keep_topics(app: AppDescriptor, doc: dict, routing: dict[str, Any]) -> dict[str, Any]:
     """*routing*, with the overlay's own entry for each external topic carrying no tenant id."""
     stored = get_path(doc, f"{app.routing_paths['routing']}.external_topics", default=None)
     held = {
         entry.get("source"): entry
-        for entry in (stored if isinstance(stored, list) else [])
-        if isinstance(entry, dict) and isinstance(entry.get("source"), str)
+        for entry in _mappings(stored)
+        if all(isinstance(entry.get(key), str) and entry[key] for key in ("source", "org_id"))
     }
     topics = [
-        entry if entry["org_id"] else held.get(entry["source"])
-        for entry in routing["external_topics"]
+        held.get(entry.get("source")) if entry.get("org_id") == "" else entry
+        for entry in _mappings(routing["external_topics"])
     ]
     kept = {**routing, "external_topics": [entry for entry in topics if entry]}
     if not kept["external_topics"]:
         del kept["external_topics"]
     return kept
+
+
+def _mappings(value: Any) -> list[dict[str, Any]]:
+    """The mappings in *value*, none where it is no list."""
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
 
 
 def compare(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> RoutingStatus:
@@ -736,6 +785,59 @@ def sync(
     """
     compiled = compile_for(app, registry, settings, instance=instance, tenancy=tenancy)
     return sync_compiled(app, doc, compiled)
+
+
+_FED_BY_SOURCES = ("routing", "rules", "destinations")
+"""The blocks of an app holding ingest bindings that the sources feed."""
+
+
+def without_dropping(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[str, Any]:
+    """*compiled*, made safe to write while a source can't be read.
+
+    Each app gains and updates routes but loses none.
+    """
+    receiver = "ingest_bindings" in compiled
+    kept = dict(compiled)
+    for name, path in app.routing_paths.items():
+        stored = get_path(doc, path, default=None)
+        if stored is None or (receiver and name not in _FED_BY_SOURCES):
+            continue
+        kept[name] = _union(stored, compiled.get(name))
+    # The source that can't be read may be the one the default is compiled from.
+    default = get_path(doc, f"{app.routing_paths['destinations']}.default") if receiver else None
+    if default is not None:
+        set_path(kept, "destinations.default", default)
+    return kept
+
+
+def _union(stored: Any, compiled: Any) -> Any:
+    """*compiled*, with every key and list entry only *stored* holds.
+
+    Each such entry follows the one it follows in *stored*, because the first rule to match wins.
+    """
+    if compiled is None:
+        return copy.deepcopy(stored)
+    if isinstance(stored, dict) and isinstance(compiled, dict):
+        return stored | {key: _union(stored.get(key), value) for key, value in compiled.items()}
+    if isinstance(stored, list) and isinstance(compiled, list):
+        merged = list(compiled)
+        named = [_entry_name(entry) for entry in compiled]
+        at = 0
+        for entry in stored:
+            name = _entry_name(entry)
+            if name in named:
+                at = named.index(name) + 1
+                continue
+            merged.insert(at, entry)
+            named.insert(at, name)
+            at += 1
+        return merged
+    return compiled
+
+
+def _entry_name(entry: Any) -> Any:
+    """What makes a list entry the same one: its source or its rule id, or else itself."""
+    return entry.get("source", entry.get("id", entry)) if isinstance(entry, dict) else entry
 
 
 def sync_compiled(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> bool:

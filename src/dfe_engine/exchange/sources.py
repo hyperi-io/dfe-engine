@@ -37,6 +37,7 @@ from dfe_engine.exchange.schemas import (
     ExchangeUnresolvedError,
     apply_meta_schema_export,
     build_meta_schema_export,
+    canonical_path,
     require_known_format,
 )
 from dfe_engine.gitcrud.routing import ReviewRouting
@@ -297,7 +298,7 @@ def apply_source_bundle(
 
     section = bundle.schema_section
     definitions = list(section.definitions) if section else []
-    paths = [document.path for document in definitions]
+    paths = [canonical_path(document.path) for document in definitions]
     duplicate = next((path for path in paths if paths.count(path) > 1), None)
     if duplicate is not None:
         raise ExchangeError(f"The bundle carries {duplicate!r} twice")

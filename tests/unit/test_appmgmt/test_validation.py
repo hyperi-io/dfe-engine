@@ -79,8 +79,9 @@ class TestVectorYaml:
         result = validation.validate_language("yaml", "transforms: {}\n", enabled=True)
         assert result.status is validation.ValidationStatus.INVALID
 
-    def test_invalid_yaml_is_invalid_and_carries_the_parse_error(self):
-        result = validation.validate_language("yaml", "transforms: [unclosed\n", enabled=True)
+    @pytest.mark.parametrize("text", ["transforms: [unclosed\n", "made: 2020-99-99\n"])
+    def test_invalid_yaml_is_invalid_and_carries_the_parse_error(self, text: str):
+        result = validation.validate_language("yaml", text, enabled=True)
         assert result.status is validation.ValidationStatus.INVALID
         assert result.errors
 

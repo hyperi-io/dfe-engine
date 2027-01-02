@@ -28,6 +28,7 @@ from scalo.logger import logger
 from dfe_engine import yaml_utils
 from dfe_engine.api.v1 import feeds as feeds_module
 from dfe_engine.api.v1 import rule_groups as groups_module
+from dfe_engine.api.v1 import rule_tunings as tunings_module
 from dfe_engine.derived_files import DerivedFiles
 from dfe_engine.feeds.change import rule_name
 from dfe_engine.feeds.fetch import _snapshot
@@ -1743,6 +1744,15 @@ def test_a_tuning_is_written_changed_and_removed_and_names_what_it_touches(api, 
     assert put(api, path, {"title": "no filter"}).status_code == 422
 
 
+def test_a_tuning_is_written_past_a_rule_whose_origin_is_damaged(api, app):
+    origin = {"feed": ["core"], "item": "a", "source": "wef", "text": "reads: [a]"}
+    app.state.gitcrud.put_many([("rules", "bad", {"origin": origin})], "test", "cfg: rule")
+
+    made = put(api, f"{TUNINGS}/backup", tuning("backup"))
+
+    assert made.status_code == 200, made.text
+
+
 def test_a_tuning_value_of_another_type_is_a_change(api):
     path = f"{TUNINGS}/backup"
     etag = put(api, path, tuning(1) | {"title": "One"}).headers["ETag"]
@@ -1808,6 +1818,15 @@ def test_a_tuning_touches_a_rule_by_the_text_it_runs(api, app):
     assert [row["id"] for row in planned.json()["touches"]] == ["a"]
 
 
+def test_a_rule_whose_origin_holds_a_list_stops_no_tuning_call(api, app):
+    add_feed(api)
+    origin = {"feed": ["core"], "item": "a", "source": "wef"}
+    app.state.gitcrud.put("rules", "wef_a", {"name": "a", "origin": origin}, "test")
+
+    assert put(api, f"{TUNINGS}/backup", tuning("backup")).status_code == 200
+    assert api.get(TUNINGS).status_code == 200
+
+
 def test_a_tuning_names_the_files_that_can_hide_rules(api, app):
     add_feed(api)
     broken = app.state.gitcrud.repo_path / "config/rule_groups/broken.yaml"
@@ -1868,6 +1887,7 @@ def _pack_record(app, name: str, *refs: str, orgs: tuple[str, ...] = ("org_a",))
     listed = (ref.split("/") for ref in refs)
     objects = [{"kind": kind, "id": held, "hash": "0" * 64} for kind, held in listed]
     doc = {"name": name, "version": "1.0.0", "orgs": list(orgs), "objects": objects}
+    doc |= {"console": [], "lost_sources": []}
     app.state.gitcrud.put("packs", name, doc, "test")
 
 
@@ -1998,20 +2018,23 @@ def test_an_org_is_told_of_the_packs_installed_for_it(api, app, installed_for, n
             f"{GROUPS}/windows", {"feed": "core", "match": {}, "orgs": ["org_a"]}, id="set_group"
         ),
         pytest.param(f"{GROUPS}/windows", None, id="remove_group"),
+        pytest.param("/api/v1/rule-tunings/backup", tuning("other"), id="set_tuning"),
+        pytest.param("/api/v1/rule-tunings/backup", None, id="remove_tuning"),
     ],
 )
-def test_a_write_names_the_pack_of_its_own_revision_and_reads_nothing_after_its_commit(
-    api, app, monkeypatch, path, body
-):
+def test_a_write_reads_nothing_after_its_commit(api, app, monkeypatch, path, body):
     # The engine's own pass reads the repo too, on a thread of its own.
     assert app.state.merged_deploy_converge.close(30)
     add_feed(api)
     if path.startswith(GROUPS):
         add_group(api)
+    if path.startswith(TUNINGS):
+        assert put(api, path, tuning("backup")).status_code == 200
     _pack_record(app, "bakery", "feeds/core", "rule_groups/windows")
     etag = api.get(path).headers["ETag"]
     gc, audited, passes = app.state.gitcrud, [], []
-    module = feeds_module if path.startswith(FEEDS) else groups_module
+    modules = {FEEDS: feeds_module, GROUPS: groups_module, TUNINGS: tunings_module}
+    module = modules[path.rpartition("/")[0]]
     monkeypatch.setattr(module, "audit_resource_change", lambda *line: audited.append(line[2]))
     monkeypatch.setattr(app.state.rule_feeds_pass, "request", lambda: passes.append(1))
     commit = gc.put_many
@@ -2030,7 +2053,7 @@ def test_a_write_names_the_pack_of_its_own_revision_and_reads_nothing_after_its_
         answer = put(api, path, body, etag=etag)
 
     assert answer.status_code == 200, answer.text
-    assert answer.json()["pack"] == "bakery"
+    assert path.startswith(TUNINGS) or answer.json()["pack"] == "bakery"
     assert audited == [path.rpartition("/")[2]]
     assert passes
 

@@ -254,7 +254,7 @@ class PipelineBuilderController:
         output_filename = os.path.join(output_path, remote_file)
 
         try:
-            logger.info(f"Fetching templates from {repo_url}/{remote_file}...")
+            logger.info(f"Fetching {remote_file}...")
             backend.download(remote_file, output_filename)
         except StorageError as e:
             logger.error(f"Failed to download templates: {e}", exc_info=True)

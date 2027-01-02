@@ -31,6 +31,7 @@ from dfe_engine.gitcrud.retention import (
 )
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.settings import ClickHouseSettings, DFESettings
+from tests.support.deploy_remote import edit_branch, seeded_remote
 
 
 @pytest.fixture
@@ -138,6 +139,19 @@ class TestBrokenFile:
         _write(crud, f"default_ttl_days: {value}\n")
         assert stored_days(crud) is None
         assert resolve_state(crud, _settings(90)).effective == 90
+
+
+def test_a_remote_override_that_is_no_mapping_is_never_guessed_at(tmp_path):
+    remote, branch = seeded_remote(tmp_path)
+    repo = GitopsRepo(
+        local_path=str(tmp_path / "work"), repo_url=str(remote), branch=branch, push=True
+    )
+    crud = GitCrud(repo, default_registry())
+    set_stored(crud, 30, actor="derek")
+    edit_branch(remote, branch, "governance/settings/retention.yaml", "- broken\n")
+
+    with pytest.raises(RetentionUnreadable):
+        desired_days(crud, _settings(7))
 
 
 class TestDesired:

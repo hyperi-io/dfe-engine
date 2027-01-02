@@ -9,10 +9,14 @@
 """Which groups an account holds, and keeping ``Account.groups`` and ``Group.members`` in step."""
 
 from collections.abc import Collection, Generator, Iterable, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
-from dfe_engine.auth.accounts import Account, AccountStore, LinkedIdentity
+from loguru import logger
+
+from dfe_engine.auth.accounts import Account, AccountFileError, AccountStore, LinkedIdentity
+from dfe_engine.auth.api_keys import APIKeyStore
+from dfe_engine.auth.audit import audit_api_key_change
 from dfe_engine.auth.groups import Group, GroupStore
 
 if TYPE_CHECKING:
@@ -222,21 +226,15 @@ def forget_account(
     back when the block fails with the account still stored.
     """
     listed = [group.name for group in group_store.list() if username in group.members]
-    kept = attributes.stored_bytes(username) if attributes is not None else None
-    try:
-        sync_group_members_for_account_groups_change(group_store, username, removed=listed)
-        if attributes is not None:
-            attributes.delete(username)
-        yield
-    except KeyError:  # another engine deleted the account first
-        raise
-    except Exception:
+    with nullcontext() if attributes is None else attributes.removing(username):
         try:
+            sync_group_members_for_account_groups_change(group_store, username, removed=listed)
+            yield
+        except KeyError:  # another engine deleted the account first
+            raise
+        except Exception:
             sync_group_members_for_account_groups_change(group_store, username, added=listed)
-        finally:
-            if attributes is not None:
-                attributes.put_back(username, kept)
-        raise
+            raise
 
 
 def delete_group_with_members(
@@ -258,27 +256,58 @@ def delete_group_with_members(
         SavedObjectsLeftError: If the mark already there can't be read.
     """
     detached: list[str] = []
-    kept: bytes | None = None
 
     def detach() -> None:
-        nonlocal kept
         for member in members:
-            account = account_store.get(member)
+            account = _member_account(account_store, member)
             if account is not None and group_name in account.groups:
                 detached.append(member)
-        kept = attributes.stored_bytes(group_name)
         sync_account_groups_for_membership_change(account_store, group_name, removed=detached)
-        attributes.delete(group_name)
 
-    try:
-        group_store.delete(group_name, members=members, before_unlink=detach)
-    except Exception:
-        if group_store.holds(group_name):
-            try:
+    with attributes.removing(group_name, held=lambda: group_store.holds(group_name)):
+        try:
+            group_store.delete(group_name, members=members, before_unlink=detach)
+        except Exception:
+            if group_store.holds(group_name):
                 sync_account_groups_for_membership_change(account_store, group_name, added=detached)
-            finally:
-                attributes.put_back(group_name, kept)
-        raise
+            raise
+
+
+def drop_group_from_keys(*, actor: str, group: Group, key_store: APIKeyStore) -> None:
+    """Take the deleted *group* off every API key naming it, so no later group of the name gives a key its roles.
+
+    A key left with no group is revoked. Each change is audited as *actor*'s. A key that
+    can't be written is logged and keeps the name.
+    """
+    identifiers = {group.name, group.source_id} - {""}
+    for key in key_store.readable():
+        try:
+            removed, kept = key_store.remove_groups(key.name, identifiers)
+        except OSError as exc:
+            logger.error(
+                "An API key still names a deleted group, so revoke the key",
+                key=key.name,
+                group=group.name,
+                error=str(exc),
+            )
+            continue
+        if removed and kept:
+            details = {"groups": kept, "removed": removed}
+            audit_api_key_change(actor, key.name, key.short_token, "updated", details)
+        elif removed:
+            audit_api_key_change(actor, key.name, key.short_token, "revoked")
+
+
+def _member_account(account_store: AccountStore, username: str) -> Account | None:
+    """*username*'s account, or None where there is none or its file doesn't load.
+
+    ``Group.members`` decides who holds a group, so the change counts for a damaged account too.
+    """
+    try:
+        return account_store.get(username)
+    except AccountFileError as exc:
+        logger.warning("Left the groups on an account that does not load", error=str(exc))
+        return None
 
 
 def sync_account_groups_for_membership_change(
@@ -293,13 +322,13 @@ def sync_account_groups_for_membership_change(
     Only local accounts that exist are updated. An IdP-owned account (``source_provider`` set) is never written: its list is what its IdP asserts (:func:`groups_held_by`), so a group name written there would be read as an assertion and could link it to another group whose source ID it is. Its membership is read from ``Group.members`` instead. Unknown usernames are skipped.
     """
     for username in added:
-        account = account_store.get(username)
+        account = _member_account(account_store, username)
         if (account is None) or (account.source_provider) or (group_name in account.groups):
             continue
         account_store.update(username, groups=[*account.groups, group_name])
 
     for username in removed:
-        account = account_store.get(username)
+        account = _member_account(account_store, username)
         if (account is None) or (account.source_provider) or (group_name not in account.groups):
             continue
         account_store.update(

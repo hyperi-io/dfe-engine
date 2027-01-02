@@ -147,6 +147,13 @@ async def _submit(
         # The deployment's own default, not whatever the process loaded first.
         req = req.model_copy(update={"mode": configured_mode(request.app.state.settings)})
 
+    if req.source:
+        # sources imports apps, which imports this module.
+        from dfe_engine.api.v1.sources import require_source_readable
+
+        require_source_readable(
+            request, user, source_registry, req.source, action=scopes_dict["sampler_read"]
+        )
     try:
         # Fail fast on a bad target (missing source, no table/topic) rather than
         # burying it in a background task the caller then has to poll for.

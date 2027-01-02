@@ -8,12 +8,15 @@ from fastapi.testclient import TestClient
 from scalo.secrets import SecretsError
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import alerts as alerts_module
 from dfe_engine.appmgmt.contract import REDACTED
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.hunts.alert import (
     AlertDestination,
     AlertDestinationRegistry,
     destination_secret_path,
 )
+from dfe_engine.hunts.hunt_config_registry import alert_destination_names_from_config
 from dfe_engine.secrets import build_secrets
 from dfe_engine.settings import HuntsSettings, SecretsSettings
 from tests.support.accounts import admin_on_its_own_password, session_token
@@ -1155,3 +1158,31 @@ class TestTheDestinationUrlStaysOffThePod:
         )
 
         assert (resp.status_code, resp.json()["code"]) == (422, "host_blocked")
+
+
+@pytest.mark.parametrize("unconfirmed", [False, True])
+def test_a_create_whose_hunt_link_is_refused_can_be_sent_again(
+    alert_client, alert_admin_headers, sample_destination, monkeypatch, unconfirmed
+):
+    _registries["hunt_configs"].save("link_hunt", {"cron": "0 * * * *", "customers": ["acme"]})
+    refused = GitopsRemoteError("push failed")
+    refused.unconfirmed = unconfirmed
+
+    def refuse(*_args, **_kwargs):
+        raise refused
+
+    monkeypatch.setattr(alerts_module, "add_destination_to_hunt", refuse)
+    body = {**sample_destination, "hunt_name": "link_hunt"}
+
+    resp = alert_client.post("/api/v1/alerts/destinations", json=body, headers=alert_admin_headers)
+
+    assert resp.status_code == 503, resp.text
+    # A hunt may name it once a push may have landed, so then it stays.
+    assert (body["name"] in _registries["alert_destinations"]) is unconfirmed
+
+
+def test_a_destination_name_yaml_reads_as_a_number_is_one_the_hunt_uses():
+    assert alert_destination_names_from_config({"alerts": {"destinations": [123, None, "a"]}}) == [
+        "123",
+        "a",
+    ]

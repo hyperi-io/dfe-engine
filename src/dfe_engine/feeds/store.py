@@ -27,7 +27,12 @@ from dfe_engine.feeds.models import (
 )
 from dfe_engine.gitcrud.engine import GitCrud, UnreadableResourceError, load_fault, printable_name
 from dfe_engine.hunts.customers import orgs_of
-from dfe_engine.hunts.rule_names import feed_origin, is_generated_hunt, rule_entries
+from dfe_engine.hunts.rule_names import (
+    GENERATED_HUNT_PREFIX,
+    feed_origin,
+    is_generated_hunt,
+    rule_entries,
+)
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 FEEDS = "feeds"
@@ -36,6 +41,7 @@ TUNINGS = "rule_tunings"
 CHOICES = "rule_choices"
 CATALOGUE = "catalogue"
 HUNTS = "hunts"
+SOURCES = "sources"
 
 
 class BrokenFileError(ValueError):
@@ -236,12 +242,14 @@ class FeedRule:
     Attributes:
         feed: The feed.
         item: The id of the item it was written from.
+        source: The source it reads, whose generated hunt runs it.
         title: What a person knows it by.
         text: The item's text that it runs.
     """
 
     feed: str
     item: str
+    source: str
     title: str
     text: str
 
@@ -251,13 +259,18 @@ def _feed_rule(_name: str, doc: dict) -> FeedRule | None:
     if origin is None:
         return None
     item = str(origin["item"])
-    return FeedRule(
-        origin["feed"], item, str(doc.get("name") or item), str(origin.get("text") or "")
-    )
+    title, text = str(doc.get("name") or item), str(origin.get("text") or "")
+    return FeedRule(str(origin["feed"]), item, str(origin["source"]), title, text)
 
 
 def _run_by(name: str, hunt: dict) -> frozenset[str]:
-    """The rules a stored hunt, where it is a generated one, runs for at least one org."""
+    """The rules a stored hunt, where it is a generated one, runs for at least one org.
+
+    Raises:
+        ValueError: The file holds nothing.
+    """
+    if not hunt:
+        raise ValueError("the hunt file is empty")
     if not is_generated_hunt(name, hunt):
         return frozenset()
     running = set()
@@ -281,7 +294,8 @@ def take_feed_rules(crud: GitCrud) -> Callable[[], list[FeedRule]]:
 def take_running_rules(crud: GitCrud, feed: str) -> Callable[[], dict[str, FeedRule]]:
     """Copy the rules and hunts now, and return what works out which of *feed*'s run.
 
-    It gives, by name, each rule that a generated hunt runs for at least one org.
+    It gives, by name, each rule that a generated hunt runs for at least one org, and every
+    rule of a source whose generated hunt doesn't read.
     """
     with crud.reading():
         rules = crud.taken(RULES, listed(crud, RULES), _feed_rule)
@@ -289,13 +303,18 @@ def take_running_rules(crud: GitCrud, feed: str) -> Callable[[], dict[str, FeedR
 
     def work_out() -> dict[str, FeedRule]:
         running: set[str] = set()
-        for held in hunts().values():
-            if not isinstance(held, Unreadable):
+        unread: set[str] = set()
+        for hunt, held in hunts().items():
+            if isinstance(held, Unreadable):
+                unread.add(hunt)
+            else:
                 running |= held
         return {
             name: rule
             for name, rule in rules().items()
-            if isinstance(rule, FeedRule) and rule.feed == feed and name in running
+            if isinstance(rule, FeedRule)
+            and rule.feed == feed
+            and (name in running or f"{GENERATED_HUNT_PREFIX}{rule.source}" in unread)
         }
 
     return work_out

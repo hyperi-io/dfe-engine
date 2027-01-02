@@ -1,9 +1,14 @@
 """Tests for SourceRegistry -- CRUD, validation, round-trip."""
 
 from collections.abc import Iterator
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from dfe_engine.gitcrud.engine import UnreadableResourceError
+from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.schema.schema_builder_v2 import SchemaBuildResult
 from dfe_engine.source.deployment import SourceDeploymentStore, artifact_from_build
 from dfe_engine.source.models import Source, SourceFetcher, SourceWriteRequest
@@ -166,6 +171,18 @@ class TestCRUD:
     def test_delete_nonexistent(self, registry: SourceRegistry):
         # Should not raise
         registry.delete_source("nonexistent")
+
+    def test_a_path_names_no_source_to_read_or_delete(
+        self, registry: SourceRegistry, tmp_path: Path
+    ):
+        outside = tmp_path / "outside.yaml"
+        outside.write_text("source: outside\n", encoding="utf-8")
+        name = str(tmp_path / "outside")
+
+        registry.delete_source(name)
+
+        assert not registry.source_exists(name)
+        assert outside.is_file()
 
     def test_source_exists(self, registry: SourceRegistry):
         assert not registry.source_exists("filebeat")
@@ -979,6 +996,39 @@ class TestRoundTrip:
         )
         assert store.load_build("pre-deploy", "1.0.0") is None
 
+    @pytest.mark.parametrize("standard", ["nosuch", "cim"])
+    def test_a_draft_build_goes_only_after_the_save(
+        self, registry: SourceRegistry, tmp_path, monkeypatch, standard
+    ):
+        store = SourceDeploymentStore(
+            builds_dir=tmp_path / "builds",
+            plans_dir=tmp_path / "plans",
+            deploys_dir=tmp_path / "deploys",
+        )
+        source = registry.save_source(_make_source("draft", "draft"))
+        build = SchemaBuildResult(
+            source_name="draft", columns=[], create_table_ddl="CREATE TABLE t"
+        )
+        store.save_build(artifact_from_build(build, version="1.0.0"), source)
+        stored: list[int] = []
+
+        def fail(*_args: object, **_kwargs: object) -> None:
+            stored.append(len(registry.get_source("draft").views))
+            raise PermissionError("read-only")
+
+        monkeypatch.setattr(store, "delete_build", fail)
+        write = {"match": {"field": "_table", "value": "draft"}, "views": [{"standard": standard}]}
+
+        refused = (
+            pytest.raises(SourceValidationError, match="nosuch")
+            if standard == "nosuch"
+            else nullcontext()
+        )
+        with refused:
+            registry.update_source_from_write("draft", write, deployment_store=store)
+
+        assert stored == ([] if standard == "nosuch" else [1])
+
 
 class TestViewStandards:
     """A source takes any standard a field map exists for, and no other."""
@@ -1007,6 +1057,35 @@ class TestViewStandards:
 
         with pytest.raises(SourceValidationError, match="Known: acme,"):
             registry.save_source(source)
+
+    def test_a_deploy_is_refused_ahead_of_its_ddl_once_the_map_is_gone(
+        self, registry, operator_maps, tmp_path
+    ):
+        source = registry.save_source(
+            _make_source("viewed", "viewed", views=[{"standard": "acme"}])
+        )
+        registry.refuse_bound_deploy(source, source.current)
+        (tmp_path / "maps" / "acme" / "_default.yaml").unlink()
+
+        with pytest.raises(SourceValidationError, match="'acme'"):
+            registry.refuse_bound_deploy(source, source.current)
+        assert registry.refuse_cut_off_deploy(source, source.current).deployed_version
+        # One already recorded is not saved again, so nothing would refuse it.
+        recorded = source.model_copy(update={"deployed_version": source.current})
+        registry.refuse_bound_deploy(recorded, source.current)
+
+    @pytest.mark.parametrize(("home", "held"), [(None, False), ("acme", True)])
+    def test_an_unread_credential_file_holds_a_change_of_home(
+        self, registry, monkeypatch, home, held
+    ):
+        tenancy = Tenancy(home=home, unreadable_credentials=frozenset({"north"}))
+        monkeypatch.setattr("dfe_engine.source.registry._tenancy_reader", lambda: tenancy)
+        polled = SimpleNamespace(fetcher_orgs=lambda: {""})
+        monkeypatch.setattr(registry, "_stored_sources", lambda: iter([("polled", polled)]))
+
+        refusal = pytest.raises(UnreadableResourceError) if held else nullcontext()
+        with refusal:
+            registry.refuse_home_change("beta")
 
     def test_the_default_and_its_own_name_are_one_view(self, registry, operator_maps):
         source = _make_source("viewed", "viewed", views=[{}, {"standard": "ecs"}])

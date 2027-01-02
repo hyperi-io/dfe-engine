@@ -38,12 +38,15 @@ import copy
 import difflib
 import functools
 import getpass
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from dulwich import porcelain
 from scalo.logger import logger
+from scalo.secrets import SecretsError
 
 from dfe_engine.cli.auto.exit import fail
 from dfe_engine.cli.ch_cloud import ch_cloud_app
@@ -66,6 +69,7 @@ from dfe_engine.gitcrud.commit_policy import (
 )
 from dfe_engine.gitcrud.engine import del_path
 from dfe_engine.gitcrud.log import read_log
+from dfe_engine.gitops.dulwich_auth import redact_credentials
 from dfe_engine.gitops.repo import (
     GitopsDivergedError,
     GitopsHandEditsError,
@@ -133,9 +137,17 @@ def _build_crud(repo: str | None) -> GitCrud:
 
 
 def _build_writer(repo: str | None) -> GitCrud:
-    """Build GitCrud for a write, on a clone holding nothing a killed daemon left part done."""
+    """Build GitCrud for a write, on a clone with nothing left part done and nothing staged."""
     crud = _build_crud(repo)
     _recover(crud.repo)
+    # A write commits the whole index, so a change staged by hand would go in under its reason.
+    changes = porcelain.get_tree_changes(str(crud.repo_path)).values()
+    if staged := sorted({os.fsdecode(path) for paths in changes for path in paths}):
+        fail(
+            "nothing was written. This clone holds staged changes the write would commit too. "
+            "Commit or unstage them, then run this again:\n"
+            + "\n".join(f"  {path}" for path in staged)
+        )
     return crud
 
 
@@ -159,6 +171,7 @@ def _recover(repo: GitopsRepo) -> None:
 
 def _read_orgs(crud: GitCrud) -> None:
     """Give the write check the orgs, where the engine's config directory is on this host."""
+    from dfe_engine.orgs.credential_lock import CredentialLock
     from dfe_engine.orgs.home import HomeOrgStore
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.tenancy import Tenancy
@@ -185,7 +198,9 @@ def _read_orgs(crud: GitCrud) -> None:
             logger.warning("orgs not read, overlays are compared as stored", error=str(exc))
             return None
 
-    read_tenancy_from(_tenancy, hold=OrgRegistry(config_root / "orgs").bearer_lock)
+    # Built alone, since a registry makes its directories and this operator may only read them.
+    lock = CredentialLock(config_root / "orgs" / ".ingest-credentials.lock")
+    read_tenancy_from(_tenancy, hold=lock)
 
 
 # --- break-glass commit marking ---------------------------------------------
@@ -259,7 +274,8 @@ def _resolve_reason(reason: str | None, *, allow_prompt: bool) -> str:
 def _guard(*, repo_path: Path, diff_text: str, yes: bool) -> None:
     """Print the target header + diff, then a default y/N confirm (skipped by --yes)."""
     gs = _gitops()
-    typer.echo(f"writing to {repo_path} (remote {gs.repo_url or '(none)'}, branch {gs.branch})")
+    remote = redact_credentials(gs.repo_url or "(none)")
+    typer.echo(f"writing to {repo_path} (remote {remote}, branch {gs.branch})")
     typer.echo(diff_text)
     if yes:
         return
@@ -359,9 +375,9 @@ def _do_push(repo_path: str) -> None:
             "then run `dfe local push` again:\n" + "\n".join(f"  {path}" for path in exc.paths)
         )
     except GitopsRemoteError as exc:
-        fail(f"push to {gs.repo_url} failed: {exc}")
+        fail(f"push to {redact_credentials(gs.repo_url)} failed: {exc}")
     if result.pushed:
-        typer.echo(f"pushed to {gs.repo_url} ({gs.branch}).")
+        typer.echo(f"pushed to {redact_credentials(gs.repo_url)} ({gs.branch}).")
     else:
         typer.echo("nothing to push (local branch not ahead of remote).")
 
@@ -435,6 +451,8 @@ def _friendly(fn):
             ResourceNotFoundError,
             VersionConflictError,
             SourceBoundError,
+            SecretsError,
+            OSError,
             ValueError,
         ) as exc:
             fail(str(exc))
@@ -774,7 +792,10 @@ def revert_cmd(
                 p = ch.new.path.decode()
                 if p not in old_paths:
                     deletions.append(p)
-        diff_text = _revert_diff(r, commit_tree, artifacts, deletions)
+        # Against HEAD, so the preview holds every later change the revert takes out too.
+        head = r[r.head()]
+        head_tree = head.tree if isinstance(head, Commit) else None
+        diff_text = _revert_diff(r, head_tree, artifacts, deletions)
 
     if not artifacts and not deletions:
         typer.echo("nothing to revert (commit changed no files).")
@@ -801,11 +822,11 @@ def _blob_text(r, tree, rel: str) -> str:
         return ""
 
 
-def _revert_diff(r, commit_tree, artifacts: dict[str, str], deletions: list[str]) -> str:
-    """Unified diff from the commit's content (current) to the reverted content."""
+def _revert_diff(r, tree, artifacts: dict[str, str], deletions: list[str]) -> str:
+    """Unified diff from the content at ``tree`` to the reverted content."""
     parts: list[str] = []
     for p, new_text in sorted(artifacts.items()):
-        cur = _blob_text(r, commit_tree, p)
+        cur = _blob_text(r, tree, p)
         parts.append(
             "".join(
                 difflib.unified_diff(
@@ -817,7 +838,7 @@ def _revert_diff(r, commit_tree, artifacts: dict[str, str], deletions: list[str]
             )
         )
     for p in sorted(deletions):
-        cur = _blob_text(r, commit_tree, p)
+        cur = _blob_text(r, tree, p)
         parts.append(
             "".join(
                 difflib.unified_diff(

@@ -29,6 +29,7 @@ from dfe_engine.appmgmt import contract
 from dfe_engine.appmgmt.appconfig import CONFIG_ROOT
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.services.registry import (
     ConfigNotFoundError,
     InvalidServiceConfigError,
@@ -244,6 +245,8 @@ async def delete_service_config(
         registry.get_config(service, instance)
     except UnknownServiceError as exc:
         raise _unknown(exc) from exc
+    except UnreadableResourceError:
+        pass  # The delete is what repairs it.
     except ConfigNotFoundError:
         raise ProblemError(
             404, f"Service config '{service}/{instance}' not found", code="not_found"

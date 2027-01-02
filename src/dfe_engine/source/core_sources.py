@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
 
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.schema.core_schema import landing_table_name
 from dfe_engine.source.models import Source
 from dfe_engine.source.registry import SourceNotFoundError, SourceUnreadableError
@@ -71,6 +72,9 @@ def _drop_stale_core_sources(registry: SourceRegistry, settings: Any, *, keep: s
             registry.delete_source(name, created_by="engine", core_reconcile=True, expect=stale)
         except SourceBoundError as exc:
             logger.warning("old landing source kept", source=name, sites=exc.sites, error=str(exc))
+            continue
+        except UnreadableResourceError as exc:
+            logger.warning("old landing source kept", source=name, error=str(exc))
             continue
         try:
             store.delete_source_records(name)
@@ -149,6 +153,14 @@ def _record_built_and_deployed(source: Source, settings: Any, *, tables_bootstra
     store.save_deploy(result, source)
 
 
+def _deploy_recorded(source: Source, settings: Any) -> bool:
+    """Whether a deploy record holds the source's current version."""
+    from dfe_engine.source.deployment import SourceDeploymentStore
+
+    store = SourceDeploymentStore.from_settings(settings)
+    return store.load_deploy(source.source, source.current) is not None
+
+
 def seed_core_sources(
     registry: SourceRegistry, settings: Any, *, tables_bootstrapped: bool = False
 ) -> list[str]:
@@ -191,26 +203,26 @@ def seed_core_sources(
             stored = registry.get_source(definition.source)
         except SourceUnreadableError as exc:
             logger.warning("landing source seeded over its stored definition", error=str(exc))
-    if stored is not None and stored.to_yaml_dict() == definition.to_yaml_dict():
-        # The name is already right, so the sweep below can only find a rename's leftovers.
-        return _drop_stale_core_sources(
-            registry=registry, settings=settings, keep=definition.source
+    unchanged = stored is not None and stored.to_yaml_dict() == definition.to_yaml_dict()
+    if not unchanged:
+        registry.save_source(
+            definition,
+            created_by="engine",
+            description=f"source: seed core source {definition.source}",
+            core_reconcile=True,
         )
-
-    registry.save_source(
-        definition,
-        created_by="engine",
-        description=f"source: seed core source {definition.source}",
-        core_reconcile=True,
-    )
-    logger.info(f"Seeded core source {definition.source!r} for the landing table")
+        logger.info(f"Seeded core source {definition.source!r} for the landing table")
 
     # After the write, never before: a failed write must not leave the deployment
     # with no landing source at all until the next start.
     changed = _drop_stale_core_sources(registry=registry, settings=settings, keep=definition.source)
-    changed.append(definition.source)
+    if not unchanged:
+        changed.append(definition.source)
 
     try:
+        # The table can come up after the start that stored the definition.
+        if unchanged and (not tables_bootstrapped or _deploy_recorded(definition, settings)):
+            return changed
         _record_built_and_deployed(
             source=definition, settings=settings, tables_bootstrapped=tables_bootstrapped
         )

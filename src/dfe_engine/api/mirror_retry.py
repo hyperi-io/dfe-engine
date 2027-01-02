@@ -7,8 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Retry a mirror Secret the Kubernetes API refused, until it takes the write.
 
-What the credential lock stopped, a bearer secret sync or a create's put-back, is run
-again here too.
+A bearer secret sync the credential lock stopped is run again here too.
 
 The mirrors are otherwise written only at startup and on a change, so one refused
 write would leave a revoked ingest token accepted until the next change. Each retry

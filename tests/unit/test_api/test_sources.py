@@ -1,22 +1,30 @@
 """Tests for sources router -- CRUD, pagination, search, sort, bulk."""
 
+import asyncio
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from scalo.api import ProblemError
 
-from dfe_engine.api.deps import _registries
-from dfe_engine.api.v1.sources import BulkActionRequest, _raise_save_validation_http
+from dfe_engine.api.deps import _registries, get_source_registry
+from dfe_engine.api.v1.sources import (
+    BulkActionRequest,
+    _finish_deletes,
+    _raise_save_validation_http,
+)
 from dfe_engine.appmgmt import catalogue
 from dfe_engine.auth.roles import RoleDefinition
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.kafka.topics import TopicRemoveResult
 from dfe_engine.settings import DFESettings
 from dfe_engine.source.deployment import SchemaDeployResult, SourceDeploymentStore
 from dfe_engine.source.registry import SourceValidationError
+from dfe_engine.yaml_utils import YamlLimitError, YamlValueError
 
 
 def _removed(seen: list[str], names: list[str]) -> TopicRemoveResult:
@@ -1473,9 +1481,8 @@ class TestBulkAction:
         for name in ("bulk-one", "bulk-two"):
             made = {"source": name, "match": {"field": "tags.collector.type", "value": name}}
             client.post("/api/v1/sources", json=made, headers=admin_headers)
-        held = {"source:read", "source:write", "source:delete"} - (
-            set() if granted else {permission}
-        )
+        every = {"source:read", "source:write", "source:delete"}
+        held = {"source:read", permission} if granted else every - {permission}
         app.state.role_config.roles["bulk-caller"] = RoleDefinition(
             description="the bulk caller", permissions=sorted(held)
         )
@@ -1495,6 +1502,39 @@ class TestBulkAction:
         )
         there = client.get("/api/v1/sources/bulk-one", headers=admin_headers).status_code
         assert there == (404 if granted and action == "delete" else 200)
+
+    @pytest.mark.parametrize(
+        "damage",
+        [
+            UnreadableResourceError("governance/settings/compat.yaml: aliases: not a mapping"),
+            YamlLimitError("compat.yaml: too deep"),
+            YamlValueError("compat.yaml: ValueError, a value in it can't be built"),
+        ],
+        ids=["wrong-shape", "not-yaml", "bad-value"],
+    )
+    def test_an_entry_held_up_by_a_damaged_file_answers_as_its_single_call_does(
+        self, client: TestClient, admin_headers: dict, monkeypatch, damage: Exception
+    ):
+        made = {"source": "bulk-one", "match": {"field": "tags.collector.type", "value": "one"}}
+        client.post("/api/v1/sources", json=made, headers=admin_headers)
+
+        def refuse(*_args, **_kwargs):
+            raise damage
+
+        monkeypatch.setattr(_registries["source"], "save_source", refuse)
+
+        bulk = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "disable", "sources": ["bulk-one"]},
+            headers=admin_headers,
+        )
+        single = client.patch(
+            "/api/v1/sources/bulk-one", json={"enabled": False}, headers=admin_headers
+        )
+
+        (entry,) = bulk.json()["failed"]
+        assert (entry["code"], entry["error"]) == (single.json()["code"], single.json()["detail"])
+        assert entry["code"] == "file_unreadable"
 
     @pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run", "real"])
     @pytest.mark.parametrize("version", [None, "1.0.0"])
@@ -1703,6 +1743,26 @@ class TestBulkAction:
         with pytest.raises(ValidationError, match="listed with two versions"):
             BulkActionRequest(action="deploy", sources=sources)
 
+    @pytest.mark.parametrize("action", ["delete", "enable", "disable", "dormant"])
+    def test_a_dry_run_of_an_action_other_than_deploy_writes_nothing(
+        self, client: TestClient, admin_headers: dict, action: str
+    ):
+        client.post(
+            "/api/v1/sources",
+            json={"source": "kept", "match": {"field": "tags.collector.type", "value": "kept"}},
+            headers=admin_headers,
+        )
+        before = client.get("/api/v1/sources/kept", headers=admin_headers).json()
+
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": action, "sources": ["kept"], "dry_run": True},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 422, resp.text
+        assert client.get("/api/v1/sources/kept", headers=admin_headers).json() == before
+
     def test_a_duplicate_name_on_the_route_is_written_once(
         self, client: TestClient, admin_headers: dict
     ):
@@ -1900,7 +1960,7 @@ class TestDeployReportsWhyItCouldNotBuild:
                 "schema_error",
             ),
             ("post", "build", "dfe_engine.api.v1.sources.ensure_build_artifact", "build_error"),
-            ("post", "plan", "dfe_engine.api.v1.sources.ensure_build_artifact", "build_error"),
+            ("post", "plan", "dfe_engine.api.v1.sources.run_source_build", "build_error"),
             (
                 "post",
                 "deploy",
@@ -1937,3 +1997,47 @@ class TestDeployReportsWhyItCouldNotBuild:
         assert resp.status_code == 400, resp.text
         assert resp.json()["code"] == code
         assert "nosuchtype" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("record", ["source-builds", "source-deploys"])
+def test_a_damaged_record_still_reads_and_stops_a_deploy_before_ddl(
+    client, admin_headers, api_settings, record
+):
+    schema = {"meta_schema": "meta/aws_cloudtrail", "meta_schema_version": "1.0.0"}
+    match = {"field": "tags.collector.type", "value": "torn"}
+    made = {"source": "torn", "match": match, "schema_config": schema}
+    client.post("/api/v1/sources", json=made, headers=admin_headers)
+    store = SourceDeploymentStore.from_settings(api_settings)
+    root = store.builds_dir if record == "source-builds" else store.deploys_dir
+    (root / "torn.yaml").write_text("source: [", encoding="utf-8")
+    version = client.get("/api/v1/sources/torn", headers=admin_headers).json()["current"]
+
+    for path in ("/api/v1/sources/torn", f"/api/v1/sources/torn/versions/{version}"):
+        assert client.get(path, headers=admin_headers).status_code == 200
+    if record == "source-deploys":
+        deploy = client.post("/api/v1/sources/torn/deploy?dry_run=false", headers=admin_headers)
+        assert deploy.status_code == 409, deploy.text
+        assert deploy.json()["code"] == "file_unreadable"
+
+
+def test_a_delete_answers_when_its_records_cannot_be_cleared(client, admin_headers, api_settings):
+    made = {"source": "stuck", "match": {"field": "tags.collector.type", "value": "stuck"}}
+    client.post("/api/v1/sources", json=made, headers=admin_headers)
+    store = SourceDeploymentStore.from_settings(api_settings)
+    # A directory where the deploy record goes makes the write of it fail.
+    (store.deploys_dir / "stuck.yaml").mkdir()
+
+    resp = client.delete("/api/v1/sources/stuck", headers=admin_headers)
+
+    assert resp.status_code < 300, resp.text
+
+
+def test_a_record_no_source_can_own_does_not_stop_the_clean_up(client, app, api_settings):
+    store = SourceDeploymentStore.from_settings(api_settings)
+    (store.deploys_dir / "web_old.yaml").write_text("source: web_old\n", encoding="utf-8")
+
+    left = asyncio.run(
+        _finish_deletes(SimpleNamespace(app=app), get_source_registry(), api_settings, ["web_old"])  # ty: ignore[invalid-argument-type]
+    )
+
+    assert left == ["web_old"]

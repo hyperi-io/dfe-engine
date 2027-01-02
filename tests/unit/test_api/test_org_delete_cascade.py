@@ -28,6 +28,7 @@ from tests.support.reauth import create_app_without_reauth
 
 ORGS = "/api/v1/orgs"
 PASSWORD = "Correct-Horse-Battery-9"
+DAMAGED_CREDENTIAL = "org: acme\norgs: [acme]\ndefault_org: acme\nlisteners: [http]\ntoken_id: [\n"
 
 
 def _disk_full(*_args: object, **_kwargs: object) -> None:
@@ -332,11 +333,30 @@ class TestKeysAndTheirFiles:
         assert _bound(app=app, org="globex") == before
         assert app.state.org_registry.get("globex") is not None
 
-    def test_a_damaged_key_file_stops_only_the_create_it_could_name(
-        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
+    @pytest.mark.parametrize("kind", ["key", "credential"])
+    def test_a_damaged_file_stops_only_the_create_it_could_name(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        two_orgs: None,
+        kind: str,
     ):
-        damaged = app.state.api_key_store._keys_dir / "broken.yaml"
-        damaged.write_text("groups: [acme-admins", encoding="utf-8")
+        directory, text = {
+            "key": (app.state.api_key_store._keys_dir, "groups: [acme-admins"),
+            "credential": (app.state.org_registry.ingest_credentials._dir, DAMAGED_CREDENTIAL),
+        }[kind]
+        damaged = directory / "broken.yaml"
+        damaged.write_text(text, encoding="utf-8")
+        real = orgs_routes.store_hunt_tenant_ids
+        hunts_written = []
+
+        def recording(hunts: Any, org: str, *args: Any) -> Any:
+            hunts_written.append(org)
+            return real(hunts, org, *args)
+
+        monkeypatch.setattr(orgs_routes, "store_hunt_tenant_ids", recording)
 
         other = client.post(ORGS, headers=admin_headers, json={"name": "beta"})
         named = client.post(ORGS, headers=admin_headers, json={"name": "acme"})
@@ -346,6 +366,7 @@ class TestKeysAndTheirFiles:
         assert named.status_code == 503, named.text
         assert "'broken.yaml'" in named.json()["detail"]
         assert app.state.org_registry.get("acme") is None
+        assert hunts_written == ["beta"]
 
     @pytest.mark.parametrize(
         ("store", "attribute"),

@@ -147,3 +147,27 @@ def test_a_mark_broken_again_is_logged_again(tmp_path: Path, monkeypatch):
         marks.names()
 
     assert len(errors) == 2
+
+
+def test_a_folder_that_cannot_be_listed_holds_every_name(tmp_path: Path, monkeypatch):
+    marks = DeleteMarks(tmp_path)
+    with marks.marking("gone", ["t-gone"]):
+        pass
+
+    errors: list[str] = []
+    monkeypatch.setattr(
+        delete_marks_module.logger, "error", lambda _message, **fields: errors.append("")
+    )
+
+    def refuse(_path):
+        raise PermissionError
+
+    for _ in range(2):
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "listdir", refuse)
+            for read in (marks.names, lambda: marks.claimed({"new"}), marks.require_readable):
+                with pytest.raises(SavedObjectsLeftError, match="can't be read"):
+                    read()
+        assert marks.names() == ["gone"]
+
+    assert len(errors) == 2

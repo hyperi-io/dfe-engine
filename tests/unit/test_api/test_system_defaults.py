@@ -200,6 +200,29 @@ class TestPatchDefaults:
         assert resp.status_code == 422, resp.text
         assert gc.head_revision() is None
 
+    @pytest.mark.parametrize(
+        ("damaged", "body", "status"),
+        [
+            ("defaults", {"engine": "ReplacingMergeTree"}, 409),
+            ("defaults", {"ttl_days": 14}, 200),
+            ("retention", {"ttl_days": 14}, 409),
+            ("retention", {"engine": "ReplacingMergeTree"}, 200),
+        ],
+    )
+    def test_a_patch_never_writes_over_a_file_that_cant_be_read(
+        self, unreachable_clickhouse, admin_headers, app, client, tmp_path, damaged, body, status
+    ):
+        gc = _wire(app, tmp_path)
+        rel = f"governance/settings/{damaged}.yaml"
+        gc.repo.publish({rel: "common_header_type: minimal\nowner: [\n"}, "a hand edit")
+        before = (gc.repo.path / rel).read_text(encoding="utf-8")
+
+        resp = client.patch(URL, headers=admin_headers, json=body)
+
+        assert resp.status_code == status, resp.text
+        assert resp.json().get("code") == ("file_unreadable" if status == 409 else None)
+        assert (gc.repo.path / rel).read_text(encoding="utf-8") == before
+
     def test_without_gitops_there_is_nowhere_to_store_them(self, admin_headers, client):
         resp = client.patch(URL, headers=admin_headers, json={"engine": "ReplacingMergeTree"})
 
@@ -253,6 +276,21 @@ class TestApplyDefaults:
         assert beta.get("header") is None
         assert beta["schema"]["ttl_days"] is None
         assert beta["schema"]["engine"] != "ReplacingMergeTree"
+
+    @pytest.mark.parametrize("damaged", ["retention", "defaults"])
+    def test_unreadable_table_defaults_pin_nothing(
+        self, admin_headers, app, client, tmp_path, damaged
+    ):
+        gc = _wire(app, tmp_path)
+        _create_source(client, admin_headers, "alpha")
+        gc.repo.publish({f"governance/settings/{damaged}.yaml": "[\n"}, "a hand edit")
+        head = gc.head_revision()
+
+        resp = client.post(APPLY, headers=admin_headers, json={"sources": ["alpha"]})
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "file_unreadable"
+        assert gc.head_revision() == head
 
     def test_a_source_already_on_the_defaults_is_unchanged(
         self, admin_headers, app, client, tmp_path

@@ -23,6 +23,7 @@ import pytest
 
 from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry, AlertDispatcher
 from dfe_engine.hunts.delivery import MatchNotifier
+from dfe_engine.hunts.hunt_config_registry import alert_destination_names_from_config
 from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
 from dfe_engine.hunts.run_alert import Miss, RunAlert
 from dfe_engine.hunts.runner import HuntRunner
@@ -368,6 +369,39 @@ def test_a_destination_that_cannot_be_sent_to_is_kept_or_given_up(tmp_path, name
     registry.add(AlertDestination(name="up", url="json://example.invalid/y"))
 
     assert MatchNotifier(registry).send(name, alerts, "title", "body") == want
+
+
+@pytest.mark.parametrize("name", ["up", _NOT_A_NAME])
+def test_text_in_place_of_the_destinations_is_a_list_of_it(name):
+    alerts = {"destinations": name}
+    notifier = MatchNotifier(AlertDestinationRegistry())
+    spec = HuntSpec(hunt_id="h", interval_seconds=60, alerts=alerts)
+
+    alert = notifier.compose(spec, 1, None, 0)
+
+    assert alert is not None
+    assert alert.owed == (name if name == "up" else _LABEL,)
+    assert notifier.send(alert.owed[0], alerts, "title", "body") == Miss("was not found")
+    assert alert_destination_names_from_config({"alerts": alerts}) == [name]
+
+
+@pytest.mark.parametrize("channels", ["json://made-up-7731/x", 5])
+def test_channels_that_are_no_list_leave_the_named_destinations_the_alert(audit_events, channels):
+    registry = AlertDestinationRegistry()
+    registry.add(AlertDestination(name="up", url="json://example.invalid/y"))
+    alerts = {"destinations": ["up"], "channels": channels}
+    spec = HuntSpec(hunt_id="h", interval_seconds=60, alerts=alerts)
+    notifier = MatchNotifier(registry)
+
+    alert = notifier.compose(spec, 1, None, 0)
+
+    assert alert is not None
+    assert alert.owed == ("up",)
+    gone = Miss("is no longer on the hunt", gone=True)
+    assert notifier.unsendable(_REMOVED_CHANNEL, alerts) == gone
+    said = [e for e in audit_events if e["event"] == "alert channels are not a list"]
+    assert len(said) == 2
+    assert "made-up-7731" not in str(audit_events)
 
 
 def test_an_alert_is_owed_by_name_or_by_place_and_digest(tmp_path):

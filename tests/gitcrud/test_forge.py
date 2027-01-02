@@ -446,6 +446,29 @@ class TestFindOpenPullRequest:
         finally:
             srv.stop()
 
+    @pytest.mark.parametrize(
+        ("forge_cls", "response"),
+        [
+            (ForgejoForge, [{"number": 1}]),
+            (ForgejoForge, {"message": "no"}),
+            (ForgejoForge, {"number": None}),
+            (GitHubForge, [{"number": 7}]),
+            (GitLabForge, [{"iid": 3}]),
+        ],
+    )
+    @pytest.mark.parametrize("opens", [False, True], ids=["lookup", "open"])
+    def test_an_answer_of_another_shape_is_a_forge_error(self, forge_cls, response, opens):
+        srv = _start_server(status=200, response=response)
+        try:
+            forge = forge_cls(api_base=srv.base_url, owner="a", repo="b", token="t")
+            with pytest.raises(ForgeError, match="shape"):
+                if opens:
+                    forge.open_pull_request(head=_BRANCH, base="main", title="t", body="b")
+                else:
+                    forge.find_open_pull_request(head=_BRANCH, base="main")
+        finally:
+            srv.stop()
+
     @pytest.mark.parametrize("forge_cls", [ForgejoForge, GitHubForge, GitLabForge])
     def test_a_refused_lookup_raises_without_the_secret(self, forge_cls):
         srv = _start_server(status=401, response={"message": "bad token s3cret-value"})
@@ -468,6 +491,8 @@ class TestSplitRepoUrl:
             ("git@github.com:acme/deploy.git", "github.com", "acme", "deploy"),
             ("ssh://git@git.example.com/acme/deploy.git", "git.example.com", "acme", "deploy"),
             ("https://gitlab.com/grp/sub/deploy.git", "gitlab.com", "grp/sub", "deploy"),
+            ("HTTPS://github.com/acme/deploy.git", "github.com", "acme", "deploy"),
+            ("Ssh://git@git.example.com/acme/deploy.git", "git.example.com", "acme", "deploy"),
         ],
     )
     def test_shapes(self, url, host, owner, repo):

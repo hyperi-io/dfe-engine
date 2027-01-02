@@ -277,6 +277,30 @@ def test_a_source_that_changes_during_a_pass_is_read_again(lab):
     assert rule_name("wef", "core", "two") in lab.crud.list("rules")
 
 
+def test_a_source_enabled_while_the_pass_reads_keeps_its_rules(lab):
+    lab.seed()
+    lab.pass_.run()
+    lab.names = []
+    read, reads = lab.sources, []
+
+    def enabled_after_the_read():
+        found = read()
+        reads.append(found)
+        # The first read only asks whether anything changed.
+        if len(reads) == 2:
+            lab.names = ["wef"]
+            lab.write_file("config/sources/wef.yaml", "enabled: true\n")
+        return found
+
+    lab.sources = enabled_after_the_read
+
+    result = lab.pass_.run()
+
+    assert result.state is PassState.DONE, result.detail
+    assert lab.crud.list("rules") == [_RULE]
+    assert not [message for message in lab.messages() if "removed" in message]
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -301,10 +325,12 @@ def test_an_input_that_cannot_be_read_stops_the_pass_and_keeps_what_runs(lab, pa
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory of any mode")
 @pytest.mark.parametrize(
-    ("folder", "ran"), [("feeds", False), ("feeds", True), ("rules", True), ("hunts", True)]
+    ("folder", "ran"),
+    [("feeds", False), ("feeds", True), ("rules", True), ("hunts", True), ("sources", True)],
 )
 def test_a_directory_that_cannot_be_listed_stops_the_pass_and_is_named(lab, folder, ran):
     lab.seed()
+    lab.write_file("config/sources/wef.yaml", "enabled: true\n")
     if ran:
         lab.pass_.run()
     lab.put("rule_choices", "core/one", {"off": True})
@@ -350,6 +376,10 @@ def test_an_org_is_not_reported_gone_from_hunts_that_cannot_be_listed(lab):
             "origin: {feed: core, item: one, source: wef, columns: 1}\nbound_condition: {a: 1}\n",
             True,
         ),
+        (
+            "origin: {feed: core, item: one, source: wef}\nbound_condition: {form: a, 2: x}\n",
+            True,
+        ),
     ],
 )
 def test_a_damaged_rule_file_is_written_again_only_where_it_is_the_engines(lab, text, again):
@@ -374,6 +404,7 @@ def test_a_damaged_rule_file_is_written_again_only_where_it_is_the_engines(lab, 
         {"bound_condition": _NEXT},
         {"bound_condition": _NEXT, "tried": "2026-12-08", "counts": {"acme": "many"}},
         {"bound_condition": _NEXT, "tried": "2026-12-08", "was": 7},
+        {"bound_condition": {**_NEXT, 2: "x"}, "tried": "2026-12-08"},
     ],
 )
 def test_a_waiting_version_with_a_damaged_figure_is_counted_again(lab, waiting):
@@ -428,6 +459,17 @@ def test_a_hunt_that_is_not_as_the_engine_writes_it_holds_back_its_source_alone(
     assert stored.read_text(encoding="utf-8") == text
     assert "feeds_okta" in lab.crud.list("hunts")
     assert lab.followed[-1] == ["feeds_okta"] or "org_lists" in text
+
+
+def test_an_org_is_taken_off_a_hunt_whose_customer_lists_are_empty(lab):
+    lab.seed()
+    lab.pass_.run()
+    hunt = lab.crud.get("hunts", "feeds_wef")
+    lab.put("hunts", "feeds_wef", hunt | {"customers": None, "customer_tenant_ids": None})
+
+    remove_org_from_feeds(actor="test", crud=lab.crud, org="acme")
+
+    assert list(lab.crud.get("hunts", "feeds_wef")["org_lists"].values()) == [["beta"]]
 
 
 def test_an_org_taken_off_leaves_every_hunt_that_does_not_name_it(lab):

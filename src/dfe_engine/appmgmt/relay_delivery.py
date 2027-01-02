@@ -33,7 +33,6 @@ from dfe_engine.orgs.ingest_credentials import unread_files
 from dfe_engine.orgs.tenancy import RECEIVER, Tenancy
 from dfe_engine.yaml_utils import (
     STORED_YAML_ERRORS,
-    YAMLError,
     deep_merge,
     yaml_load_string_scoped,
 )
@@ -195,13 +194,18 @@ def _apply_env(
                 )
             set_path(config, setting, _nested_value(text))
             set_by[setting] = name
+    unread: list[str] = []
     for suffix, (setting, read) in _FLAT.items():
         text = texts.get(f"{prefix}{suffix}")
-        value = read(text) if text else None
-        if value is not None and setting in judged:
+        if not text or setting not in judged:
+            continue
+        # Compose may rewrite the text into one the app does read.
+        if (value := read(text)) is None:
+            unread.append(f"{prefix}{suffix}")
+        else:
             set_path(config, setting, value)
             set_by[setting] = f"{prefix}{suffix}"
-    for name in set_by.values() if env_file else ():
+    for name in [*set_by.values(), *unread] if env_file else ():
         if "$" in texts[name] or "#" in texts[name]:
             refused[f"extraEnv.{name}"] = (
                 f"extraEnv.{name} holds a $ or a #, which Compose may not pass on as written"
@@ -358,6 +362,10 @@ def _faults(
             if get_path(stated, setting) is None:
                 set_path(stated, setting, True)
     config = deep_merge(_defaults(service), stated)
+    # A direct deployment's loader takes gRPC unless its own config says otherwise.
+    if service == LOADER and settings.transport.default == "direct":
+        if get_path(stated, _TRANSPORT) is None:
+            set_path(config, _TRANSPORT, "grpc")
     set_by, faults = _apply_env(
         service, config, _env_texts(doc, settings), env_file=_on_compose(settings)
     )
@@ -393,7 +401,7 @@ def _base(service: str, settings: Any) -> dict[str, Any] | None:
         return {}
     try:
         return appconfig.base_config(settings, service)
-    except appconfig.AppConfigError, OSError, YAMLError:
+    except appconfig.AppConfigError:
         return None
 
 
@@ -577,7 +585,7 @@ def _replaced(
             for name in then or [""]:
                 if name in now and name not in changed:
                     continue
-                if name and now and name not in now and _is_per_config(service):
+                if name and name not in now and _is_per_config(service):
                     yield service, None, changed[name] or {}
                     continue
                 was = name if name in now else next(iter(now), "")

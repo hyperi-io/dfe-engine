@@ -30,6 +30,12 @@ from scalo.logger import logger
 
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
+from dfe_engine.gitcrud.engine import ConcurrencyConflictError
+from dfe_engine.gitops.repo import (
+    GitopsFileExistsError,
+    GitopsHeadMovedError,
+    GitopsPutBackError,
+)
 from dfe_engine.yaml_utils import yaml_dump_string
 
 from . import instances
@@ -90,12 +96,25 @@ def seed_default_instances(gc: GitCrud, settings: Any) -> list[str]:
     every overlay and the marker together: a marker recorded without its overlays
     would turn those apps off permanently, and overlays without the marker would
     be seeded again on the next start.
+
+    Raises:
+        DeployRepoBusyError: The deploy repo kept changing under the write.
     """
     profile = (settings.deployment.profile or "").strip()
     if not profile:
         logger.info("Deployment states no profile, so no default app instances were seeded")
         return []
 
+    return gc.retry_on_conflict(lambda: _seed(gc, profile))
+
+
+def _seed(gc: GitCrud, profile: str) -> list[str]:
+    """Seed *profile*'s apps onto the head they were judged against.
+
+    Raises:
+        ConcurrencyConflictError: The deploy repo changed since it was read.
+    """
+    head = gc.head_revision()
     offered = _already_offered(gc)
     artifacts: dict[str, str] = {}
     seeded: list[str] = []
@@ -122,5 +141,16 @@ def seed_default_instances(gc: GitCrud, settings: Any) -> list[str]:
             role="helmvars:write",
         )
     )
-    gc.repo.publish(artifacts, message, admit=gc.admit_publish)
+    try:
+        # An empty repo has no head to hold the write to, so the overlays have to be new too.
+        gc.repo.publish(
+            artifacts,
+            message,
+            expected_head=head,
+            create_only=True,
+            edits=[MARKER_FILE],
+            admit=gc.admit_publish,
+        )
+    except (GitopsFileExistsError, GitopsHeadMovedError, GitopsPutBackError) as exc:
+        raise ConcurrencyConflictError(instances.HELMVARS_CLASS, MARKER_FILE, {}, head) from exc
     return seeded

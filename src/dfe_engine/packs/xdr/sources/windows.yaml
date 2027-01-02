@@ -12,6 +12,7 @@ match:
         - { field: winlog.channel, operator: not_equals, value: Linux-Sysmon/Operational }
     # hyperi-agent, then the same over syslog, where the message id has the dataset.
     - { field: source.type, operator: equals, value: windows_event_log }
+    - { field: _tags.hyperi.dataset, operator: starts_with, value: windows. }
     - all:
         - { field: appname, operator: equals, value: hyperi-agent }
         - { field: msgid, operator: starts_with, value: windows. }
@@ -73,18 +74,21 @@ match:
     - all:
         - { field: Body, operator: starts_with, value: "{" }
         - { field: Body, operator: includes, value: '"System":"<Event xmlns=' }
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
         - { field: LogAttributes, operator: exists }
     - all:
         - { field: Body, operator: starts_with, value: "{" }
         - { field: Body, operator: includes, value: '"EventRecordID":' }
         - { field: Body, operator: includes, value: '"ProviderName":' }
         - { field: Body, operator: includes, value: '"Channel":"' }
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
         - { field: LogAttributes, operator: exists }
     - all:
         - { field: Body, operator: starts_with, value: "{" }
         - { field: Body, operator: includes, value: '"record_id":' }
         - { field: Body, operator: includes, value: '"event_id":{' }
         - { field: Body, operator: includes, value: '"channel":"' }
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
         - { field: LogAttributes, operator: exists }
     # NXLog with CaptureEventXML TRUE, then its own fields, its default.
     - all:
@@ -110,6 +114,8 @@ transform:
 views:
   - standard: sigma
     taxonomy: windows
+    # The columns are ECS's, whatever standard the deployment maps rules to.
+    rule_standard: ecs
     custom_mappings:
       # ECS drops the "DWORD (0x00000001)" text and splits "DOMAIN\user".
       Details: winlog_event_data_Details

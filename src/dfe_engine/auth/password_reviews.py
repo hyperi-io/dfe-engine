@@ -66,6 +66,18 @@ class PasswordFile:
         account = Account.model_validate({"username": self.name, "password_hash": "", **held})
         return account.model_dump(include=set(PASSWORD_STATE))
 
+    def on_main(self, content: str) -> dict[str, Any]:
+        """The password's fields in main's copy of the file, which has to load whole.
+
+        Raises:
+            Exception: As :meth:`password`, or the content isn't UTF-8 or no account a start would take.
+        """
+        if "\N{REPLACEMENT CHARACTER}" in content:
+            raise ValueError("The file is not valid UTF-8")
+        if not self.section:
+            Account.model_validate({**(yaml_load_string(content) or {}), "username": self.name})
+        return self.password(content)
+
     def value(self, content: str) -> str:
         """What a review of the file changes: the password hash, empty when it has none.
 
@@ -140,7 +152,12 @@ def _branches_with(
     changes = gc.repo.review_branch_files(
         cls.directory, bound="read", fetch=fetch, heads=heads, holds=carries
     )
-    return {change.branch: (values[change.branch], change.base) for change in changes}
+    # The file holds other settings too, so a branch that leaves the password as it was isn't a review of it.
+    return {
+        change.branch: (values[change.branch], change.base)
+        for change in changes
+        if values[change.branch] != hash_at(gc, file, change.base or "", change.base_content or "")
+    }
 
 
 def waiting_branch(
@@ -288,7 +305,10 @@ def password_on_main(
     if heads.tracked is None:
         return None
     with gc.repo.history(heads) as history:
-        on_main = file.password(history.text(history.blob(heads.tracked, file.path(gc))))
+        blob = history.blob(heads.tracked, file.path(gc))
+        if blob is None:
+            return None
+        on_main = file.on_main(history.text(blob))
     if on_main["password_hash"] in ("", live_hash):
         return None
     branch = waiting_branch(gc, file, live_hash, heads)

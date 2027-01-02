@@ -740,14 +740,15 @@ async def _make(
     if dry_run or change.empty:
         return result
     result.sources_removing = change.touched(SOURCES, Action.DELETE)
+    # Read first, since a commit that landed mustn't answer with a fault of this engine's own files.
+    settings = request.app.state.settings
+    result.sources_pending = await run_blocking(functools.partial(_undeployed, settings, change))
     outcome = await run_blocking(functools.partial(_commit, request, user, planned))
     request_pass(request, outcome)
     audit_resource_change(
         user.user_id, "pack", change.pack, planned.name, review_audit_detail(outcome)
     )
     result.commit = outcome.commit_sha
-    store = SourceDeploymentStore.from_settings(request.app.state.settings)
-    result.sources_pending = await run_blocking(functools.partial(_undeployed, store, change))
     if outcome.review_required:
         set_review_headers(response, review_required=True, pr_url=outcome.pr_url)
         response.status_code = 202
@@ -774,7 +775,7 @@ async def _make(
                 "An org deleted while the pack was being written may still be named on it, "
                 "since it couldn't be taken off"
             )
-    refresh_pushed(request.app.state.settings, change.touched(HELMVARS_CLASS, Action.CREATE))
+    refresh_pushed(settings, change.touched(HELMVARS_CLASS, Action.CREATE))
     # One pass does all that follows, so what an engine that stops leaves undone is found again.
     trigger = getattr(request.app.state, "merged_deploy_converge", None)
     if trigger is not None:
@@ -782,9 +783,12 @@ async def _make(
     return result
 
 
-def _undeployed(store: SourceDeploymentStore, change: PackChange) -> list[str]:
+def _undeployed(settings: Any, change: PackChange) -> list[str]:
     """Return each source *change* writes with a table this engine has yet to make or alter."""
-    written = (Source.model_validate(doc) for cls, _, doc in change.writes if cls == SOURCES)
+    written = [Source.model_validate(doc) for cls, _, doc in change.writes if cls == SOURCES]
+    if not written:
+        return []
+    store = SourceDeploymentStore.from_settings(settings)
     return [source.source for source in written if deploy_due(source, store)]
 
 

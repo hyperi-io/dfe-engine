@@ -41,6 +41,8 @@ match:
         - { field: winlog.event_id, operator: exists, negate: true }
         - { field: appname, operator: not_equals, value: hyperi-audit }
         - { field: uid, operator: exists, negate: true }
+        - { field: msgid, operator: starts_with, value: windows., negate: true }
+        - { field: msgid, operator: starts_with, value: macos., negate: true }
     # Fluent Bit puts the text in log, OpenTelemetry in body and hyperi-agent in event.message.
     - all:
         - any:
@@ -69,6 +71,8 @@ match:
             - { field: event.message, operator: starts_with, value: "node=" }
         - { field: event.message, operator: includes, value: " msg=audit(" }
         - { field: source.type, operator: equals, value: file }
+        - { field: _tags.hyperi.dataset, operator: starts_with, value: windows., negate: true }
+        - { field: _tags.hyperi.dataset, operator: starts_with, value: macos., negate: true }
     # Sysmon's XML, with or without a namespace. A value can't hold the provider test, because
     # XML escapes its `<`.
     - all:
@@ -77,6 +81,8 @@ match:
         - { field: winlog.event_id, operator: exists, negate: true }
         - { field: appname, operator: not_equals, value: hyperi-audit }
         - { field: uid, operator: exists, negate: true }
+        - { field: msgid, operator: starts_with, value: windows., negate: true }
+        - { field: msgid, operator: starts_with, value: macos., negate: true }
     - all:
         - { field: log, operator: starts_with, value: <Event }
         - { field: log, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
@@ -95,6 +101,8 @@ match:
         - { field: event.message, operator: starts_with, value: <Event }
         - { field: event.message, operator: includes, value: '<Provider Name="Linux-Sysmon"' }
         - { field: source.type, operator: equals, value: file }
+        - { field: _tags.hyperi.dataset, operator: starts_with, value: windows., negate: true }
+        - { field: _tags.hyperi.dataset, operator: starts_with, value: macos., negate: true }
     # A line of Sysmon's own file still has its syslog header. The sender names the file.
     - all:
         - { field: log.file.path, operator: starts_with, value: /var/log/sysmon }
@@ -115,11 +123,15 @@ match:
             - { field: message, operator: includes, value: '"message":"node=' }
         - { field: message, operator: includes, value: " msg=audit(" }
         - { field: message, operator: includes, value: '"source":{"type":"file"' }
+        - { field: msgid, operator: starts_with, value: windows., negate: true }
+        - { field: msgid, operator: starts_with, value: macos., negate: true }
     - all:
         - { field: appname, operator: equals, value: hyperi-agent }
         - { field: message, operator: includes, value: '"message":"<Event' }
         - { field: message, operator: includes, value: '<Provider Name=\"Linux-Sysmon\"' }
         - { field: message, operator: includes, value: '"source":{"type":"file"' }
+        - { field: msgid, operator: starts_with, value: windows., negate: true }
+        - { field: msgid, operator: starts_with, value: macos., negate: true }
     # Records an agent has parsed already.
     - { field: auditd.log.record_type, operator: exists }
     - { field: auditd.message_type, operator: exists }
@@ -134,6 +146,8 @@ transform:
 views:
   - standard: sigma
     taxonomy: linux
+    # The columns are ECS's, whatever standard the deployment maps rules to.
+    rule_standard: ecs
     custom_mappings:
       # ECS has no name for it.
       LogonId: winlog_event_data_LogonId
