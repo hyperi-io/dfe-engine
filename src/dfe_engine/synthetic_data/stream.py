@@ -11,9 +11,8 @@ Synthetic data is a demo/test stream, never a load generator: pacing is a Poisso
 process at a modest configured rate (interarrival = expovariate draw), which
 reads as live telemetry in a tail view - bursts and gaps, no metronome.
 
-Sinks are tiny async callables. ``CollectSink`` gathers in memory (tests,
-API responses). ``HttpPostSink`` posts JSON to dfe-receiver so a demo stream
-exercises the real default data path end to end.
+Sinks are tiny async callables. ``HttpPostSink`` posts JSON to dfe-receiver so a
+demo stream exercises the real default data path end to end.
 """
 
 import asyncio
@@ -44,20 +43,6 @@ class EventSink(Protocol):
     async def flush(self) -> None:
         """Deliver anything buffered."""
         ...  # pragma: no cover - protocol signature
-
-
-class CollectSink:
-    """Collects events in memory - tests and count-bounded API calls."""
-
-    def __init__(self) -> None:
-        self.events: list[dict[str, Any]] = []
-
-    async def __call__(self, event: dict[str, Any]) -> None:
-        """Keep the event."""
-        self.events.append(event)
-
-    async def flush(self) -> None:
-        """Nothing buffered - present for the sink protocol."""
 
 
 class HttpPostSink:

@@ -6,14 +6,14 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
-from __future__ import annotations
+from typing import Any
 
 import pytest
 
 from dfe_engine.source.models import SchemaColumn
 from dfe_engine.synthetic_data.models import SyntheticDataError
 from dfe_engine.synthetic_data.schema_source import SchemaEventFactory
-from dfe_engine.synthetic_data.stream import CollectSink, HttpPostSink, stream_events
+from dfe_engine.synthetic_data.stream import HttpPostSink, stream_events
 
 
 def make_factory(seed: int = 1) -> SchemaEventFactory:
@@ -22,6 +22,20 @@ def make_factory(seed: int = 1) -> SchemaEventFactory:
         SchemaColumn(name="message", type="text", expr="@source: message"),
     ]
     return SchemaEventFactory(columns, seed=seed)
+
+
+class CollectSink:
+    """Collects events in memory."""
+
+    def __init__(self) -> None:
+        self.events: list[dict[str, Any]] = []
+
+    async def __call__(self, event: dict[str, Any]) -> None:
+        """Keep the event."""
+        self.events.append(event)
+
+    async def flush(self) -> None:
+        """Nothing buffered - present for the sink protocol."""
 
 
 class TestStreamBounds:

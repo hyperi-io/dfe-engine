@@ -65,7 +65,12 @@ from dfe_engine.api.deps import (
     require_ingest_listeners_reauth,
     require_own_org_action,
 )
-from dfe_engine.api.errors import ErrorCode, hide_backend_text, listener_list_failure
+from dfe_engine.api.errors import (
+    CHANGE_UNCONFIRMED_WHY,
+    ErrorCode,
+    hide_backend_text,
+    listener_list_failure,
+)
 from dfe_engine.api.middleware.access_log import route_template
 from dfe_engine.api.review import ReviewFields, apply_routing_headers, review_fields
 from dfe_engine.api.v1.ingest_credentials import unreadable_listeners
@@ -655,7 +660,7 @@ def _list_trouble(exc: BaseException) -> tuple[str, int | None]:
     if isinstance(exc, GitopsRemoteError):
         after = getattr(exc, "retry_after_seconds", 1)
         if exc.unconfirmed:
-            return "The change was sent, and the git server didn't confirm it.", after
+            return CHANGE_UNCONFIRMED_WHY, after
         if exc.transient:
             return "The engine can't reach the git server that stores its settings.", after
         return (

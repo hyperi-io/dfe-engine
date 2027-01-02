@@ -65,6 +65,7 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.errors import ErrorCode, backend_failure
 from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
+from dfe_engine.api.v1.alerts import refuse_other_orgs_hunts
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.models import AuthContext
@@ -1568,7 +1569,8 @@ def link_alert_destination(
     Repeating it changes nothing. A production+team write is routed to a review branch,
     so the hunt notifies the destination once that merges, and ``X-DFE-Review-Required``
     says so. 404 where the hunt or the destination isn't stored, 403 ``org_not_granted``
-    where the hunt reads an org the caller may not change.
+    where the hunt, or another that uses the destination, reads an org the caller may not
+    change.
     """
     _, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
     if alert_registry is None:
@@ -1580,7 +1582,17 @@ def link_alert_destination(
         )
     if destination not in alert_registry:
         raise ProblemError(404, f"Alert destination '{destination}' not found", code="not_found")
-    if dry_run or destination in alert_destination_names_from_config(stored):
+    if destination in alert_destination_names_from_config(stored):
+        return
+    refuse_other_orgs_hunts(
+        request,
+        user,
+        scopes_dict["hunt_write"],
+        registry,
+        destination,
+        alert_registry.owner(destination),
+    )
+    if dry_run:
         return
     outcome = add_destination_to_hunt(registry, name, destination)
     apply_review_headers(response, outcome)

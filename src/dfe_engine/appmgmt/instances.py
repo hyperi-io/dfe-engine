@@ -57,10 +57,6 @@ class InvalidInstanceError(ValueError):
     """Raised when an instance name would not survive as a DNS label."""
 
 
-class InstanceExistsError(ValueError):
-    """Raised when creating an instance whose overlay is already present."""
-
-
 @dataclass(frozen=True, slots=True)
 class AppInstance:
     """One deployed app instance."""

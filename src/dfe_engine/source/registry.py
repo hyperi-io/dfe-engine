@@ -39,7 +39,12 @@ from dfe_engine.core_resources.yaml_resource_type import (
     config_is_core,
 )
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError
-from dfe_engine.gitcrud.routing import ReviewRouting, WriteOutcome, WritePosture
+from dfe_engine.gitcrud.routing import (
+    GovernedWrites,
+    ReviewRouting,
+    WriteOutcome,
+    WritePosture,
+)
 from dfe_engine.gitops.repo import GitopsPathEscapeError
 from dfe_engine.source.alignment import MixedConnectorTypesError, require_one_type
 from dfe_engine.source.engine_registry import InvalidEngineError
@@ -552,9 +557,7 @@ class SourceRegistry:
         """True where an operator's source write lands on a review branch rather than main."""
         if self._crud is None:
             return False
-        if self._posture is None:
-            self._posture = WritePosture.from_loaded_settings()
-        return self._posture.holds_for_review
+        return (self._posture or WritePosture.from_loaded_settings()).holds_for_review
 
     def _route_write(
         self,
@@ -574,11 +577,8 @@ class SourceRegistry:
         if engine_owned:
             done = write("")
             return WriteOutcome(changed=done.changed, commit_sha=done.commit_sha)
-        if self._posture is None:
-            self._posture = WritePosture.from_loaded_settings()
-        return self._posture.route(
-            gc=crud, cls_name=_SOURCES_CLASS, name=name, actor=actor, title=message, write=write
-        )
+        writes = GovernedWrites(crud, posture=self._posture)
+        return writes(_SOURCES_CLASS, name, actor, message, write)
 
     def _put_raw(
         self,
@@ -617,8 +617,10 @@ class SourceRegistry:
 
         store = self._require_store()
         yaml_path = self._sources_directory / f"{name}.yaml"
-        yaml_dump(doc, yaml_path)
-        store._refresh_all()
+        yaml_path.parent.mkdir(parents=True, exist_ok=True)
+        with store._write_lock(yaml_path):
+            yaml_dump(doc, yaml_path)
+        store.refresh()
         return str(yaml_path)
 
     def _delete_raw(
@@ -674,13 +676,15 @@ class SourceRegistry:
         yaml_path = self._sources_directory / f"{name}.yaml"
         if not yaml_path.exists():
             return False
-        if expect is not None and self.get_source(name) != expect:
-            raise SourceChangedError(name)
-        yaml_path.unlink()
-
-        # Remove from cache
-        with store._lock:
-            store._cache.pop(name, None)
+        with store._write_lock(yaml_path):
+            if not yaml_path.exists():
+                return False
+            if expect is not None:
+                store.refresh()
+                if self.get_source(name) != expect:
+                    raise SourceChangedError(name)
+            yaml_path.unlink()
+        store.refresh()
         return True
 
     def _put_many_raw(
@@ -709,7 +713,7 @@ class SourceRegistry:
         store = self._require_store()
         for name, text in items:
             (self._sources_directory / f"{name}.yaml").write_text(text)
-        store._refresh_all()
+        store.refresh()
 
     # -----------------------------------------------------------------
     # CRUD Operations

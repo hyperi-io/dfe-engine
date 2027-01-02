@@ -40,7 +40,7 @@ from dfe_engine.api.deps import (
     held_tenant_ids,
     require_action,
 )
-from dfe_engine.api.errors import ErrorCode, empty_filter_refusal
+from dfe_engine.api.errors import ErrorCode
 from dfe_engine.api.middleware.console_reads import read_under_budget
 from dfe_engine.api.review import (
     apply_review_headers,
@@ -50,10 +50,19 @@ from dfe_engine.api.review import (
 from dfe_engine.api.v1.rule_creates import (
     DELETE_REFUSED,
     EDIT_REFUSED,
+    RulePreviewRequest,
+    RulePreviewResponse,
+    SqlValidationError,
+    SqlValidationRequest,
+    SqlValidationResponse,
+    map_sql_errors,
     preview_tenant_ids,
+    refuse_matches_everything,
+    refuse_uncompilable,
     remove_rule,
     repeat_warning,
     rule_to_edit,
+    save_blockers,
     save_edited_rule,
     save_new_rule,
     save_search_rule,
@@ -71,7 +80,6 @@ from dfe_engine.hunts.rule_creation_service import (
     RuleReading,
     service_from_settings,
 )
-from dfe_engine.hunts.rule_guard import source_label
 from dfe_engine.hunts.rule_import import (
     DroppedPart,
     ImportRefusedError,
@@ -215,78 +223,6 @@ class RuleUpdateRequest(_RuleWriteFields):
     """Update an existing hunt rule (re-runs creation pipeline, and ``source_type`` is not accepted)."""
 
     model_config = {"extra": "ignore"}
-
-
-class SqlValidationRequest(BaseModel):
-    """Body for validating a rule's SQL."""
-
-    sql: str = Field(description="Full SELECT ... FROM ... query to validate")
-
-
-class SqlValidationError(BaseModel):
-    """One error in rule SQL, with where it is and a suggested fix."""
-
-    message: str
-    position: int | None = None
-    suggestion: str | None = None
-    clickhouse_code: int | None = Field(
-        default=None, description="ClickHouse's error code, when the message restates its error"
-    )
-    clickhouse_error: str | None = Field(
-        default=None, description="ClickHouse's error name, when the message restates its error"
-    )
-
-
-class SqlValidationResponse(BaseModel):
-    """Whether rule SQL is valid, and its errors."""
-
-    valid: bool
-    errors: list[SqlValidationError] = Field(default_factory=list)
-
-
-class RulePreviewRequest(RuleText):
-    """A condition to compile and check as a save would, without saving it."""
-
-    source: str = Field(description="Source label whose table the condition reads")
-    condition: RuleCondition
-    cel_filter: str | None = Field(default=None, description="CEL expression ANDed in, as on save")
-    cost_window_minutes: int | None = Field(
-        default=None,
-        description=(
-            "Lookback window in minutes the volume preview counts over. Absent or 0 uses the "
-            "deployment's preview window."
-        ),
-    )
-    name: str | None = Field(
-        default=None,
-        description=(
-            "The rule being edited. The volume preview then counts the orgs the hunts that "
-            "run it, and the hunt it names, run it for"
-        ),
-    )
-    hunt_name: str | None = Field(
-        default=None,
-        description="The hunt the rule names as its own, which the count follows. Defaults to the stored rule's",
-    )
-
-
-class RulePreviewResponse(BaseModel):
-    """What a save of the condition would compile to and find, and nothing written."""
-
-    user_sql: str = Field(
-        description="The rule SQL the condition compiles to, empty when it does not"
-    )
-    source_db: str | None = None
-    source_table: str | None = None
-    where_clause: str = Field(description="The detection WHERE the rule would store")
-    sql_errors: list[SqlValidationError] = Field(
-        default_factory=list, description="Why a save would be refused as invalid"
-    )
-    matches_everything: str | None = Field(
-        default=None,
-        description="Why a save would be refused for matching every event, when it would",
-    )
-    cost_estimate: CostEstimate | None = None
 
 
 class RuleResponse(BaseModel):
@@ -644,14 +580,14 @@ def _check_search_rule(
         The pipeline's result.
 
     Raises:
-        ProblemError: 422, as ``_refuse_uncompilable`` and ``_refuse_matches_everything`` raise.
+        ProblemError: 422, as ``refuse_uncompilable`` and ``refuse_matches_everything`` raise.
     """
     named = {"name": reading.request.name or default_display_name(rule_id)}
     reading = replace(reading, request=reading.request.model_copy(update=named))
     fence = preview_tenant_ids(request, user, hunts, rule_id, reading.request.hunt_name)
     result = service.check_reading(reading, rule_id, tenant_ids=fence)
-    _refuse_uncompilable(result)
-    _refuse_matches_everything(result)
+    refuse_uncompilable(result)
+    refuse_matches_everything(result)
     return result
 
 
@@ -710,8 +646,8 @@ def _create_rule_from_sql(
     )
     if saved.repeated:
         checked = service.check_reading(reading, saved.rule.rule_id, ask_clickhouse=False)
-        _refuse_uncompilable(checked)
-        _refuse_matches_everything(checked)
+        refuse_uncompilable(checked)
+        refuse_matches_everything(checked)
         set_review_headers(response, review_required=saved.branch is not None, pr_url=saved.pr_url)
         return RuleFromHyperdxResponse(
             id=saved.rule.rule_id,
@@ -726,7 +662,7 @@ def _create_rule_from_sql(
         display_name=result.rule.name,
         sanitize_summary=result.sanitize_summary or {},
         warnings=[*result.rule.warnings, *result.volume_warnings, *result.json_path_warnings],
-        sql_errors=_map_sql_errors(result.sql_errors or []),
+        sql_errors=map_sql_errors(result.sql_errors or []),
     )
 
 
@@ -752,7 +688,7 @@ def validate_rule_sql(
     readable = held_tenant_ids(request, user, scopes_dict["rule_validate"])
     errors = service.validate_sql(body.sql, tenant_ids=readable)
 
-    return SqlValidationResponse(valid=len(errors) == 0, errors=_map_sql_errors(errors))
+    return SqlValidationResponse(valid=len(errors) == 0, errors=map_sql_errors(errors))
 
 
 @router.post(
@@ -805,7 +741,7 @@ def preview_rule(
         source_db=result.rule.source_db,
         source_table=result.rule.source_table,
         where_clause=result.rule.where_clause,
-        sql_errors=_save_blockers(result),
+        sql_errors=save_blockers(result),
         matches_everything=result.matches_everything,
         cost_estimate=result.cost_estimate,
     )
@@ -901,8 +837,8 @@ def update_rule(
     )
     fence = preview_tenant_ids(request, user, hunts, name, effective_hunt)
     result = service.create_rule(svc_request, name, tenant_ids=fence)
-    _refuse_uncompilable(result)
-    _refuse_matches_everything(result)
+    refuse_uncompilable(result)
+    refuse_matches_everything(result)
     kept = {"name": effective_display, "description": existing.description}
     updated = result.rule.model_copy(update=kept).edit_of(existing)
     save_edited_rule(registry, updated, stored, user=user, response=response)
@@ -988,8 +924,8 @@ def checked_new_rule(
     )
     service = _rule_service(settings, sources)
     result = service.create_rule(request, body.name, tenant_ids=tenant_ids, plan=plan)
-    _refuse_uncompilable(result)
-    _refuse_matches_everything(result)
+    refuse_uncompilable(result)
+    refuse_matches_everything(result)
     return result
 
 
@@ -1080,7 +1016,7 @@ def _sql_errors_for_original_sql(
     if not original_sql.strip():
         return []
     service = _rule_service(settings)
-    return _map_sql_errors(service.validate_sql(original_sql, tenant_ids=tenant_ids))
+    return map_sql_errors(service.validate_sql(original_sql, tenant_ids=tenant_ids))
 
 
 def _rule_to_response(
@@ -1113,74 +1049,8 @@ def _rule_to_response(
     )
 
 
-def _map_sql_errors(errors) -> list[SqlValidationError]:
-    return [
-        SqlValidationError(
-            message=e.message,
-            position=getattr(e, "position", None),
-            suggestion=getattr(e, "suggestion", None),
-            clickhouse_code=getattr(e, "clickhouse_code", None),
-            clickhouse_error=getattr(e, "clickhouse_error", None),
-        )
-        for e in errors
-    ]
-
-
-def _save_blockers(result) -> list[SqlValidationError]:
-    """Why a save of the checked rule is refused as invalid, empty when it is not.
-
-    SQL that does not validate is refused on its SQL errors. SQL that validates
-    can still leave nothing to run, such as a search with no filter, which the
-    rule's own execution check reports.
-    """
-    sql_errors = _map_sql_errors(result.sql_errors or [])
-    if not sql_errors:
-        sql_errors = [SqlValidationError(message=m) for m in result.rule.validate_rule()]
-    return sql_errors
-
-
-def _refuse_uncompilable(result) -> None:
-    """Refuse, before anything is written, a rule the hunt runner cannot compile.
-
-    Raises:
-        ProblemError: 422 ``rule_empty_filter`` when the SQL left no filter, with the time
-            bounds taken out in ``dropped_bounds``. Else 422 ``invalid_sql``, every error in
-            ``sql_errors``.
-    """
-    empty = empty_filter_refusal(result)
-    if empty is not None:
-        raise empty
-    sql_errors = _save_blockers(result)
-    if not sql_errors:
-        return
-    raise ProblemError(
-        422,
-        "Rule not saved: " + "; ".join(e.message for e in sql_errors),
-        code=ErrorCode.INVALID_SQL,
-        sql_errors=[e.model_dump(exclude_none=True) for e in sql_errors],
-    )
-
-
-def _refuse_matches_everything(result) -> None:
-    """Refuse, before anything is written, a rule whose condition matches every event.
-
-    Raises:
-        ProblemError: 422 ``rule_matches_everything``, with the source and the
-            detection WHERE in context.
-    """
-    if not result.matches_everything:
-        return
-    raise ProblemError(
-        422,
-        result.matches_everything,
-        code=ErrorCode.RULE_MATCHES_EVERYTHING,
-        source=source_label(result.rule),
-        where_clause=result.rule.where_clause,
-    )
-
-
 def _build_create_response(result) -> RuleCreateResponse:
-    sql_errors = _map_sql_errors(result.sql_errors or [])
+    sql_errors = map_sql_errors(result.sql_errors or [])
     return RuleCreateResponse(
         rule=_rule_to_response(
             result.rule,

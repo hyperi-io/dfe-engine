@@ -81,6 +81,7 @@ interface FieldError {
 | 413 | `payload_too_large` | Request body over the size limit |
 | 422 | `validation_error` | Request body validation failed |
 | 500 | `internal_error` | Unexpected server error |
+| 503 | `change_unconfirmed` | The git server didn't confirm a write, so it may have landed. There is no `Retry-After`: read the resource before sending it again |
 | 503 | `credentials_busy` | Another change to the ingest credentials, the API keys or the organisations is still running. The message names which. Retry after `Retry-After` seconds |
 | 503 | `feeds_loading` | `/rule-decisions` while the rules load after a restart. Retry after `Retry-After` seconds |
 | 503 | `not_configured` | Required backend not available |

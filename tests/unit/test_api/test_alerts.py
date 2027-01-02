@@ -292,6 +292,9 @@ class TestAlertDestinationsCRUD:
             pytest.param("link", ["globex"], 403, id="link-another"),
             pytest.param("link-stored", ["acme"], 204, id="link-stored-own"),
             pytest.param("link-stored", ["acme", "globex"], 403, id="link-stored-shared"),
+            pytest.param("link-used", ["acme"], 403, id="link-used-by-another"),
+            pytest.param("link-used-dry", ["acme"], 403, id="link-used-by-another-dry-run"),
+            pytest.param("link-owned", ["acme"], 403, id="link-owned-by-another"),
             pytest.param("unlink", ["acme"], 204, id="unlink-own"),
             pytest.param("unlink", ["globex"], 403, id="unlink-another"),
         ],
@@ -338,13 +341,21 @@ class TestAlertDestinationsCRUD:
                 headers=alert_admin_headers,
             )
             assert made.status_code == 201, made.text
+        if write.startswith("link-used"):
+            other = hunts.get("their_hunt") | {"customers": ["globex"]}
+            hunts.save("globex_hunt", other | {"alerts": {"destinations": ["slack-alerts"]}})
+        if write == "link-owned":
+            hunts.save("globex_hunt", hunts.get("their_hunt") | {"customers": ["globex"]})
+            store = _registries["alert_destinations"]
+            store.add(store.get("slack-alerts").model_copy(update={"hunt_name": "globex_hunt"}))
 
         if write == "delete":
             resp = held.delete(url)
         elif write == "put":
             resp = held.put(url, json={**sample_destination, "enabled": False})
-        elif write == "link-stored":
-            resp = held.put("/api/v1/hunts/their_hunt/alert-destinations/slack-alerts")
+        elif write.startswith("link-"):
+            dry = {"dry_run": "true"} if write.endswith("dry") else {}
+            resp = held.put("/api/v1/hunts/their_hunt/alert-destinations/slack-alerts", params=dry)
         elif write == "unlink":
             resp = held.delete("/api/v1/hunts/their_hunt/alert-destinations/slack-alerts")
         else:

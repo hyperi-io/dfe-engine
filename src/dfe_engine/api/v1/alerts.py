@@ -254,7 +254,7 @@ def create_destination(
     confine_apprise_url(body.url, "url")
     if body.hunt_name is not None:
         _ensure_hunt_for_link(hunt_registry, body.hunt_name)
-    _refuse_other_orgs_hunts(
+    refuse_other_orgs_hunts(
         request, user, scopes_dict["alert_write"], hunt_registry, body.name, body.hunt_name
     )
     _write_destination(registry, body, hunt_name=body.hunt_name)
@@ -309,7 +309,7 @@ def update_destination(
     hunt_to_link = body.hunt_name
     if hunt_to_link is not None:
         _ensure_hunt_for_link(hunt_registry, hunt_to_link)
-    _refuse_other_orgs_hunts(
+    refuse_other_orgs_hunts(
         request,
         user,
         scopes_dict["alert_write"],
@@ -348,7 +348,7 @@ def delete_destination(
     """
     detail = None
     if hunt_registry is not None:
-        _refuse_other_orgs_hunts(
+        refuse_other_orgs_hunts(
             request,
             user,
             scopes_dict["alert_delete"],
@@ -375,7 +375,7 @@ def delete_destination(
 # -- Helpers --------------------------------------------------
 
 
-def _refuse_other_orgs_hunts(
+def refuse_other_orgs_hunts(
     request: Request,
     user: CurrentUser,
     action: str,

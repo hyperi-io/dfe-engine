@@ -51,6 +51,7 @@ from dfe_engine.api.deps import (
     require_recovery_tokens_reauth,
     throttled,
 )
+from dfe_engine.api.errors import ErrorCode
 from dfe_engine.api.v1.account_groups import check_role_assignment
 from dfe_engine.api.v1.auth import TokenResponse, end_caller_sessions, recovery_token_data
 from dfe_engine.api.write_turn import WRITE_TURN
@@ -740,7 +741,7 @@ async def issue_recovery_tokens(
             "The deploy repo stopped answering, so it isn't known whether the set was "
             "issued. Look at issued_at and pending (GET /api/v1/auth/recovery/tokens) "
             f"before issuing again.{left}",
-            code="service_unavailable",
+            code=ErrorCode.CHANGE_UNCONFIRMED,
         ) from None
     git = account_durability.state_from_outcome(crud, outcome)
     audit_recovery_tokens_issued(user.user_id, body.count)

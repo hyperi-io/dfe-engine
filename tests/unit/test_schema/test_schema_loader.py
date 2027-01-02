@@ -7,10 +7,8 @@ import pytest
 from dfe_engine.schema.schema_loader import (
     SchemaLoader,
     SchemaLoadError,
-    _resolve_package_schemas_root,
     _resolve_profiles_dir,
     _resolve_schemas_root,
-    is_shipped_schema,
     resolve_schema_yaml_path,
 )
 from dfe_engine.source.models import SchemaColumn
@@ -675,29 +673,6 @@ class TestPackageResolution:
 
         with pytest.raises(SchemaLoadError, match="common-header"):
             _resolve_profiles_dir()
-
-
-# -- is_shipped_schema --------------------------------------------
-
-
-class TestIsShippedSchema:
-    """Test read-only shipped schema detection."""
-
-    def test_package_file_is_shipped(self):
-        """Files inside the dfe-schemas package should be identified as shipped."""
-        package_root = _resolve_package_schemas_root()
-        if package_root is None:
-            pytest.skip("dfe-schemas package not installed")
-        packaged = package_root / "common-header" / "timeseries.yaml"
-        if not packaged.exists():
-            pytest.skip("dfe-schemas package carries no common-header/timeseries.yaml")
-        assert is_shipped_schema(packaged) is True
-
-    def test_user_file_is_not_shipped(self, tmp_path):
-        """User-created files should NOT be identified as shipped."""
-        user_file = tmp_path / "my_profile.yaml"
-        user_file.write_text("columns: []")
-        assert is_shipped_schema(user_file) is False
 
 
 # -- Version tree ---------------------------------------------------

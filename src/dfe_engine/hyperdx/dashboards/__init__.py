@@ -66,7 +66,6 @@ from pathlib import Path
 __all__ = [
     "DASHBOARD_SUFFIX",
     "dashboard_files",
-    "dashboard_names",
     "export_dashboards",
 ]
 
@@ -99,16 +98,6 @@ def dashboard_files() -> dict[str, str]:
             raise ValueError(f"{entry.name} is not valid JSON: {exc}") from exc
         contents[entry.name] = text
     return contents
-
-
-def dashboard_names() -> list[str]:
-    """Return the ``name`` field of every shipped dashboard, in file order.
-
-    The name is the provisioner's upsert key (``{name, team, provisioned}``), so it
-    is the identity a deploy actually sees. Exposed for tests and for an operator
-    asking what a given engine version would seed.
-    """
-    return [json.loads(text)["name"] for text in dashboard_files().values()]
 
 
 def export_dashboards(out_dir: str | Path) -> list[Path]:

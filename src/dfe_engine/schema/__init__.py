@@ -2,7 +2,7 @@
 
 from .schema_builder_v2 import SchemaBuilderV2, SchemaBuildResult
 from .schema_ddl import DDLConfig, DDLGenerator
-from .schema_loader import SchemaLoader, SchemaLoadError, is_shipped_schema
+from .schema_loader import SchemaLoader, SchemaLoadError
 from .schema_manager import SchemaManager, SchemaVersionError
 
 __all__ = [
@@ -14,5 +14,4 @@ __all__ = [
     "SchemaLoader",
     "SchemaManager",
     "SchemaVersionError",
-    "is_shipped_schema",
 ]

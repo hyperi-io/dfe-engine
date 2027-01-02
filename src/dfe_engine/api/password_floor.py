@@ -26,8 +26,6 @@ from dfe_engine.auth.bootstrap import MIN_ADMIN_PASSWORD_LENGTH
 # Request-body fields that carry a password the API stores.
 PASSWORD_FIELDS = frozenset({"password", "new_password"})
 
-FLOOR_MESSAGE = f"password must be at least {MIN_ADMIN_PASSWORD_LENGTH} characters"
-
 
 def below_floor(password: str) -> bool:
     """Whether *password* is shorter than the floor."""
@@ -64,7 +62,6 @@ def count_floor_refusal(request: Request) -> None:
 
 
 __all__ = [
-    "FLOOR_MESSAGE",
     "PASSWORD_FIELDS",
     "below_floor",
     "count_floor_refusal",
