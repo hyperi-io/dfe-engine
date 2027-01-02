@@ -39,8 +39,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
-from loguru import logger
 from pydantic import BaseModel, Field
+from scalo.logger import logger
 
 from dfe_engine.auth.store_names import store_key
 from dfe_engine.names import VALID_NAME

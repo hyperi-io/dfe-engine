@@ -1453,9 +1453,10 @@ def list_sources(
     view: GetView,
     enabled: bool | None = Query(None, description="Filter by enabled status"),
 ):
-    """List the sources: the kinds of data held, each with its own table of events.
+    """List the sources: the kinds of data held, and how each one is stored.
 
-    The landing source (``main``), where events arrive first, is listed first. A
+    A source may share the landing table with others. The landing source (``main``),
+    where events arrive first, is listed first unless a filter leaves it out. A
     caller held to its orgs doesn't see a source bound to another org. The full form
     adds ``objects``, a folder tree of every match on top of the page. The basic form
     leaves it empty, which is enough to find a source.

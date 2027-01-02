@@ -20,6 +20,7 @@ PUT    /api/v1/alerts/destinations/{name}     -> Update destination
 DELETE /api/v1/alerts/destinations/{name}     -> Delete destination
 """
 
+from functools import partial
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -360,7 +361,8 @@ def delete_destination(
     """
     detail = None
     if hunt_registry is not None:
-        refuse_other_orgs_hunts(
+        check = partial(
+            refuse_other_orgs_hunts,
             request,
             user,
             scopes_dict["alert_delete"],
@@ -368,7 +370,9 @@ def delete_destination(
             name,
             registry.owner(name),
         )
-        unlinked, outcome = hunt_registry.unlink_destination(name, created_by=user.user_id)
+        unlinked, outcome = hunt_registry.unlink_destination(
+            name, created_by=user.user_id, check=check
+        )
         if unlinked:
             apply_review_headers(response, outcome)
             detail = {**(review_audit_detail(outcome) or {}), "hunts_unlinked": unlinked}

@@ -39,10 +39,8 @@ from .catalogue import (
 )
 from .instances import HELMVARS_CLASS, parse_overlay_name
 
-# Kubernetes quantity forms we accept. CPU is either a plain number of cores or
-# milli-cores. Memory is a byte count with an optional binary or decimal suffix.
 # Kubernetes' quantity grammar: a number, then a binary suffix, a decimal suffix (kilo is
-# lowercase) or a decimal exponent. CPU also takes milli.
+# lowercase) or a decimal exponent. CPU takes milli and no other suffix.
 _EXPONENT = r"[eE][+-]?\d+"
 _CPU_RE = re.compile(rf"(\d+(\.\d+)?({_EXPONENT})?|\d+m)")
 _MEMORY_RE = re.compile(rf"\d+(\.\d+)?(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E|{_EXPONENT})?")

@@ -1567,7 +1567,7 @@ def link_alert_destination(
     where the hunt, or another that uses the destination, reads an org the caller may not
     change.
     """
-    _, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
+    text, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
     if alert_registry is None:
         raise ProblemError(
             503,
@@ -1590,7 +1590,9 @@ def link_alert_destination(
     if dry_run:
         return
     try:
-        outcome = add_destination_to_hunt(registry, name, destination, created_by=user.user_id)
+        outcome = add_destination_to_hunt(
+            registry, name, destination, created_by=user.user_id, held=(text, stored)
+        )
     except EditedMeanwhileError as exc:
         raise hunt_changed_meanwhile(name) from exc
     apply_review_headers(response, outcome)
@@ -1620,13 +1622,15 @@ def unlink_alert_destination(
     the hunt isn't stored or doesn't name the destination, 403 ``org_not_granted`` where
     it reads an org the caller may not change.
     """
-    _, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
+    text, stored = _held_hunt(request, user, registry, name, scopes_dict["hunt_write"])
     if destination not in alert_destination_names_from_config(stored):
         raise ProblemError(404, f"Hunt '{name}' doesn't notify '{destination}'", code="not_found")
     if dry_run:
         return
     try:
-        outcome = remove_destination_from_hunt(registry, name, destination, created_by=user.user_id)
+        outcome = remove_destination_from_hunt(
+            registry, name, destination, created_by=user.user_id, held=(text, stored)
+        )
     except EditedMeanwhileError as exc:
         raise hunt_changed_meanwhile(name) from exc
     apply_review_headers(response, outcome)

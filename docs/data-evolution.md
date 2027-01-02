@@ -279,7 +279,6 @@ and removed as a CRUD operation on both the definition and the deployed table.
 It may also give a field a `cardinality` of its own, because a shared meta
 schema can't know how many distinct values one source sends. A table that exists
 keeps the column type it was created with.
-A field promoted later joins the table beside the selection.
 
 Transforms, optional: a source has at most one transform. DFE ships
 transform-elastic, transform-vrl and transform-vector.

@@ -236,8 +236,7 @@ that is the hunt-cost leaderboard.
 
 ### Operator overview views
 
-Six views (`dfe_v_overview_*.sql` in dfe-schemas `views/`) give an at-a-glance
-operator picture: active sources, ingest volume by source, pipeline lag (p95),
+Six views (`dfe_v_overview_*.sql` in dfe-schemas `views/`) cover active sources, ingest volume by source, pipeline lag (p95),
 detections over time, hunt-fleet health, and storage growth. The engine applies
 them with the dfe-schemas manifest.
 

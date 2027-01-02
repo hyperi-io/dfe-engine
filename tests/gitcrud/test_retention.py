@@ -194,4 +194,6 @@ class TestDesired:
 
         with pytest.raises(RetentionUnreadable):
             desired_days(crud, _settings(30))
+        with pytest.raises(RetentionUnreadable):
+            set_stored(crud, None, "ana")
         assert resolve_state(crud, _settings(30)).effective == 30

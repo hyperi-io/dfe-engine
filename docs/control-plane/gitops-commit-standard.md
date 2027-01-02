@@ -54,11 +54,11 @@ Argo CD's best practice is PRs for production-controlling branches, enforced at 
 - The same change sent again by the same caller answers with the review it already has. If that PR was closed, a new one opens on the same branch. An account change must carry the same `X-Request-ID` too, because its commit names the request.
 - A new rule or hunt goes to one fixed branch per name, `dfe/<class>/<resource>/new-<digest>`, so the first replica to push it takes the name. The name stays taken until the review merges or its branch is deleted.
 - Dev and solo commit direct whether the auto-merge setting (`governance/settings/gitops.yaml`) is on or off.
-- Sources, derived schemas, hunts, rules, app overlays and [packs](packs.md) take this path, a pack's whole change on one branch. With no forge configured, a production team-mode write of a source, derived schema, hunt, rule or pack still goes to the branch, never to `main`, and takes effect once merged, while an app overlay write is refused with 409 `review_required`.
+- Sources, derived schemas, hunts, rules, app overlays and [packs](packs.md) take this path, a pack's whole change on one branch. With no forge configured, a production team-mode write of a source, derived schema, hunt, rule or pack still goes to the branch, never to `main`, and takes effect once merged, while an app overlay write is rejected with 409 `review_required`.
 - Once a source deploy's review merges, the engine applies the deploy and commits the app overlays it compiles from the sources on `main` straight to `main`, each carrying a `DFE-Follows-Review: sources/<name>@<version>` trailer. An operator's overlay write and every other reconcile still go to review.
 - Short-lived branches are deleted on merge, and `main` is the one permanent branch.
 
-## Concurrency, rollback and self-heal
+## Concurrency and rollback
 
 - The commit SHA is the version token (`If-Match`). A stale base answers 409 with the current doc and revision, so the caller can build a 3-way diff (`ConcurrencyConflictError` in `src/dfe_engine/gitcrud/engine.py`).
 - Roll forward only. A rollback is `git revert` or the prior tag pinned, never an Argo CD rollback, which auto-sync undoes, and never `--force` or a history rewrite on `main`, which makes Argo CD thrash. A revert is a normal commit under this standard.
@@ -66,6 +66,8 @@ Argo CD's best practice is PRs for production-controlling branches, enforced at 
 - A deploy repo that can't be cloned at start answers 503 to every read and write of it. The engine retries after `gitops.attach_retry_seconds`, doubling to `gitops.attach_retry_max_seconds`, and takes the repo up without a restart. The setup status and every local sign-in but the local admin's ([Sign-in while the deploy repo can't be read](rbac-sign-in.md#sign-in-while-the-deploy-repo-cant-be-read)) answer meanwhile.
 - A failed rollback holds the clone until it is put right, which the next write tries first. That write answers 503 while it can't, with `gitops.attach_retry_seconds` as `Retry-After`, and 409 `conflict` once it has, so the caller reads again and resends.
 - The engine does not sign its commits, and neither the engine nor dfe-infra configures Argo CD's `sourceIntegrity` verification. Provenance rests on the `DFE-*` trailers, the audit log and the forge's branch protection.
+
+## Self-heal and controller fields
 
 - Never write a field an in-cluster controller owns under self-heal. KEDA owns `replicas`, so a scale sets `keda.minReplicaCount` and `keda.maxReplicaCount`, never `replicaCount`. Declare `ignoreDifferences` for any dynamic field before self-heal is turned on.
 - The exception is a document that sets `keda.enabled: false`. Nothing owns the count there, and `replicaCount` is the one way to set it. An unset flag is the chart default, which the engine reads off the app manifest (`keda_by_default` in `src/dfe_engine/appmgmt/scaling.py`): an overlay in `values/` of a `scale_deployed` app, or one the catalogue cannot place, is read as KEDA-driven, while a platform chart in `infra/` is not unless the document enables KEDA.

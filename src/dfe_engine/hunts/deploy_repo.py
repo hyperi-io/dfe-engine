@@ -60,21 +60,22 @@ class PendingDoc:
     """When that commit was made, in seconds since the epoch."""
 
 
-_EDITED = "edited meanwhile, propagate again"
+_EDITED = "edited meanwhile, read it again"
 
 
 class EditedMeanwhileError(Exception):
     """A file changed after it was read, so the write made from it was not."""
 
 
-def stored_text(path: Path) -> str:
+def stored_text(path: Path, *, errors: str = "strict") -> str:
     """The text of the file at *path*, empty where there is none.
 
     Raises:
-        UnreadableResourceError: The file can't be opened, or isn't UTF-8.
+        UnreadableResourceError: The file can't be opened, or isn't UTF-8 under a strict
+            *errors*, which :func:`open` takes.
     """
     try:
-        return path.read_text(encoding="utf-8")
+        return path.read_text(encoding="utf-8", errors=errors)
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as exc:
@@ -164,7 +165,7 @@ class DeployRepoStore:
         except ResourceNotFoundError, CommitPolicyError:
             return None
 
-    def text(self, name: str) -> str:
+    def text(self, name: str, *, errors: str = "strict") -> str:
         """The stored doc's YAML as written, empty where there is none.
 
         Raises:
@@ -172,13 +173,13 @@ class DeployRepoStore:
         """
         validate_name(name)
         with self._crud.reading():
-            return self._text(name)
+            return self._text(name, errors=errors)
 
-    def _text(self, name: str) -> str:
+    def _text(self, name: str, *, errors: str = "strict") -> str:
         path = self._path(name)
         if not path.resolve().is_relative_to(self._crud.repo_path.resolve()):
             raise UnreadableResourceError(f"{name} is a link out of the deploy repo")
-        return stored_text(path)
+        return stored_text(path, errors=errors)
 
     def _refuse_edited(self, name: str, expected: str | None) -> None:
         """Raise EditedMeanwhileError where *name* no longer holds *expected*, None refusing nothing."""

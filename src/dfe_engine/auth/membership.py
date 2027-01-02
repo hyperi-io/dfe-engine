@@ -12,7 +12,7 @@ from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING
 
-from loguru import logger
+from scalo.logger import logger
 
 from dfe_engine.auth.accounts import Account, AccountFileError, AccountStore, LinkedIdentity
 from dfe_engine.auth.api_keys import APIKeyStore

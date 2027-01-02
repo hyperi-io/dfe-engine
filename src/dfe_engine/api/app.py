@@ -1803,22 +1803,11 @@ def create_app(
 
     app.include_router(well_known_router)
 
-    # K8s health probes -- /livez and /readyz, the whole surface (no aliases)
-    # include_in_schema=False: probes are not API surface, AND scalo's health
-    # router returns `-> JSONResponse` (an unresolved ForwardRef under future
-    # annotations) that breaks Pydantic OpenAPI generation. These routes nest
-    # BELOW app.routes, so a path-based strip over app.routes silently matches
-    # nothing (it did after the FastAPI/pydantic/scalo sweep) - excluding at the
-    # include is the only reliable point. get_openapi recurses and would
-    # otherwise pull in their JSONResponse stream_item_field.
+    # Left out of the spec here, because a filter over app.routes doesn't reach a nested route.
     app.include_router(create_health_router(health_manager), include_in_schema=False)
 
-    # /metrics is NOT mounted here (#106). It was unauthenticated on the
-    # public API port. scalo's ServiceApp now serves it on the dedicated
-    # observability port (9090), off the ingress-exposed 8000. The scrape and
-    # the kubelet probes both target 9090 (see the chart). Health stays mounted
-    # here too, on the SAME shared HealthManager, so 8000 and 9090 never
-    # disagree -- but 9090 is the authoritative probe target.
+    # /metrics is on the observability port alone, off the port ingress exposes. The kubelet
+    # probes that port too, and both ports read one HealthManager.
 
     # Custom OpenAPI schema with Bearer auth
     from dfe_engine.api.deps import guarded_operations

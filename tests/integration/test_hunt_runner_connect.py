@@ -8,8 +8,8 @@
 """The runner's startup connect, against a ClickHouse that does not know its user yet.
 
 The engine creates the runner's user, and the role its hunts run under, in a reconcile
-that may land after the runner starts. The runner used to exit on the refused login and crash-loop its pod. Here
-it has to back off, and connect on its own once the user is made.
+that may land after the runner starts. The runner backs off on the rejected login, and
+connects on its own once the user is made.
 """
 
 import os

@@ -35,11 +35,11 @@ _.mode_error
 _.would_change
 _.authorization_url, _.availability, _.availability_reason, _.average, _.awaiting_review
 _.bucket_epoch, _.clickhouse_data_database, _.clickhouse_database, _.clickhouse_default_ttl_days
-_.clickhouse_host, _.config_schema, _.consumer_group, _.copy_directives, _.core_tables_altered
+_.clickhouse_host, _.config_schema, _.consumer_group, _.copy_directives
 _.create_table, _.deploy_target, _.desired_partitions, _.desired_replication_factor
 _.directory_setting, _.editable, _.expires_in, _.execution_id, _.execution_time_ms
 _.explain_queries
-_.field_count, _.groups_skipped, _.sigma_field
+_.groups_skipped
 _.review_branch, _.sources_without_rules
 (
     _.has_fetcher,
@@ -82,7 +82,7 @@ _.provider_max_replica_memory_gb, _.provider_min_replica_memory_gb, _.provider_r
 _.runnable
 _.runnable_intakes, _.runnable_reason, _.sampled, _.service_account_json, _.services_config_dir
 _.source_build, _.source_deployment, _.source_tables_altered, _.source_url, _.storage_model
-_.target_table_name, _.upstream_modified, _.url_scheme, _.validation
+_.target_table_name, _.url_scheme, _.validation
 _.argo_namespace_prefix, _.notes, _.wildcard, _.your_org
 
 # Stored documents, results and dataclass fields: pydantic or asdict reads them.
@@ -92,7 +92,7 @@ _.create_table, _.current_step, _.current_table_topic_type, _.desired_partitions
 _.desired_replication_factor, _.estimated_cost, _.estimated_improvement, _.estimated_rows
 _.existing_schema, _.explain_duration_ms, _.field_mappings, _.has_transform, _.hinted_columns
 _.hyperdx_source_error, _.hyperdx_source_teams
-_.inherits, _.initial_setup, _.last_completed_at, _.last_login_at, _.linked_at, _.match_ratio
+_.inherits, _.initial_setup, _.last_login_at, _.linked_at, _.match_ratio
 _.matched_searchable, _.module_name, _.next_cursor, _.number, _.oidc_providers, _.parser_config
 (
     _.telemetry_unavailable,
@@ -103,34 +103,34 @@ _.matched_searchable, _.module_name, _.next_cursor, _.number, _.oidc_providers, 
     _.principal,
 )
 _.projected_per_day, _.proposed_columns, _.proposed_indices, _.proposed_query, _.proposed_schema
-_.rationale, _.requested_limit, _.rows_in_window, _.secret_ref, _.step_details, _.topics_ensured
+_.rationale, _.requested_limit, _.rows_in_window, _.step_details, _.topics_ensured
 _.total_count, _.total_estimated_cost, _.total_estimated_rows, _.trace_id
 
 # Resilience settings reach scalo's ResilienceConfig through model_dump.
 _.waking_budget_seconds
 
 # Enum members reached by a value lookup.
-_.DEPRECATED, _.GIT_TOKEN, _.HYPERSEC, _.PAUSED, _.RANDOM, _.SOURCE, _.STOPPED, _.USAGE
+_.DEPRECATED, _.HYPERSEC, _.PAUSED, _.RANDOM, _.SOURCE, _.STOPPED
 
 # pySigma's TextQueryBackend reads these class attributes and calls these methods by name.
 _.correlation_methods, _.finalize_query_default, _.finish_query, _.formats
 
 # Reached by Python or a library through a protocol or hook.
-_.__getattr__, _._rendering_index, _._shape_only, _.context_settings, _.default_flow_style
+_.__getattr__, _._shape_only, _.default_flow_style
 _.external_topics, _.log_errors, _.preserve_quotes, _.Representer, _.show
 
 # Declared by a base class for its subclasses to implement or fill.
 _.healthcheck, _.Output
 
 # The dfe-schemas validation script (scripts/validate_schemas.py) calls these.
-_.from_file, _.load_table_config, _.load_table_spec
+_.from_file
 
 # Tests reset these process-wide singletons and caches between cases.
 _.reset_instance, _.reset_settings
 
-# Alerting code with no caller outside its tests (hunts/alert_grouping.py, alerting/dispatcher.py).
+# Alerting code with no caller outside its tests (hunts/alert_grouping.py).
 _.AlertGroupingConfig, _.AlertStateManager, _.build_group_key, _.build_grouping_query
-_.check_cooldown, _.cooldown_td, _.dispatch, _.ensure_table_exists, _.get_ddl, _.has_group_by
+_.check_cooldown, _.cooldown_td, _.ensure_table_exists, _.get_ddl, _.has_group_by
 _.max_alerts_per_run, _.not_shown, _.record_fire
 
 # Documented library API (docs/data-plane/schema-classes.md, query-api-python.md).

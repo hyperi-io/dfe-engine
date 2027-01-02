@@ -2485,7 +2485,7 @@ class TestLastAdminGroupMembership:
     def test_a_group_write_demoting_the_last_non_breakglass_admin_is_refused(
         self, recovery_accounts, client, app, method, body
     ):
-        """Break-glass can still sign in, and it does not count toward the floor (#347)."""
+        """Break-glass can still sign in, and it does not count toward the floor."""
         groups = recovery_accounts.state.group_store
         store = recovery_accounts.state.account_store
         groups.create("ops-admins", ["admin"], members=["ops"])

@@ -2,7 +2,7 @@
 
 Realistic synthetic events on demand, for two jobs: a continuous live-looking inbound stream for sales demos, and repeatable data for testing. It is never a load generator: every knob is a ceiling, and the shipped defaults generate nothing until an operator or caller asks.
 
-Every synthetic event has a marker (overridable per request), which the common header lands in `_tags`, so synthetic data is always identifiable downstream. It goes in the event's `_tags` and `tags`, or in `tags` with neither. In an object it is `synthetic: true`, found as `_tags.synthetic`. In a string or an ECS keyword list (`meta/elastic/ecs` and the beats packs that map ECS `tags`) it is the keyword `synthetic`, found with ``has(_tags.list.:`Array(Nullable(String))`, 'synthetic')``, and extra `tags` in the request are rejected because a list can't hold keys (`src/dfe_engine/synthetic_data/tags.py`).
+Every synthetic event has a marker unless the request sets `mark_synthetic: false`. The common header lands it in `_tags`, so a search can leave synthetic data out. It goes in the event's `_tags` and `tags`, or in `tags` with neither. In an object it is `synthetic: true`, found as `_tags.synthetic`. In a string or an ECS keyword list (`meta/elastic/ecs` and the beats packs that map ECS `tags`) it is the keyword `synthetic`, found with ``has(_tags.list.:`Array(Nullable(String))`, 'synthetic')``, and extra `tags` in the request are rejected because a list can't hold keys (`src/dfe_engine/synthetic_data/tags.py`).
 
 Schema packs and sampled rows feed two event factories, and a paced stream posts their events to dfe-receiver.
 
@@ -102,6 +102,8 @@ flowchart LR
 *Figure 1. L4 Detail -- Synthetic data paths. dfe-receiver is outside the engine.* Up: [The DFE control-plane layer](README.md).
 
 From the receiver, a synthetic event takes the same path as any other: the loader writes it to ClickHouse.
+
+## Reference packs and lookalike
 
 The two modes differ in what they read and where realism comes from.
 

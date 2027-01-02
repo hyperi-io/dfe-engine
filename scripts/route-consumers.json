@@ -221,9 +221,6 @@
       "dfe-infra": 1,
       "dfe-ui": 2
     },
-    "/api/v1/field-maps/seed": {
-      "dfe-ui": 2
-    },
     "/api/v1/field-maps/{standard}": {
       "dfe-ui": 2
     },

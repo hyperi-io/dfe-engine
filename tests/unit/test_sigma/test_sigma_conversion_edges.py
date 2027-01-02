@@ -5,9 +5,9 @@
 #
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
-"""What propagation makes of a rule, for one source's Sigma view.
+"""What the engine makes of a rule, for one source's Sigma view.
 
-Every case goes through ``propagation.convert_detection_to_where``, the path that
+Every case goes through ``convert.convert_detection_to_where``, the path that
 turns a selected catalogue rule into a DFE rule.
 """
 

@@ -133,11 +133,15 @@ Okta and Entra work with their default attribute mappings. To connect one:
 
 A person's first sign-in joins the account with their verified email ([Linked sign-ins](#linked-sign-ins)) and holds the groups the connector put it in.
 
+## What SCIM attributes store
+
 - `userName` is kept as sent and is unique ignoring case. The account's name, which is its SCIM `id`, is the `userName` in lower case with everything but letters, digits and `-` turned into `-`. A short hash follows when that name is taken.
 - `emails` gives the account its primary address, else the `work` one. An address that isn't valid, or is in a special-use domain such as `.local`, is left out and logged.
 - `password` is kept on a create at 12 characters or more. A shorter one, such as the placeholder Okta sends, isn't stored, and the engine log and the audit event name the account. A `PUT` or `PATCH` never changes a password.
 
 A `PUT` clears an `emails` or `externalId` it leaves out. A `PATCH` stores `active`, `userName`, `externalId` and `emails`, and answers `200` to any other attribute without storing it. Either one that turns a person off does so even where the engine can't use the rest of its body. SCIM can't change the `userName` or email of the local admin or break-glass account. It leaves the email of an account another provider owns as it is.
+
+## Addresses and duplicate accounts
 
 **After upgrading an engine that already had a connector,** restart provisioning at the IdP once, so it sends every address again. An account has no email from SCIM until then.
 
@@ -159,7 +163,7 @@ The account then records that `sub`, and later sign-ins compare against it. Anyt
 
 To let the owner in, first check that the refused `sub` is theirs. Then set the account's `externalId` to it with a SCIM `PUT` that also sends `userName` and the account's current `active` value. A `PUT` without `userName` answers `400`, and one without `active` enables the account. Make the same change in the connector's attribute mapping, because its next sync can put the old value back before the owner signs in.
 
-Deleting the account also lets the next sign-in create it, but it comes back without the groups it was added to by hand. If the connector creates the person again after that, a `userName` that is the sign-in account's name gets a `409`. Any other gets a `201` and makes a twin ([Provisioning people over SCIM](#provisioning-people-over-scim)), so delete the account and restart provisioning before the person signs in.
+Deleting the account also lets the next sign-in create it, but it comes back without the groups it was added to by hand. If the connector creates the person again after that, a `userName` that is the sign-in account's name gets a `409`. Any other gets a `201` and makes a twin ([Addresses and duplicate accounts](#addresses-and-duplicate-accounts)), so delete the account and restart provisioning before the person signs in.
 
 ## Sign-ins through a gateway
 
@@ -174,6 +178,8 @@ An OIDC callback sign-in also needs an email the IdP verified, in a domain the p
 Anyone else gets `401 no_role_granted` (a sign-in the console started, with `return_to`, goes back to the console with that code in the URL fragment instead) and an `auth.jit.login_refused` audit event. A first sign-in leaves no account. An existing account records the groups its IdP asserts at that sign-in and has every session ended, as a logout ends them. An issued token then answers `401 session_ended` on any route, refresh included. The local admin links the first group. Break-glass can only make a local admin ([The recovery session](rbac-first-login.md#the-recovery-session)). Adding an account to a group by hand admits someone the IdP groups do not cover, which is the one way in through a `manual`-mode provider.
 
 A sign-in whose account file is empty gets `401 account_emptied` until an administrator restores the file from a backup. An engine killed while it creates an account can leave an empty file that has no backup, so delete that one. The same `401` answers a first sign-in whose email is still in a file that doesn't load, or gave the damaged file its name (`jane@example.com` gives `jane-example-com.yaml`). While any other account file except those of `admin` and `breakglass` is empty or doesn't load, every first sign-in the engine would match by email gets `503 service_unavailable`, and the log names the files. People who have signed in before aren't held up.
+
+## Group links and providers
 
 An admin sets `source_id` and `source_provider` together through the groups API or dfe-ui's group form ([section 4.4](rbac-groups.md#44-group-sync-process)). `source_provider` names the provider with the logins the link answers. Where a `token_claim` provider's claim holds names (Okta's default, dex, Keycloak), `source_id` is the name the IdP sends. For Entra it is the object ID.
 

@@ -111,14 +111,14 @@ def client_config(
         schema_registry_url=schema_registry_url or "",
     )
 
-    if tool == "kafbat":
+    kafbat = tool == "kafbat"
+    if kafbat:
         # kafbat-ui cluster config (a dict) - JSON, for pasting into a clusters list.
-        typer.echo(json.dumps(emit_kafbat_cluster(provider, conn), indent=2))
-        return
+        body = json.dumps(emit_kafbat_cluster(provider, conn), indent=2) + "\n"
+    else:
+        body = emit_kcat(provider, conn)  # kcat + properties are the same librdkafka body
 
-    body = emit_kcat(provider, conn)  # kcat + properties are the same librdkafka body
-
-    if eval_:
+    if eval_ and not kafbat:
         fd, path = tempfile.mkstemp(prefix="dfe-kafka-", suffix=".properties")
         os.close(fd)
         _write_600(body, path)
@@ -129,7 +129,8 @@ def client_config(
 
     if out:
         _write_600(body, out)
-        typer.echo(f"wrote {out} (0600). Now: kcat -F {out} -t <topic> -C", err=True)
+        use = "" if kafbat else f" Now: kcat -F {out} -t <topic> -C"
+        typer.echo(f"wrote {out} (0600).{use}", err=True)
         return
 
     typer.echo(body, nl=False)

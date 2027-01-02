@@ -539,9 +539,9 @@ class HuntConfigRegistry:
         """The words in a hunt file that does not load, none where it can't be opened."""
         try:
             if self._deploy is not None:
-                text = self._deploy.text(name)
+                text = self._deploy.text(name, errors="replace")
             else:
-                text = stored_text(self._hunts_directory / f"{name}.yaml")
+                text = stored_text(self._hunts_directory / f"{name}.yaml", errors="replace")
         except UnreadableResourceError:
             return set()
         return set(_YAML_MARKS.split(text))
@@ -658,18 +658,30 @@ class HuntConfigRegistry:
         return naming, unread
 
     def unlink_destination(
-        self, destination_name: str, *, created_by: str
+        self, destination_name: str, *, created_by: str, check: Callable[[], None] | None = None
     ) -> tuple[list[str], WriteOutcome | None]:
         """Take ``destination_name`` out of every hunt naming it, as one change.
 
         A hunt file that does not load is left as it is.
 
+        Args:
+            destination_name: The destination.
+            created_by: Who removes it.
+            check: Called before each read of the hunts, a read again after another
+                writer's commit included. What it raises stops the change.
+
         Returns:
             The hunts rewritten, sorted, and where the change landed: None when no
             hunt changed or off gitops.
         """
+
+        def read() -> dict[str, dict[str, Any]]:
+            if check is not None:
+                check()
+            return self._without_destination(destination_name)
+
         return self._rewrite(
-            lambda: self._without_destination(destination_name),
+            read,
             created_by=created_by,
             scope=f"alert-{destination_name}",
             summary="remove a deleted destination",

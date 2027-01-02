@@ -154,7 +154,7 @@ class TestEmailTaken:
             path.write_text(text, encoding="utf-8")
         body = {
             "name": "Test User",
-            "email": _EMAIL.upper(),
+            "email": f" {_EMAIL.upper()}",
             "groups": ["dfe-viewers"],
             "password": "another-password-1",
             "username": "kaz2",

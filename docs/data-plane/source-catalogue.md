@@ -28,6 +28,8 @@ A create with no intake takes every intake the entry lists. An entry with a fetc
 
 A match routes records and never proves who sent them, because any host that can reach the listener can send any tag. A name given at create changes the `_source` label that entry's rule sets and leaves the match as written.
 
+## Catalogue listing and availability
+
 The catalogue routes are listed in [source-registry.md](source-registry.md). `tags` filters by holding directory, and `untagged` is the files in the catalogue root. The tag names and descriptions come from `registries/catalogue-tags.yaml`. Each entry's availability comes from the deployed transform's mounted `capability-catalog.json`: `available` when it lists the variant, `missing_variant` when it does not, `unknown` when no contract reads. A `missing_variant` entry is refused. To try unreleased catalogue changes, run `uv pip install -e ../dfe-schemas` in the engine venv.
 
 ## Linux audit and Sysmon records

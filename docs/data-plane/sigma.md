@@ -207,7 +207,7 @@ rules:
 
 `orgs` names the orgs the rule was tried for, and `held` those that don't run it. The hunt's cron, destinations and `enabled` are yours, and the hunt API takes changes to those alone. A hand-written hunt can't name a generated rule, so copy the rule without its `origin` block first. The runner reads many rules [in one statement](../deployment/hunt-runner-reliability.md#sigma-rules-run-in-batches).
 
-Each detection carries the rule's author and tags as `rule_author` and `rule_tags`.
+Each detection has the rule's author and tags as `rule_author` and `rule_tags`, where the hunt's target table has those columns. The shipped one does.
 
 ## Overrule the engine
 
@@ -262,7 +262,7 @@ filter:
 - Where the source lacks a field the tuning tests, a new rule waits. A running one goes on without the tuning, and `/rule-decisions` says why. Where that field's column was in the table and goes away, a rule somebody edited by hand goes on with the feed's own text.
 - `User` takes an account as Windows writes it, in a rule too, where the naming standard keeps the domain in a field of its own, as `ecs` does. `User|endswith: '\svc_backup'` is that name in any domain, and `User|startswith: 'CORP\'` is the whole domain. An event with no domain never matches a test that names one.
 - `cim` has no field for a domain, so there only a name in any domain can be tested. A source that maps `User` to a column of its own is tested for the account as written.
-- A regular expression, more than one backslash, or `contains` with the backslash at either end is refused where an account is split.
+- A regular expression, more than one backslash, or `contains` with the backslash at either end is rejected where an account is split.
 - A tuning that can't be read stops the pass, which names it.
 - The values in a tuning show in the rule's SQL, which every org the rule runs for can read.
 

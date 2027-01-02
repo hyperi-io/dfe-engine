@@ -11,8 +11,8 @@
 Loads the shared fixture ``tests/fixtures/cel_classifier_parity.json`` and
 runs every entry through the Python classifier in
 ``dfe_engine.cel.classify``. The Rust classifier in
-``scalo-rs/src/transport/filter/classify.rs`` ships an identical
-fixture and an identical test (``tests/transport_filter.rs``) that asserts
+``crates/scalo/src/sub/transport/filter/classify.rs`` of scalo-rs ships an identical
+fixture and an identical test (``crates/scalo/tests/transport_filter.rs``) that asserts
 the same results.
 
 If both tests pass on their respective sides, the Python UI validator and
@@ -20,8 +20,8 @@ the Rust runtime engine agree on tier classification, op extraction, and
 field-reference extraction. If they diverge, the UI will validate filters
 differently from the runtime -- this test catches that drift early.
 
-The fixture file lives at ``tests/fixtures/cel_classifier_parity.json`` in both
-repos. Keep the two byte-identical when adding cases.
+The fixture file is ``tests/fixtures/cel_classifier_parity.json`` here and under
+``crates/scalo`` in scalo-rs. Keep the two byte-identical when adding cases.
 """
 
 import json
@@ -33,7 +33,7 @@ from dfe_engine.cel.classify import FilterTier, classify_expression
 from tests.support.producer_contract import SCALO_RS, producer_file
 
 FIXTURE_PATH = Path(__file__).parents[2] / "fixtures" / "cel_classifier_parity.json"
-_SCALO_RS_COPY = "tests/fixtures/cel_classifier_parity.json"
+_SCALO_RS_COPY = "crates/scalo/tests/fixtures/cel_classifier_parity.json"
 
 
 def _load_cases() -> list[dict]:

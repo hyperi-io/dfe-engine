@@ -10,8 +10,9 @@
 The row is written before anything is sent, so a runner that stops part way leaves it
 to the next one. A destination that took it and didn't answer may get it twice.
 
-A retry claims ``<hunt_id>#alert`` with the runner's lease, so two runners never send
-the same one and a retry never holds up the hunt's own fire.
+A retry claims ``<hunt_id>#alert`` with the runner's lease, apart from the hunt's own
+claim, so a new fire doesn't wait for it. Running the same fire again waits a while for
+the claim, then goes on without it, and a destination may get that alert twice.
 """
 
 import math
@@ -29,7 +30,7 @@ from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.run_alert import AlertStatus, Miss, Reason, RunAlert
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 
-# Retries run between ticks, so one tick spends no longer than this on them.
+# Retries run between ticks, and a tick starts no further send after this long.
 _TICK_SECONDS = 30.0
 
 type AlertsOf = Callable[[str], Mapping[str, Any] | None]
@@ -129,7 +130,7 @@ class RunAlerts:
             )
 
     def retry(self) -> None:
-        """Try again every waiting alert that is due, the oldest first. It never raises."""
+        """Try again each waiting alert that is due, hunt by hunt from the oldest. It never raises."""
         try:
             due = self._coord.owed_alerts()
         except Exception as exc:

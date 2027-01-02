@@ -786,7 +786,7 @@ def _on_review(tmp_path: Path, branch: str) -> dict:
 
 
 class TestRecoveryTokens:
-    """Single-use tokens whose hashes sit beside the break-glass hash (#347)."""
+    """Single-use tokens whose hashes sit beside the break-glass hash."""
 
     def test_a_token_opens_again_until_it_has_an_admin(self, crud):
         issued = _issue(crud, 2, "alice")

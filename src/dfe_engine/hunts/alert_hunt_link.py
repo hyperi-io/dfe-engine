@@ -20,17 +20,24 @@ if TYPE_CHECKING:
 
 
 def add_destination_to_hunt(
-    registry: HuntConfigRegistry, hunt_name: str, destination_name: str, *, created_by: str
+    registry: HuntConfigRegistry,
+    hunt_name: str,
+    destination_name: str,
+    *,
+    created_by: str,
+    held: tuple[str, dict[str, Any]] | None = None,
 ) -> WriteOutcome | None:
     """Append ``destination_name`` to the hunt's ``alerts.destinations`` list (idempotent).
 
-    Returns the hunt write's git routing outcome: in production+team the link sits
-    on a review branch, so the hunt does not alert that destination until it merges.
+    *held* is the hunt's text and config where the caller has read it, so the save is of
+    the hunt it checked. Returns the hunt write's git routing outcome: in production+team
+    the link sits on a review branch, so the hunt does not alert that destination until it
+    merges.
 
     Raises:
-        EditedMeanwhileError: The hunt changed since it was read here.
+        EditedMeanwhileError: The hunt changed since it was read.
     """
-    text, config = _read_hunt(registry, hunt_name)
+    text, config = held or _read_hunt(registry, hunt_name)
     alerts = config.get("alerts")
     alerts = dict(alerts) if isinstance(alerts, dict) else {}
     destinations = alert_destination_names_from_config(config)
@@ -41,17 +48,23 @@ def add_destination_to_hunt(
 
 
 def remove_destination_from_hunt(
-    registry: HuntConfigRegistry, hunt_name: str, destination_name: str, *, created_by: str
+    registry: HuntConfigRegistry,
+    hunt_name: str,
+    destination_name: str,
+    *,
+    created_by: str,
+    held: tuple[str, dict[str, Any]],
 ) -> WriteOutcome | None:
     """Take ``destination_name`` out of the hunt's ``alerts.destinations`` list.
 
-    Returns the hunt write's git routing outcome: in production+team the change sits
-    on a review branch, so the hunt keeps alerting that destination until it merges.
+    *held* is the hunt's text and config as the caller read them. Returns the hunt write's
+    git routing outcome: in production+team the change sits on a review branch, so the
+    hunt keeps alerting that destination until it merges.
 
     Raises:
-        EditedMeanwhileError: The hunt changed since it was read here.
+        EditedMeanwhileError: The hunt changed since it was read.
     """
-    text, config = _read_hunt(registry, hunt_name)
+    text, config = held
     named = alert_destination_names_from_config(config)
     if destination_name not in named:
         return None

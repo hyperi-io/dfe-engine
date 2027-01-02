@@ -57,10 +57,8 @@ LABEL org.opencontainers.image.vendor="HYPERI PTY LIMITED"
 LABEL org.opencontainers.image.licenses="BUSL-1.1"
 LABEL io.hyperi.profile="production"
 
-# Unpinned on purpose: point releases drop superseded versions, so a pin breaks the next rebuild.
-# The base has a user called ubuntu at UID 1000, which appuser takes.
-# uv's Python looks for /etc/ssl/cert.pem, which callers of ssl.get_default_verify_paths() read.
-# The deployment's bootstrap, upgrade and diagnostics scripts run curl inside the container.
+# Unpinned, because point releases drop old versions. The deployment's scripts run curl in here.
+# The base's ubuntu user holds UID 1000, and uv's Python reads /etc/ssl/cert.pem.
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl netbase tzdata \

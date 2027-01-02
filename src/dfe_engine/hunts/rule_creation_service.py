@@ -295,7 +295,7 @@ class RuleCreateResult(BaseModel):
         default_factory=list,
         description=(
             "The _json paths the rule reads that the source's recent rows did not carry. "
-            "A warning, never a refusal, since the data may simply not have arrived yet"
+            "A warning, never a refusal, since the data may not have arrived yet"
         ),
     )
 
@@ -700,7 +700,7 @@ class RuleCreationService:
 
         Returns:
             RuleCreateResult with rule, validation errors, the match-everything
-            verdict, cost estimate, and AI context.
+            verdict and cost estimate.
         """
         request = reading.request
         if reading.source_refusal is not None:

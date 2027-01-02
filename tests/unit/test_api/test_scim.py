@@ -1504,7 +1504,7 @@ class TestScimProtectedNames:
 
 
 class TestScimBreakglassDoesNotHoldTheAdminFloor:
-    """A usable break-glass account does not let SCIM cut off the last real admin (#347)."""
+    """A usable break-glass account does not let SCIM cut off the last real admin."""
 
     @pytest.mark.parametrize(
         ("method", "path", "body"),
