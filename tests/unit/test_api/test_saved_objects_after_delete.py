@@ -7,6 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 import asyncio
+import contextlib
+import os
 from collections.abc import Iterator
 from typing import Any
 
@@ -15,9 +17,10 @@ from common.fake_repository_ch import FakeRepositoryCH
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from dfe_engine.api.deps import _registries
+from dfe_engine.api.deps import _registries, get_clickhouse_client
 from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.governance.ch.models import org_secret_path
+from dfe_engine.orgs.credential_lock import CredentialLock
 from dfe_engine.orgs.ingest_credentials import RecordNotChangedError
 from dfe_engine.repository.clearer import SavedObjects
 from dfe_engine.repository.store import RepositoryStore
@@ -211,6 +214,46 @@ class TestGroupDelete:
         again = client.post(GROUPS, json={"name": "ops", "roles": []}, headers=admin_headers)
         assert again.status_code == 201, again.text
 
+    def test_a_refused_delete_keeps_the_members(self, app, client, admin_headers, server):
+        assert _account(client, admin_headers, "erin").status_code == 201
+        added = client.post(
+            f"{GROUPS}/ops/members", json={"username": "erin"}, headers=admin_headers
+        )
+        assert added.status_code == 200, added.text
+        marks = app.state.group_store._dir / ".deleting"
+        marks.write_text("in the way of the marks")
+
+        refused = client.delete(f"{GROUPS}/ops", headers=admin_headers)
+
+        assert (refused.status_code, refused.json()["code"]) == (500, "internal_error"), (
+            refused.text
+        )
+        assert app.state.group_store.get("ops").members == ["erin"]
+        assert "ops" in app.state.account_store.get("erin").groups
+
+    @pytest.mark.parametrize("cut", [False, True], ids=["whole", "cut_after_the_unlink"])
+    @pytest.mark.parametrize(
+        "route", [GROUPS, "/api/v1/scim/v2/Groups"], ids=["groups_api", "scim"]
+    )
+    def test_takes_its_sensitive_attributes(
+        self, app, client, admin_headers, server, monkeypatch, route, cut
+    ):
+        delete = app.state.group_store.delete
+
+        def delete_then_stop(name: str, **kwargs: Any) -> None:
+            delete(name, **kwargs)
+            raise OSError("interrupted")
+
+        if cut:
+            monkeypatch.setattr(app.state.group_store, "delete", delete_then_stop)
+        app.state.group_sensitive_attributes.put("ops", {"key": "value"})
+
+        with contextlib.suppress(OSError):
+            client.delete(f"{route}/ops", headers=admin_headers)
+
+        assert app.state.group_store.get("ops") is None
+        assert app.state.group_sensitive_attributes.get("ops") == {}
+
 
 def _account(client: TestClient, headers: dict[str, str], name: str):
     body = {"username": name, "password": PASSWORD, "name": name, "groups": ["dfe-viewers"]}
@@ -235,6 +278,33 @@ class TestAccountDelete:
             resp = _account(client, admin_headers, name)
             assert resp.status_code == 201, resp.text
         _save(server, [("user", "carol"), ("user", "dave")])
+
+    def test_takes_its_sensitive_attributes(self, app, client, admin_headers, server):
+        app.state.account_sensitive_attributes.put("carol", {"key": "value"})
+
+        assert client.delete(f"{ACCOUNTS}/carol", headers=admin_headers).status_code == 204
+
+        assert app.state.account_sensitive_attributes.get("carol") == {}
+
+    def test_one_cut_short_leaves_no_group_listing_the_name(
+        self, app, client, admin_headers, server, monkeypatch
+    ):
+        cut: list[bool] = []
+
+        def cut_short(*_args: Any) -> None:
+            cut.append(True)
+            raise OSError("interrupted")
+
+        monkeypatch.setattr("dfe_engine.api.v1.accounts.delete_link_records", cut_short)
+        app.state.account_sensitive_attributes.put("carol", {"key": "value"})
+
+        with contextlib.suppress(OSError):
+            client.delete(f"{ACCOUNTS}/carol", headers=admin_headers)
+
+        assert cut
+        assert app.state.account_sensitive_attributes.get("carol") == {}
+        assert app.state.account_store.get("carol") is None
+        assert "carol" not in app.state.group_store.get("dfe-viewers").members
 
     def test_takes_its_saved_objects(self, app, client, admin_headers, server):
         assert client.delete(f"{ACCOUNTS}/carol", headers=admin_headers).status_code == 204
@@ -331,6 +401,29 @@ class TestDroppedTenantId:
 
         assert refused.status_code == 503, refused.text
         assert app.state.org_registry.get("gamma") is None
+
+    def test_a_mark_the_disk_refuses_is_503_and_changes_nothing(
+        self, app, client, admin_headers, server
+    ):
+        # A file where the marks folder belongs, so the disk takes no mark.
+        (app.state.org_registry._dir / ".deleting").write_text("", encoding="utf-8")
+
+        resp = client.put(f"{ORGS}/acme", json={"org_ids": ["t-two"]}, headers=admin_headers)
+
+        assert resp.status_code == 503, resp.text
+        assert "was not changed" in resp.json()["detail"]
+        assert app.state.org_registry.get("acme").org_ids == ["t-acme"]
+
+    def test_an_update_waits_for_another_engines(self, app, client, admin_headers, server):
+        other = CredentialLock(app.state.org_registry._dir / ".update.lock")
+        app.state.org_update_lock = CredentialLock(other._path, timeout_seconds=0.1)
+
+        with other:
+            held = client.put(f"{ORGS}/acme", json={"org_ids": ["t-two"]}, headers=admin_headers)
+
+        assert held.status_code == 503, held.text
+        assert app.state.org_registry.get("acme").org_ids == ["t-acme"]
+        self._drop(client, admin_headers)
 
     def test_a_delete_that_follows_still_takes_it(self, app, client, admin_headers, server):
         server.down = True
@@ -446,6 +539,7 @@ def test_junk_beside_the_marks_does_not_stop_a_delete_finishing(app, client, adm
 def test_an_update_over_a_damaged_key_file_is_503_naming_it(app, client, admin_headers, server):
     server.down = True
     assert client.delete(f"{ORGS}/acme", headers=admin_headers).status_code == 204
+    app.state.saved_objects_reconcile.close(5)  # its retry would race the update
     server.down = False
     (app.state.api_key_store._keys_dir / "zero.yaml").write_bytes(b"")
 
@@ -460,10 +554,12 @@ def test_an_update_over_a_damaged_key_file_is_503_naming_it(app, client, admin_h
 
 def test_no_create_clears_on_the_event_loop(app, client, admin_headers, server, monkeypatch):
     """Each clears in a thread, so a ClickHouse that is slow to fail holds up nothing else."""
+    cleared: list[str] = []
     on_loop: list[str] = []
     real = SavedObjects.__call__
 
     def clear(self, scope: str, scope_id: str) -> None:
+        cleared.append(scope_id)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -496,7 +592,44 @@ def test_no_create_clears_on_the_event_loop(app, client, admin_headers, server, 
     ]
 
     assert [resp.status_code for resp in made] == [201, 201, 201], [r.text for r in made]
+    assert {"ops", "crew", "carol"} <= set(cleared)
     assert on_loop == []
+
+
+@pytest.mark.parametrize(
+    ("url", "deleted", "body"),
+    [
+        (
+            "/api/v1/scim/v2/Users",
+            f"{ACCOUNTS}/carol",
+            {
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+                "userName": "carol",
+            },
+        ),
+        (
+            "/api/v1/scim/v2/Groups",
+            f"{GROUPS}/crew",
+            {
+                "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+                "displayName": "crew",
+            },
+        ),
+    ],
+)
+def test_a_scim_create_of_a_name_still_being_cleared_answers_a_scim_error(
+    app, client, admin_headers, server, url: str, deleted: str, body: dict
+) -> None:
+    crew = {"name": "crew", "roles": []}
+    assert client.post(GROUPS, json=crew, headers=admin_headers).status_code == 201
+    assert _account(client, admin_headers, "carol").status_code == 201
+    server.down = True
+    assert client.delete(deleted, headers=admin_headers).status_code < 300
+
+    made = client.post(url, json=body, headers=admin_headers)
+
+    assert made.status_code == 503, made.text
+    assert made.json()["schemas"] == ["urn:ietf:params:scim:api:messages:2.0:Error"]
 
 
 @pytest.mark.parametrize(("what", "another"), [("acme", 503), ("carol", 201)])
@@ -552,7 +685,18 @@ def test_no_org_takes_a_new_tenant_id_while_a_mark_cannot_be_read(
     assert widen().status_code == 200
 
 
-@pytest.mark.parametrize("damage", ["\nenabled: [", "\nenabled: sometimes"])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "\nenabled: [",
+        "\nenabled: sometimes",
+        pytest.param(
+            None,
+            id="mode-0",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file"),
+        ),
+    ],
+)
 def test_an_account_whose_file_does_not_load_can_be_deleted(
     damage, app, client, admin_headers, server
 ):
@@ -562,7 +706,10 @@ def test_an_account_whose_file_does_not_load_can_be_deleted(
     store.update("corp-sub-9", linked_to="carol", external=True)
     path = store._dir / "carol.yaml"
     text = path.read_text(encoding="utf-8").replace("enabled: true", "enabled_was: true")
-    path.write_text(text + damage, encoding="utf-8")
+    if damage is None:
+        path.chmod(0o000)
+    else:
+        path.write_text(text + damage, encoding="utf-8")
     _save(server, [("user", "carol")])
 
     resp = client.delete(f"{ACCOUNTS}/carol", headers=admin_headers)
@@ -591,3 +738,106 @@ def test_only_a_caller_reaching_every_org_deletes_a_damaged_account(
 
     assert resp.status_code == 404, resp.text
     assert (store._dir / "carol.yaml").exists()
+
+
+@pytest.mark.usefixtures("orgs")
+def _replace_org(state, name: str, org_ids: list[str]) -> None:
+    """Delete acme and make org *name* holding *org_ids*."""
+    state.org_registry.delete("acme")
+    state.org_registry.create(name, org_ids)
+
+
+@pytest.mark.usefixtures("orgs")
+@pytest.mark.parametrize(
+    ("scope", "scope_id", "meanwhile"),
+    [
+        ("org", "acme", lambda state: state.org_registry.delete("acme")),
+        ("group", "beta-admins", lambda state: state.group_store.delete("beta-admins")),
+        ("org", "acme", lambda state: _replace_org(state, "acme", ["t-acme"])),
+        ("org", "t-acme", lambda state: _replace_org(state, "gamma", ["t-acme"])),
+        ("group", "acme-admins", lambda state: _replace_org(state, "acme", ["t-acme"])),
+    ],
+    ids=["org", "group", "org-remade", "tenant-id-taken", "group-of-an-org-remade"],
+)
+def test_a_write_its_owner_is_deleted_under_leaves_nothing(
+    scope, scope_id, meanwhile, app, client, admin_headers, server, monkeypatch
+):
+    put = RepositoryStore.put
+
+    def put_after_the_delete(store, *args: Any, **kwargs: Any):
+        meanwhile(app.state)
+        return put(store, *args, **kwargs)
+
+    monkeypatch.setattr(RepositoryStore, "put", put_after_the_delete)
+    monkeypatch.setitem(app.dependency_overrides, get_clickhouse_client, lambda: server)
+    url = f"/api/v1/repository/objects/{scope}/{scope_id}/notes/late"
+
+    resp = client.put(url, content=b"{}", headers=admin_headers)
+
+    assert resp.status_code == 404, resp.text
+    assert not RepositoryStore(server).list(scope, scope_id, "notes")
+
+
+@pytest.mark.usefixtures("orgs")
+def test_taking_a_late_write_back_leaves_the_next_holders_own(
+    app, client, admin_headers, server, monkeypatch
+):
+    put = RepositoryStore.put
+
+    def put_then_the_next_holders(store, *args: Any, **kwargs: Any):
+        meta = put(store, *args, **kwargs)
+        _replace_org(app.state, "acme", ["t-acme"])
+        put(store, "org", "acme", "notes", "late", b"theirs", "text/plain", "them")
+        return meta
+
+    monkeypatch.setattr(RepositoryStore, "put", put_then_the_next_holders)
+    monkeypatch.setitem(app.dependency_overrides, get_clickhouse_client, lambda: server)
+
+    resp = client.put(
+        "/api/v1/repository/objects/org/acme/notes/late", content=b"mine", headers=admin_headers
+    )
+
+    assert resp.status_code == 404, resp.text
+    stored = RepositoryStore(server).get("org", "acme", "notes", "late")
+    assert stored is not None
+    assert stored["value"] == b"theirs"
+
+
+@pytest.mark.usefixtures("orgs")
+def test_a_write_to_an_org_being_deleted_keeps_what_it_holds(
+    app, client, admin_headers, server, monkeypatch
+):
+    monkeypatch.setitem(app.dependency_overrides, get_clickhouse_client, lambda: server)
+    url = "/api/v1/repository/objects/org/acme/notes/kept"
+    assert client.put(url, content=b"v1", headers=admin_headers).status_code == 200
+
+    with app.state.org_registry.deleting("acme"):
+        resp = client.put(url, content=b"v2", headers=admin_headers)
+
+    assert resp.status_code == 404, resp.text
+    stored = RepositoryStore(server).get("org", "acme", "notes", "kept")
+    assert stored is not None
+    assert stored["value"] == b"v1"
+
+
+@pytest.mark.usefixtures("orgs")
+def test_a_write_under_a_delete_that_is_refused_is_kept(
+    app, client, admin_headers, server, monkeypatch
+):
+    put = RepositoryStore.put
+    url = "/api/v1/repository/objects/org/acme/notes/kept"
+    monkeypatch.setitem(app.dependency_overrides, get_clickhouse_client, lambda: server)
+
+    with contextlib.ExitStack() as delete:
+
+        def put_as_a_delete_starts(store, *args: Any, **kwargs: Any):
+            delete.enter_context(app.state.org_registry.deleting("acme"))
+            return put(store, *args, **kwargs)
+
+        monkeypatch.setattr(RepositoryStore, "put", put_as_a_delete_starts)
+        resp = client.put(url, content=b"v2", headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    stored = RepositoryStore(server).get("org", "acme", "notes", "kept")
+    assert stored is not None
+    assert stored["value"] == b"v2"

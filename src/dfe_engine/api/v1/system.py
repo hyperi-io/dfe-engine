@@ -806,16 +806,24 @@ def put_organisation(
     first tenant id on every record that names no org.
     """
     store = _home_store(request)
-    preconditions.check(_home_etag(_replaceable_home(request, store)))
-    org = request.app.state.org_registry.get(body.name)
-    if (org is None) or (not (org.enabled)):
-        raise ProblemError(422, f"No enabled org {body.name!r} is registered", code="unknown_org")
+
+    def attempt() -> None:
+        with holding_tenancy():
+            revision = store.revision()
+            preconditions.check(_home_etag(_replaceable_home(request, store)))
+            org = request.app.state.org_registry.get(body.name)
+            if (org is None) or (not (org.enabled)):
+                raise ProblemError(
+                    422, f"No enabled org {body.name!r} is registered", code="unknown_org"
+                )
+            get_source_registry().refuse_home_change(body.name)
+            if not dry_run:
+                store.set(actor=user.user_id, name=body.name, base_revision=revision)
+
+    store.retry_on_conflict(attempt)
     response.headers["ETag"] = etag_of({"name": body.name})
-    with holding_tenancy():
-        get_source_registry().refuse_home_change(body.name)
-        if dry_run:
-            return _your_organisation(name=body.name, request=request)
-        store.set(actor=user.user_id, name=body.name)
+    if dry_run:
+        return _your_organisation(name=body.name, request=request)
     audit_org_change(admin_id=user.user_id, change="home", org_name=body.name)
     logger.info("your organisation set via API", actor=user.user_id, org=body.name)
     # The apps stamp your org's tenant id on a record naming no org, so they recompile now.

@@ -9,8 +9,6 @@
 and a queued run reports 503 only where trying again can help, 500 for anything else.
 """
 
-from __future__ import annotations
-
 import time
 from types import SimpleNamespace
 
@@ -183,7 +181,7 @@ class _CoordinationClient:
 
     def __init__(self, hunt_id: str, disabled_at: int | None, reason: str = "") -> None:
         self._row = [hunt_id, 0, 0, 3, 1, 0, 0, 0, disabled_at, reason, ""]
-        self.inserts: list[tuple] = []
+        self.commands: list[dict] = []
 
     def query(self, sql: str, parameters: dict | None = None):
         if sql.startswith("SELECT h.hunt_id"):
@@ -192,8 +190,8 @@ class _CoordinationClient:
             return type("Result", (), {"result_rows": [["bad", "missed: too heavy"]]})()
         return type("Result", (), {"result_rows": [[3, 1]]})()
 
-    def insert(self, table: str, data: list[list], column_names: list[str], database: str):
-        self.inserts.append((table, data, column_names, database))
+    def command(self, statement: str, parameters: dict):
+        self.commands.append(parameters)
 
 
 @pytest.fixture
@@ -248,29 +246,27 @@ def test_a_hunt_saved_disabled_lists_as_disabled_and_keeps_the_field_in_its_deta
     )
 
 
-def test_enabling_an_auto_disabled_hunt_clears_the_auto_disable(
-    client, admin_headers, created_hunt, coordination
+@pytest.mark.parametrize(
+    "disabled_at", [1700000000, None], ids=["auto-disabled", "no-stop-on-the-table"]
+)
+def test_enabling_a_hunt_writes_the_clear_of_its_auto_disable(
+    client, admin_headers, created_hunt, coordination, disabled_at
 ):
-    ch = coordination(1700000000, "resource_limit:241")
+    ch = coordination(disabled_at, "resource_limit:241" if disabled_at else "")
     resp = client.put(
         f"/api/v1/hunts/{created_hunt}", json=_update_body(enabled=True), headers=admin_headers
     )
     assert resp.status_code == 200
-    assert len(ch.inserts) == 1
-    table, rows, columns, database = ch.inserts[0]
-    assert (table, database) == ("hunt_state", "dfe")
-    assert rows[0][:5] == [f"{created_hunt}#stopped", 0, 0, None, ""]
-    assert columns[-1] == "updated"
+    assert ch.commands == [{"hunt_id": f"{created_hunt}#stopped"}]
 
 
 @pytest.mark.parametrize(
     ("changes", "disabled_at"),
     [
         ({"enabled": False}, 1700000000),
-        ({"enabled": True}, None),
         ({"cron": "*/7 * * * *"}, 1700000000),
     ],
-    ids=["saved-disabled", "never-auto-disabled", "an-edit-that-omits-enabled"],
+    ids=["saved-disabled", "an-edit-that-omits-enabled"],
 )
 def test_a_save_that_does_not_re_enable_an_auto_disabled_hunt_writes_no_state(
     client, admin_headers, created_hunt, coordination, changes, disabled_at
@@ -280,7 +276,7 @@ def test_a_save_that_does_not_re_enable_an_auto_disabled_hunt_writes_no_state(
         f"/api/v1/hunts/{created_hunt}", json=_update_body(**changes), headers=admin_headers
     )
     assert resp.status_code == 200
-    assert ch.inserts == []
+    assert ch.commands == []
 
 
 def test_a_clear_clickhouse_did_not_take_is_a_503_not_a_quiet_200(
@@ -291,7 +287,7 @@ def test_a_clear_clickhouse_did_not_take_is_a_503_not_a_quiet_200(
     def _refuse(*args, **kwargs):
         raise ConnectionError("[Errno 111] Connection refused")
 
-    ch.insert = _refuse
+    ch.command = _refuse
     resp = client.put(
         f"/api/v1/hunts/{created_hunt}", json=_update_body(enabled=True), headers=admin_headers
     )
@@ -309,9 +305,9 @@ def test_a_save_routed_to_a_review_branch_lifts_no_stop(created_hunt, coordinati
     routed = WriteOutcome(changed=True, review_required=True, branch="dfe/hunt/x/1")
     settings = DFESettings(env="dev")
     _clear_auto_disable(settings, created_hunt, enabled=True, outcome=routed)
-    assert ch.inserts == []
+    assert ch.commands == []
     _clear_auto_disable(settings, created_hunt, enabled=True, outcome=WriteOutcome(changed=True))
-    assert len(ch.inserts) == 1
+    assert len(ch.commands) == 1
 
 
 def test_an_edit_that_omits_enabled_keeps_a_hunt_disabled(client, admin_headers, created_hunt):

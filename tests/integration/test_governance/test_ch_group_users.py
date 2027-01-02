@@ -354,3 +354,43 @@ class TestOtherIdentitiesAreUntouched:
         assert w.rows_seen_by_org(w.org_b) == 2
         assert w.rows_seen_by_group(scoped) == 3
         assert w.rows_seen_by_group(analyst) == 5
+
+
+class TestAnOrgThatStopsLoading:
+    def test_a_group_claiming_it_by_tenant_id_keeps_its_pinned_user(self, group_world):
+        w = group_world
+        tenant = f"tid{w.uid}"
+        org_a = Org(name=w.org_a, org_ids=[w.org_a, tenant])
+        w.orgs = [org_a, w.orgs[1]]
+        customer = w.group("customer", roles=["org_viewer"])
+        customer = customer.model_copy(update={"org_ids": [tenant]})
+        w.reconcile([customer])
+        user = group_user_name(customer.name)
+        reconciler = ChRbacReconciler(w.client, secrets_store=w.store)
+
+        pins = reconciler.tenant_pins()
+        assert pins[user] == pins[org_user_name(w.org_a)] == f"{w.org_a},{tenant}"
+
+        held: set[str] = set()
+        bindings = derive_group_bindings(
+            [customer],
+            w.orgs[1:],
+            unreadable=frozenset({w.org_a}),
+            broken=[w.org_a],
+            pins=pins,
+            held=held,
+        )
+        result = reconciler.reconcile(
+            tiers=[w.tier],
+            service_roles=[],
+            orgs=w.orgs[1:],
+            bindings=bindings,
+            unreadable_orgs=[w.org_a],
+            held_orgs=[w.org_a],
+            held_groups=held,
+        )
+
+        assert not result.errors, result.errors
+        assert (bindings, held) == ([], {customer.name})
+        assert user in w.users()
+        assert w.rows_seen_by_group(customer) == 3

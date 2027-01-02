@@ -33,7 +33,7 @@ from scalo.logger import logger
 from dfe_engine.clickhouse.attribution import DfeQueryTags
 from dfe_engine.clickhouse.query_log_archive import archive_table
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.hunt_spec import HuntSpec, unread_of
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import (
     ScheduleRow,
@@ -393,7 +393,7 @@ class PhaseSmoother:
             if s.hunt_id not in schedule
             or schedule[s.hunt_id].interval_seconds != s.interval_seconds
         ]
-        orphaned = [hunt_id for hunt_id in schedule if hunt_id not in specs]
+        orphaned = schedule.keys() - specs.keys() - unread_of(specs)
         if not stale and not orphaned:
             return dict(schedule)
         kept = {
@@ -453,11 +453,12 @@ class PhaseSmoother:
         )
         if move is None:
             return None
-        write_offsets(
-            self._ch,
-            self._db,
-            {move.hunt_id: (specs[move.hunt_id].interval_seconds, move.new_offset)},
-        )
+        interval = specs[move.hunt_id].interval_seconds
+        # A publish can remove the hunt while this cycle computes, and the write would restore it.
+        row = read_schedule_rows(self._ch, self._db).get(move.hunt_id)
+        if row is None or row.interval_seconds != interval:
+            return None
+        write_offsets(self._ch, self._db, {move.hunt_id: (interval, move.new_offset)})
         self._metrics.phase_shift(move.hunt_id, move.new_offset)
         logger.info(
             "hunt offset moved",

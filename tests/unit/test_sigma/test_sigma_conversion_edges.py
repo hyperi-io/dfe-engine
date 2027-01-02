@@ -71,7 +71,10 @@ def test_a_thousand_conditions_join_into_one_conjunction():
 
     where = convert_detection_to_where(_rule(dict.fromkeys(names, "v")), _source(*names)).where
 
-    assert where.count(" AND ") == 999
+    assert (where[0], where[-1]) == ("(", ")")
+    assert sorted(where[1:-1].split(" AND ")) == sorted(
+        f"ifNull(lower(`{n}`) = 'v', 0)" for n in names
+    )
 
 
 def test_a_condition_calls_nothing_a_hunt_may_not():

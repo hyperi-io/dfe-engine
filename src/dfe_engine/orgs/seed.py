@@ -27,7 +27,8 @@ from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.orgs.bound_records import finish_claimed_deletes, key_identifiers
 from dfe_engine.orgs.credential_lock import CredentialLockError
-from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_twin, org_role_groups
+from dfe_engine.orgs.registry import UnreadableOrgError
+from dfe_engine.orgs.role_groups import OrgRecordsLeftError, org_group_clash, org_role_groups
 from dfe_engine.orgs.tenant_scope import org_tenant_ids
 
 if TYPE_CHECKING:
@@ -38,12 +39,12 @@ if TYPE_CHECKING:
 SEED_ACTOR = "engine"
 
 
-def _case_clash(*, name: str, registry: OrgRegistry, stores: OrgStores) -> str | None:
-    """A stored org or group that differs from *name*'s only in case, else None."""
+def _name_clash(*, name: str, registry: OrgRegistry, stores: OrgStores) -> str | None:
+    """How a stored org or group keeps *name* from being an org's, else None."""
     for org in registry.list():
         if org.name.lower() == name.lower():
-            return org.name
-    return org_group_twin(group_store=stores.groups, org=name)
+            return f"differs only in case from that of the stored org '{org.name}'"
+    return org_group_clash(group_store=stores.groups, org=name)
 
 
 def _stored_under(*, name: str, registry: OrgRegistry, stores: OrgStores) -> dict[str, int]:
@@ -66,7 +67,7 @@ def _stored_under(*, name: str, registry: OrgRegistry, stores: OrgStores) -> dic
         ),
         "api_keys": sum(k.org == name or not identifiers.isdisjoint(k.groups) for k in keys),
         "providers": sum(provider.org == name for _, provider in providers),
-        "ingest_credentials": sum(c.org == name for c in registry.ingest_credentials.readable()),
+        "ingest_credentials": sum(c.org == name for c in registry.ingest_credentials.list()),
     }
 
 
@@ -126,11 +127,11 @@ def seed_orgs(
                 unreadable=sorted(unreadable),
             )
             continue
-        if (clash := _case_clash(name=seed.name, registry=registry, stores=stores)) is not None:
+        if (clash := _name_clash(name=seed.name, registry=registry, stores=stores)) is not None:
             logger.error(
-                "organisation not seeded: its name differs only in case from a stored one",
+                "organisation not seeded: its name clashes with a stored record",
                 org=seed.name,
-                stored=clash,
+                clash=clash,
             )
             continue
         try:
@@ -157,19 +158,24 @@ def seed_orgs(
         if not _finish_deletes(registry=registry, seed=seed, stores=stores):
             continue
         kept = _stored_under(name=seed.name, registry=registry, stores=stores)
+        try:
+            registry.create(display_name=seed.display_name, name=seed.name, org_ids=seed.org_ids)
+        # Another engine wrote it or one of its ids first or holds the write lock, a delete
+        # is unfinished, or an org file stopped loading.
+        except (
+            CredentialLockError,
+            SavedObjectsLeftError,
+            UnreadableOrgError,
+            ValueError,
+        ) as exc:
+            logger.warning("organisation not seeded", org=seed.name, error=str(exc))
+            continue
         if any(kept.values()):
             logger.warning(
                 "organisation seeded over records stored under its name, which it keeps",
                 org=seed.name,
                 **kept,
             )
-        try:
-            registry.create(display_name=seed.display_name, name=seed.name, org_ids=seed.org_ids)
-        # Another engine wrote it or one of its ids first or holds the write lock, or a
-        # delete mark can't be read.
-        except (CredentialLockError, SavedObjectsLeftError, ValueError) as exc:
-            logger.warning("organisation not seeded", org=seed.name, error=str(exc))
-            continue
         audit_org_change(admin_id=SEED_ACTOR, change="created", org_name=seed.name)
         logger.info(f"Seeded organisation {seed.name!r}")
         created.append(seed.name)

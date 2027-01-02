@@ -208,6 +208,19 @@ class TestSourceDeploymentStore:
 
         assert store.recorded_names() == ["built", "evt"]
 
+    def test_clearing_a_source_removes_its_records_and_no_other(self, tmp_path: Path):
+        roots = [tmp_path / kind for kind in ("builds", "plans", "deploys")]
+        store = SourceDeploymentStore(builds_dir=roots[0], plans_dir=roots[1], deploys_dir=roots[2])
+        for root in roots:
+            root.mkdir(exist_ok=True)
+            for name in ("evt", "kept"):
+                (root / f"{name}.yaml").write_text(f"source: {name}", encoding="utf-8")
+
+        removed = store.delete_source_records("evt")
+
+        assert removed == [root / "evt.yaml" for root in roots]
+        assert [sorted(p.name for p in root.iterdir()) for root in roots] == [["kept.yaml"]] * 3
+
     @pytest.mark.parametrize("name", ["../outside", "nested/outside", "/outside", ""])
     def test_a_name_that_is_not_a_source_label_reads_and_removes_nothing(
         self, tmp_path: Path, name: str

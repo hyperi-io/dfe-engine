@@ -73,6 +73,9 @@ RETRY_INITIAL_SECONDS = 5.0
 # five minutes and a dead one costs one failed run in that time.
 RETRY_MAX_SECONDS = 300.0
 
+# Another engine can write an org while a run here reads the old one, and that write asks nothing of this engine.
+RBAC_PASS_SECONDS = 3600.0
+
 # Past this many doublings every wait is the maximum, and the power stays a small number.
 _MAX_DOUBLINGS = 32
 
@@ -416,8 +419,10 @@ class ReconcileTrigger:
         return True
 
 
-async def request_every(trigger: ReconcileTrigger, seconds: float) -> None:
-    """Ask *trigger* for a run now and every *seconds* after, until cancelled."""
+async def request_every(trigger: ReconcileTrigger, seconds: float, *, now: bool = True) -> None:
+    """Ask *trigger* for a run every *seconds* until cancelled, and for one at once if *now*."""
+    if not now:
+        await asyncio.sleep(seconds)
     while True:
         trigger.request()
         await asyncio.sleep(seconds)

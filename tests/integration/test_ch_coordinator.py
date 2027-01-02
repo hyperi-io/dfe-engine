@@ -21,6 +21,7 @@ import pytest
 
 from dfe_engine.hunts.ch_coordinator import ChCoordinator, Lease
 from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.run_status import clear_auto_disable
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.schema.require import SchemaNotAppliedError
 
@@ -49,6 +50,30 @@ def test_claim_is_exclusive_between_workers(ch_client, dfe_db):
     assert w2.try_claim("h", fire=1000, now=105) is False
     # a re-claim by the SAME owner is idempotently true (still ours)
     assert w1.try_claim("h", fire=1000, now=106) is True
+
+
+def test_a_stops_newest_clear_is_timed_by_clickhouse(ch_client, dfe_db):
+    coord = _coord(ch_client, dfe_db, "w1")
+    coord.ensure_schema()
+
+    def server_now() -> int:
+        rows = ch_client.query("SELECT toUnixTimestamp(now())").result_rows
+        return int(rows[0][0])
+
+    coord.record_auto_disable("h", "resource_limit:158", 5000)
+    assert coord.stop_cleared_at("h") is None
+    clear_auto_disable(ch_client, dfe_db, "h")
+    first = coord.stop_cleared_at("h")
+    # The time is in whole seconds.
+    time.sleep(1.1)
+    coord.record_auto_disable("h", "resource_limit:158", 5001)
+    before = server_now()
+    clear_auto_disable(ch_client, dfe_db, "h")
+
+    assert first is not None
+    assert first < before <= coord.stop_cleared_at("h") <= server_now()
+    assert coord.auto_disabled_hunts() == {}
+    assert coord.stop_cleared_at("never") is None
 
 
 def test_ensure_schema_refuses_a_run_table_without_its_alert_columns(ch_client, dfe_db):
@@ -160,6 +185,17 @@ def test_record_overrun_flags_too_aggressive(ch_client, dfe_db):
     assert state is not None
     assert state.too_aggressive is True
     assert state.overrun_count == 2
+
+
+def test_a_record_error_too_long_to_keep_says_it_was_cut(ch_client, dfe_db):
+    coord = _coord(ch_client, dfe_db, "w1")
+    coord.ensure_schema()
+
+    coord.record_run("h", 600, 0, error="x" * 5000)
+
+    [[error]] = ch_client.query(f"SELECT error FROM `{dfe_db}`.hunt_run FINAL").result_rows
+    assert len(error) == 2000
+    assert error.endswith("x ... (cut short)")
 
 
 def test_requires_explicit_database():

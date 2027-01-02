@@ -334,5 +334,7 @@ def test_a_source_opens_only_for_a_caller_holding_the_org_of_every_version(
 
     assert statuses == dict.fromkeys(TWO_ORG_READS, 200 if opens else 403)
     # A caller of one org is refused the gitops class outright.
+    assert listed[0].status_code == 200, listed[0].text
+    assert listed[1].status_code in (200, 403), listed[1].text
     shown = [resp.status_code == 200 and "acme-fetch" in resp.text for resp in listed]
     assert shown == [opens, opens], [r.text for r in listed]

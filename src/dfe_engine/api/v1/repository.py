@@ -51,6 +51,7 @@ from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext, Scope
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.names import VALID_NAME
+from dfe_engine.orgs.tenant_scope import org_tenant_ids
 from dfe_engine.repository.store import ConflictError, RepositoryStore, json_merge_patch
 from dfe_engine.schema.require import SchemaNotAppliedError
 
@@ -210,6 +211,38 @@ def _require_write(request: Request, user: AuthContext, scope: str, scope_id: st
         return stored_id
     check_action(request, user, scopes_dict["repository_write"], scope=mapped)
     return stored_id
+
+
+def _owners(
+    request: Request, scope: str, scope_id: str, *, refuse_deleting: bool = False
+) -> frozenset[tuple[str, str]] | None:
+    """The group and orgs holding an org or group layer.
+
+    An org goes with when it was made, which tells it from a later holder of its name.
+    None where *refuse_deleting* and one of those orgs is being deleted.
+    """
+    registry = request.app.state.org_registry
+    held: set[tuple[str, str]] = set()
+    if scope == "org":
+        orgs = [o for o in registry.list() if scope_id in (o.name, *org_tenant_ids(o))]
+    elif scope == "group" and request.app.state.group_store.holds(scope_id):
+        held.add((scope_id, ""))
+        group = request.app.state.group_store.get(scope_id)
+        orgs = [o for o in registry.list() if group is not None and o.name == group.scope_org]
+    else:
+        orgs = []
+    if refuse_deleting and any(registry.being_deleted(org.name) for org in orgs):
+        return None
+    return frozenset(held | {(org.name, org.created_at) for org in orgs})
+
+
+def _take_back(
+    store: RepositoryStore, scope: str, scope_id: str, namespace: str, key: str, etag: str
+) -> None:
+    """Delete the object a write stored, unless a later write has replaced it."""
+    stored = store.get(scope, scope_id, namespace, key)
+    if stored is not None and stored["etag"] == etag:
+        store.delete(scope, scope_id, namespace, key)
 
 
 def _decode_json(record: dict[str, Any]) -> dict[str, Any] | None:
@@ -409,7 +442,13 @@ async def put_object(
 ):
     """Store raw bytes (body) under a scope-aligned key."""
     _validate_names(namespace, key)
+    # Looked for ahead of the body read, which a delete of the owner can outrun.
+    owners = await run_blocking(
+        functools.partial(_owners, request, scope, scope_id, refuse_deleting=True)
+    )
     stored_id = _require_write(request, user, scope, scope_id)
+    if owners is None:
+        raise _not_found()
 
     body = await request.body()
     content_type = request.headers.get("Content-Type") or "application/octet-stream"
@@ -431,6 +470,12 @@ async def put_object(
         )
     except ConflictError as exc:
         return _precondition_failed(exc.current_etag)
+    if await run_blocking(functools.partial(_owners, request, scope, scope_id)) != owners:
+        # A delete clears a layer only after its owner's record, so an unchanged owner keeps the write.
+        await run_blocking(
+            functools.partial(_take_back, store, scope, stored_id, namespace, key, meta["etag"])
+        )
+        raise _not_found()
     audit_resource_change(
         user.user_id, "repository_object", f"{scope}/{scope_id}/{namespace}/{key}", "updated"
     )

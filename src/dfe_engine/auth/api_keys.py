@@ -32,16 +32,18 @@ the YAML for cross-file lookup during verify()/revoke().
 import builtins
 import hashlib
 import hmac
+import os
 import secrets
-import threading
 from collections.abc import Collection, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import ClassVar
 
 from pydantic import BaseModel, Field
 
 from dfe_engine.auth.store_names import store_key
 from dfe_engine.names import VALID_NAME
+from dfe_engine.orgs.credential_lock import CredentialLock
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
 
 _KEY_KIND = "ak"
@@ -165,12 +167,16 @@ class APIKeyStore:
     The directory is created at init time if it does not exist.
     """
 
-    # One for the process, so no write puts back a key another call has just revoked.
-    _lock = threading.Lock()
+    # One per folder for the process, and its file lock holds other engines off too.
+    _locks: ClassVar[dict[Path, CredentialLock]] = {}
 
     def __init__(self, keys_dir: Path) -> None:
         self._keys_dir = Path(keys_dir)
         self._keys_dir.mkdir(parents=True, exist_ok=True)
+        folder = self._keys_dir.resolve()
+        self._lock = self._locks.setdefault(
+            folder, CredentialLock(folder / ".lock", guards="the API keys")
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -211,25 +217,29 @@ class APIKeyStore:
             if parsed_expiry <= datetime.now(UTC):
                 raise ValueError(f"Invalid expires_at: {expires_at!r} is in the past")
             expiry = parsed_expiry.isoformat()
-        key_file = self._keys_dir / f"{name}.yaml"
-        if key_file.exists():
-            raise ValueError(f"API key '{name}' already exists")
+        with self._lock:
+            key_file = self._keys_dir / f"{name}.yaml"
+            if key_file.exists():
+                raise ValueError(f"API key '{name}' already exists")
 
-        short_token, full_key, key_hash = mint_token(_KEY_KIND)
+            short_token, full_key, key_hash = mint_token(_KEY_KIND)
+            # A key is revoked by its short token, so no two share one.
+            while self._find_by_short_token(short_token) is not None:
+                short_token, full_key, key_hash = mint_token(_KEY_KIND)
 
-        key_meta = APIKey(
-            name=name,
-            short_token=short_token,
-            key_hash=key_hash,
-            enabled=True,
-            groups=groups or [],
-            org=org,
-            description=description,
-            created_at=datetime.now(UTC).isoformat(),
-            expires_at=expiry,
-        )
+            key_meta = APIKey(
+                name=name,
+                short_token=short_token,
+                key_hash=key_hash,
+                enabled=True,
+                groups=groups or [],
+                org=org,
+                description=description,
+                created_at=datetime.now(UTC).isoformat(),
+                expires_at=expiry,
+            )
 
-        self._write(key_meta)
+            self._write(key_meta)
         return key_meta, full_key
 
     def remove_groups(
@@ -384,7 +394,15 @@ class APIKeyStore:
 
     def _scan(self) -> Iterator[tuple[Path, APIKey | None]]:
         """Each key file with its key, or None where the file does not load."""
-        for path in sorted(self._keys_dir.glob("*.yaml")):
+        # Not glob, which reads a folder that can't be listed as empty.
+        try:
+            names = os.listdir(self._keys_dir)
+        except FileNotFoundError:
+            names = []
+        for name in sorted(names):
+            if not name.endswith(".yaml"):
+                continue
+            path = self._keys_dir / name
             try:
                 key_meta = self._load_key(path)
             except FileNotFoundError:

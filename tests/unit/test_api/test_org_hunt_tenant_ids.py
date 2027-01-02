@@ -19,6 +19,7 @@ import time
 import pytest
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import orgs as orgs_module
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.log import read_log
@@ -448,3 +449,27 @@ class TestATenantIdAHuntStillReadsForAnotherOrg:
         )
 
         assert resp.status_code == 201, resp.text
+
+
+@pytest.mark.parametrize(
+    ("method", "body", "step"),
+    [
+        ("PUT", {"display_name": "Acme"}, "_write_org"),
+        ("DELETE", None, "delete_org_accounts"),
+    ],
+    ids=["update", "delete"],
+)
+def test_an_org_deleted_by_another_engine_mid_request_is_not_found(
+    client, admin_headers, app, orgs, monkeypatch, method, body, step
+):
+    real = getattr(orgs_module, step)
+
+    def deleted_first(*args, **kwargs):
+        app.state.org_registry.delete("acme")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(orgs_module, step, deleted_first)
+
+    resp = client.request(method, f"{ORGS}/acme", json=body, headers=admin_headers)
+
+    assert (resp.status_code, resp.json()["code"]) == (404, "not_found"), resp.text

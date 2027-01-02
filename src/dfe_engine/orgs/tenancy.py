@@ -18,7 +18,7 @@ All of it is compiled from a :class:`Tenancy` read once per compile, so the apps
 never disagree about which org a tenant id is.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -68,13 +68,13 @@ def _deployed_reads_relay() -> bool:
 
 
 def _settled(
-    read: Callable[[], list[IngestCredential]],
-) -> tuple[IngestCredential, ...]:
+    read: Callable[[], tuple[list[IngestCredential], frozenset[str]]],
+) -> tuple[tuple[IngestCredential, ...], frozenset[str]]:
     """The credentials as they stood at one moment, which one pass over their files can miss."""
     seen = read()
     while (now := read()) != seen:
         seen = now
-    return tuple(seen)
+    return tuple(seen[0]), seen[1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +90,8 @@ class Tenancy:
         list_error: Why the closed list could not be read, so every listener is in
             ``token_listeners``.
         relays_read: Whether the deployed dfe-receiver takes a ``relay`` block.
+        unreadable_credentials: The ids of the credential files that do not load, none
+            of which is in ``credentials``.
     """
 
     orgs: tuple[Org, ...] = ()
@@ -99,6 +101,7 @@ class Tenancy:
     unreadable: frozenset[str] = frozenset()
     list_error: Exception | None = None
     relays_read: bool = True
+    unreadable_credentials: frozenset[str] = frozenset()
 
     @classmethod
     def read(cls, registry: OrgRegistry) -> Tenancy:
@@ -127,7 +130,7 @@ class Tenancy:
             closed = frozenset(BEARER_LISTENERS)
             list_error = exc
         orgs, unreadable = registry.snapshot()
-        credentials = _settled(registry.ingest_credentials.list)
+        credentials, unreadable_credentials = _settled(registry.ingest_credentials.scan)
         relays_read = all(c.relay is None for c in credentials) or _deployed_reads_relay()
         return cls(
             orgs=tuple(orgs),
@@ -137,6 +140,7 @@ class Tenancy:
             home=home,
             token_listeners=closed,
             list_error=list_error,
+            unreadable_credentials=unreadable_credentials,
         )
 
     def without_org(self, name: str) -> Tenancy:
@@ -152,12 +156,13 @@ class Tenancy:
         """Whether a relay credential exists and the deployed dfe-receiver reads one."""
         return self.relays_read and any(c.relay is not None for c in self.credentials)
 
-    def relay_blocks(self) -> dict[str, dict[str, Any]]:
+    def relay_blocks(self, unread: Collection[str] = ()) -> dict[str, dict[str, Any]]:
         """Each site's ``relay`` block, for the sites with something left to write.
 
         An org that is disabled or gone leaves ``writes``, and a site with no block leaves
         every other's ``forwards``. dfe-receiver refuses to start on a block with neither,
         or on a forward to a site it does not hold. Empty where it reads no ``relay``.
+        A name in *unread* is taken to be a site with a block.
         """
         if not self.relays_read:
             return {}
@@ -177,6 +182,8 @@ class Tenancy:
                     for tenant in dict.fromkeys(self.tenant_ids(entry.org))
                 )
             blocks[credential.name] = {"writes": writes, "forwards": credential.relay.forwards}
+        for name in unread:
+            blocks[name] = {"writes": [], "forwards": [], "unread": True}
         while True:
             for block in blocks.values():
                 block["forwards"] = [site for site in block["forwards"] if site in blocks]
@@ -305,6 +312,9 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
     One that signs Windows hosts in is left out instead, so the receiver refuses its hosts
     and they keep their events.
 
+    A credential whose file does not load compiles to ``may_hold``, the tenant ids its
+    stored entry may keep, which :func:`held_bindings` resolves.
+
     A relay credential carries ``relay`` in place of ``orgs`` (:meth:`Tenancy.relay_blocks`).
     One with no block is left out, and
     :func:`~dfe_engine.orgs.ingest_tokens.accepted_credentials` leaves its token out with it.
@@ -313,10 +323,14 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
         tenancy: The orgs and credentials to compile.
 
     Returns:
-        ``{"credentials": {<id>: {"orgs": [...], "default_org": ...}}}``, ids sorted.
+        ``{"credentials": {<id>: {"orgs": [...], "default_org": ...}}}``.
     """
-    credentials: dict[str, Any] = {}
-    relays = tenancy.relay_blocks()
+    enabled = [org_tenant_ids(org) for org in tenancy.orgs if org.enabled]
+    may_hold = sorted({UNASSIGNED_ORG_ID}.union(*enabled))
+    credentials: dict[str, Any] = {
+        name: {"may_hold": may_hold} for name in tenancy.unreadable_credentials
+    }
+    relays = tenancy.relay_blocks(unread=tenancy.unreadable_credentials)
     if not tenancy.relays_read:
         logger.warning(
             "relay credentials left out: the deployed dfe-receiver's config contract has no relay key",
@@ -330,10 +344,7 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
         if tenancy.touches_unreadable(credential):
             if credential.wec is not None:
                 continue
-            credentials[credential.name] = {
-                "default_org": UNASSIGNED_ORG_ID,
-                "orgs": [UNASSIGNED_ORG_ID],
-            }
+            credentials[credential.name] = _unassigned_binding()
             continue
         try:
             if not tenancy.org(credential.org).enabled:
@@ -345,4 +356,55 @@ def compile_ingest_bindings(tenancy: Tenancy) -> dict[str, Any]:
                 ingest_id=credential.name,
                 org=str(exc),
             )
-    return {"credentials": credentials}
+    return {"credentials": dict(sorted(credentials.items()))}
+
+
+def held_bindings(compiled: Mapping[str, Any], stored: Any) -> dict[str, Any]:
+    """*compiled*, each ``may_hold`` entry taking the *stored* one, narrowed to those tenant ids.
+
+    A forward to a site left with no ``relay`` block goes. A block with nothing left goes
+    too, and one that was ``may_hold`` is bound to ``unassigned`` in its place.
+    """
+    held = stored if isinstance(stored, dict) else {}
+    bindings = {
+        name: _kept_binding(held.get(name), entry["may_hold"]) if "may_hold" in entry else entry
+        for name, entry in compiled.items()
+    }
+    while True:
+        sites = {
+            name: entry["relay"]
+            for name, entry in bindings.items()
+            if isinstance(entry.get("relay"), dict)
+        }
+        emptied = []
+        for name, relay in sites.items():
+            forwards = [site for site in relay.get("forwards") or [] if site in sites]
+            bindings[name] = {"relay": {**relay, "forwards": forwards}}
+            if not forwards and not relay.get("writes"):
+                emptied.append(name)
+        if not emptied:
+            return bindings
+        for name in emptied:
+            if "may_hold" in compiled[name]:
+                bindings[name] = _unassigned_binding()
+            else:
+                del bindings[name]
+
+
+def _kept_binding(entry: Any, may_hold: Collection[str]) -> dict[str, Any]:
+    """The stored *entry* with only the tenant ids in *may_hold*, else ``unassigned``."""
+    if not isinstance(entry, dict):
+        return _unassigned_binding()
+    if isinstance(relay := entry.get("relay"), dict):
+        writes = [w for w in relay.get("writes") or [] if w.get("org") in may_hold]
+        return {**entry, "relay": {**relay, "writes": writes}}
+    stored = entry.get("orgs")
+    orgs = [org for org in stored if org in may_hold] if isinstance(stored, list) else []
+    if not orgs:
+        return _unassigned_binding()
+    default = entry.get("default_org")
+    return {**entry, "orgs": orgs, "default_org": default if default in orgs else orgs[0]}
+
+
+def _unassigned_binding() -> dict[str, Any]:
+    return {"default_org": UNASSIGNED_ORG_ID, "orgs": [UNASSIGNED_ORG_ID]}

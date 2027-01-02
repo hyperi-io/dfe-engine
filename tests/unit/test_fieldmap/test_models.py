@@ -172,6 +172,13 @@ def test_a_sigma_step_and_its_product_are_read_in_lower_case():
     assert (values.category, renames.service) == ("network_connection", "auditd")
 
 
+def test_a_sigma_product_named_twice_in_different_case_is_refused():
+    steps = [{"fields": {"a0": "x"}}]
+
+    with pytest.raises(ValidationError, match="'windows' is named twice"):
+        FieldMap.model_validate({"standard": "ours", "sigma": {"windows": steps, "Windows": []}})
+
+
 def test_the_log_source_schema_says_what_the_model_checks():
     schema = LogSource.model_json_schema()
 

@@ -12,6 +12,8 @@ that may land after the runner starts. The runner used to exit on the refused lo
 it has to back off, and connect on its own once the user is made.
 """
 
+import os
+import socket
 import uuid
 
 import clickhouse_connect
@@ -89,6 +91,8 @@ def test_a_refused_login_or_role_backs_off_and_connects_once_both_exist(ch_param
         try:
             assert client.query("SELECT currentUser()").result_rows == [(user,)]
             assert coord.active_count(0) == 0
+            # A lease is per process, and two runners can share a host.
+            assert coord.worker_id == f"{socket.gethostname()}:{os.getpid()}"
         finally:
             client.close()
     finally:

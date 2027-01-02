@@ -24,6 +24,7 @@ import pytest
 from dfe_engine.clickhouse.query_log_archive import ARCHIVE_ID
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import (
     learned_offsets,
     phase_offset,
@@ -74,7 +75,7 @@ def _settings(**overrides) -> HuntSmoothingSettings:
     return HuntSmoothingSettings(**base)
 
 
-def _smoother(ch, db, *, holder: str, **overrides) -> PhaseSmoother:
+def _smoother(ch, db, *, holder: str, metrics=None, **overrides) -> PhaseSmoother:
     return PhaseSmoother(
         ch,
         db,
@@ -82,6 +83,7 @@ def _smoother(ch, db, *, holder: str, **overrides) -> PhaseSmoother:
         settings=_settings(**overrides),
         fraction=0.8,
         holder=holder,
+        metrics=metrics,
     )
 
 
@@ -178,10 +180,8 @@ def test_real_fires_leave_archive_rows_the_cost_model_groups_per_fire(ch_client,
     assert wait >= 0.0
 
 
-def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
-    ch_client, smoothing_db
-):
-    db = smoothing_db
+def _colliding_hunts(ch_client, db) -> tuple[dict[str, HuntSpec], str, str, str]:
+    """Two costed hunts on one learned offset, and a third with no cost."""
     tag = uuid.uuid4().hex[:6]
     a, b, quiet = f"col_a_{tag}", f"col_b_{tag}", f"col_quiet_{tag}"
     specs = _specs(a, b, quiet)
@@ -201,6 +201,14 @@ def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
         coord.set_watermark(hunt, 0)
         worker.run(spec, scheduled_start=600)
     ch_client.command("SYSTEM FLUSH LOGS")
+    return specs, a, b, quiet
+
+
+def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
+    ch_client, smoothing_db
+):
+    db = smoothing_db
+    specs, a, b, quiet = _colliding_hunts(ch_client, db)
 
     before = read_schedule_rows(ch_client, db)
     move = _smoother(ch_client, db, holder="one").cycle(1_800_000_000, specs)
@@ -216,6 +224,20 @@ def test_a_cycle_moves_one_colliding_hunt_and_leaves_a_hunt_with_no_cost_alone(
     assert after[other].phase_offset == 60
     assert after[quiet] == before[quiet]
     assert after[other].updated == before[other].updated
+
+
+def test_a_move_for_a_hunt_removed_during_the_cycle_is_not_written(ch_client, smoothing_db):
+    db = smoothing_db
+    specs, _a, _b, quiet = _colliding_hunts(ch_client, db)
+
+    class _RemovedMidCycle(HuntRunnerMetrics):
+        def smoothing_cycle(self, *, flatness: float, objective: float) -> None:
+            publish_schedule(ch_client, db, {quiet: specs[quiet]})
+
+    smoother = _smoother(ch_client, db, holder="one", metrics=_RemovedMidCycle())
+
+    assert smoother.cycle(1_800_000_000, specs) is None
+    assert set(read_schedule(ch_client, db)) == {quiet}
 
 
 def test_load_flatness_covers_the_costed_hunts_and_is_worse_when_they_collide(

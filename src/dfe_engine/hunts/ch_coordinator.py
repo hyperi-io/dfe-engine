@@ -85,7 +85,12 @@ from dfe_engine.clickhouse.lease import (
 from dfe_engine.clickhouse.quoting import quote_identifier
 from dfe_engine.hunts.rule_batches import HuntFaultError
 from dfe_engine.hunts.run_alert import AlertStatus, RunAlert
-from dfe_engine.hunts.schedule import due_count, read_schedule
+from dfe_engine.hunts.schedule import (
+    STOP_MARK,
+    due_count,
+    pending_runs_sql,
+    read_schedule,
+)
 from dfe_engine.schema.require import require_columns, require_objects
 
 _QUORUM_WAITS = (0.25, 0.5, 1.0, 2.0)
@@ -175,6 +180,15 @@ _RUN_COLUMNS = [
 # What became of the fire's alert, declared on hunt_run 1.2.0.
 _ALERT_COLUMNS = ["alert_status", "alert_tries", "alert_error", "alert_owed"]
 _ERROR_LIMIT = 2000
+_CUT_SHORT = " ... (cut short)"
+
+
+def _bounded(error: str) -> str:
+    """*error* within what a run row keeps, saying so where some of it is dropped."""
+    if len(error) <= _ERROR_LIMIT:
+        return error
+    return error[: _ERROR_LIMIT - len(_CUT_SHORT)] + _CUT_SHORT
+
 
 # The alert a fire's row has, whatever became of it, read out of the row a new one replaces.
 _KEPT_ALERT = ", ".join(f"any({column})" for column in _ALERT_COLUMNS)
@@ -182,30 +196,6 @@ _KEPT_ALERT = ", ".join(f"any({column})" for column in _ALERT_COLUMNS)
 # On ClickHouse's clock, as the KEDA query is, so no runner's clock disagrees with it.
 _DUE = "JSONExtractInt(alert_owed, 'next_try') <= toInt64(now())"
 
-
-def pending_runs_sql(qdb: str) -> str:
-    """Each run-now still to serve, as ``hunt_id, fire``, bound on ``{now:Int64}``.
-
-    A request whose fire the watermark has passed is served, by that fire or a later
-    one, so it is not pending. The runner and the run status read the same rows.
-
-    Args:
-        qdb: The quoted data database.
-    """
-    return (
-        "SELECT r.hunt_id AS hunt_id, r.fire AS fire FROM ("  # noqa: S608 - quoted configured database, values bound
-        "SELECT hunt_id, fire FROM ("
-        "SELECT hunt_id, fire, argMax(status, updated) AS status "
-        f"FROM {qdb}.hunt_run GROUP BY hunt_id, fire) WHERE status = 'requested'"
-        ") r LEFT JOIN (SELECT hunt_id, argMax(watermark, updated) AS wm "
-        f"FROM {qdb}.hunt_watermark GROUP BY hunt_id) w USING (hunt_id) "
-        "WHERE r.fire <= {now:Int64} AND coalesce(w.wm, 0) < r.fire"
-    )
-
-
-# The runner's stop on a hunt is its own hunt_state row, keyed ``<hunt_id>#stopped``, so
-# the counter row's read-then-write never carries it and no overrun can overwrite it.
-STOP_MARK = "#stopped"
 
 # Joins a hunt and one of its rules in a key. Neither name can hold a colon.
 RULE_MARK = "::"
@@ -737,6 +727,16 @@ class ChCoordinator:
         ).result_rows
         return {str(r[0])[: -len(STOP_MARK)]: str(r[1]) for r in rows}
 
+    def stop_cleared_at(self, hunt_id: str) -> int | None:
+        """Epoch seconds of the newest clear of the hunt's stop, None where there is none."""
+        rows = self._ch.query(
+            f"SELECT toUnixTimestamp(max(updated)) FROM {self._qdb}.hunt_state "  # noqa: S608 - quoted configured database, values bound
+            "WHERE hunt_id = {h:String} AND auto_disabled_at IS NULL",
+            parameters={"h": f"{hunt_id}{STOP_MARK}"},
+        ).result_rows
+        # max() over no rows is the epoch, not NULL.
+        return int(rows[0][0]) or None
+
     def _write_state(self, row: HuntStateRow) -> None:
         """Write the hunt's counter row. The stop lives in its own row, so this never carries it."""
         self._ch.insert(
@@ -781,8 +781,7 @@ class ChCoordinator:
         if status not in ("completed", "failed"):
             raise ValueError(f"a finished fire is completed or failed, not {status!r}")
         error = error.strip()
-        if len(error) > _ERROR_LIMIT:
-            error = error[:_ERROR_LIMIT]
+        error = _bounded(error)
         stored = status
         if status == "failed" and run_now:
             stored = "requested"
@@ -943,7 +942,7 @@ class ChCoordinator:
         runs = {str(run): ("completed", "") for (run,) in earlier} | {
             f"{prefix}{rule_id}": (
                 "completed" if rule_id in partly else "failed",
-                f"missed {start} to {end}: {reason}"[:_ERROR_LIMIT],
+                _bounded(f"missed {start} to {end}: {reason}"),
             )
             for rule_id, reason in missed.items()
         }

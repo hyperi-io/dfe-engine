@@ -7,6 +7,8 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """GET/PUT /api/v1/governance/hunt-schedule over a real deploy repo."""
 
+import errno
+
 import pytest
 from dulwich.objects import Commit
 from dulwich.refs import local_branch_name
@@ -14,7 +16,7 @@ from dulwich.repo import Repo
 
 from dfe_engine.api import deps
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
-from dfe_engine.hunts import schedule_publish
+from dfe_engine.hunts import schedule_mode, schedule_publish
 from tests.support.accounts import session_token
 from tests.support.org_groups import seed_org_group
 from tests.unit.test_api.test_auto_merge_api import (
@@ -76,6 +78,8 @@ def test_a_choice_is_one_audited_commit_and_repeating_it_makes_none(
         commit = repo[repo.head()]
         assert isinstance(commit, Commit)
         message = commit.message.decode()
+        # The repo was empty, so one commit has no parent.
+        assert commit.parents == []
     assert message.startswith("rbac(hunts): hunt schedule mode auto_level")
     assert "DFE-Actor: admin" in message
 
@@ -257,8 +261,8 @@ def test_a_review_with_no_forge_is_held_on_a_branch(client, app, admin_headers, 
 @pytest.mark.parametrize("mode", ["simple", "auto_level"])
 @pytest.mark.parametrize(
     "content",
-    ["schedule_mode: [", "- auto_level\n", "schedule_mode: auto-level\n"],
-    ids=["not_yaml", "not_a_mapping", "unknown_mode"],
+    ["schedule_mode: [", "- auto_level\n", "schedule_mode: auto-level\nowner: ops\n"],
+    ids=["not_yaml", "not_a_mapping", "unknown_mode_beside_another_key"],
 )
 def test_a_bad_settings_file_reads_simple_says_so_and_a_put_rewrites_it(
     client, app, admin_headers, tmp_path, content, mode
@@ -273,7 +277,32 @@ def test_a_bad_settings_file_reads_simple_says_so_and_a_put_rewrites_it(
     assert "governance/settings/hunts.yaml" in seen["mode_error"]
     assert put.status_code == 200, put.text
     assert (put.json()["mode"], put.json()["mode_error"]) == (mode, None)
-    assert gc.get("gov_settings", "hunts") == {"schedule_mode": mode}
+    kept = {"owner": "ops"} if "owner" in content else {}
+    assert gc.get("gov_settings", "hunts") == {"schedule_mode": mode, **kept}
+
+
+def test_a_settings_file_that_cant_be_read_says_so_and_a_put_rewrites_it(
+    client, app, admin_headers, tmp_path, monkeypatch
+):
+    gc = _solo(app, tmp_path)
+    gc.repo.publish(
+        {"governance/settings/hunts.yaml": "schedule_mode: auto_level\n"}, "a hand edit"
+    )
+    monkeypatch.setattr(schedule_mode, "_last", schedule_mode.StoredMode())
+
+    def refuse(_text):
+        raise OSError(errno.EIO, "Input/output error")
+
+    # The engine's read alone fails, so the write that repairs the file still lands.
+    monkeypatch.setattr(schedule_mode, "yaml_load_string", refuse)
+
+    seen = client.get(URL, headers=admin_headers).json()
+    put = _choose(client, admin_headers, "simple")
+
+    assert seen["mode"] == "simple"
+    assert seen["mode_error"] == "governance/settings/hunts.yaml can't be read: Input/output error"
+    assert put.status_code == 200, put.text
+    assert gc.get("gov_settings", "hunts") == {"schedule_mode": "simple"}
 
 
 def test_a_change_landing_between_the_read_and_the_write_is_not_written_over(
@@ -431,6 +460,7 @@ def test_a_put_publishes_the_schedule_only_where_the_runner_would_read_it(
     monkeypatch.setattr(schedule_publish, "publish_hunt_schedule", _publish)
     monkeypatch.setattr(deps, "get_interactive_clickhouse_client", lambda _settings: _ClickHouse())
     # The engine's own wiring, which is what gives each publish the stored mode.
+    deps.shutdown_registries()
     deps.bootstrap_registries(app.state.settings, gitcrud=gc, forge=forge)
 
     put = _choose(client, admin_headers, "auto_level")

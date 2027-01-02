@@ -124,6 +124,10 @@ class SchemaDeployResult(BaseModel):
     version: str
     dry_run: bool = Field(description="True = plan only; the DDL was NOT applied")
     applied: bool = Field(description="Whether the DDL was executed against ClickHouse")
+    refused: str | None = Field(
+        default=None,
+        description="Why the last deploy of this version was refused its tenant access rules",
+    )
     review_required: bool = Field(
         default=False,
         description=(

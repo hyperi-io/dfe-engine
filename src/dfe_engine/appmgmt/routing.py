@@ -59,6 +59,7 @@ from dfe_engine.orgs.tenancy import (
     UnknownOrgError,
     compile_ingest_bindings,
     default_tenant_id,
+    held_bindings,
 )
 from dfe_engine.source.alignment import require_one_type
 from dfe_engine.source.models import Source, SourceTransform
@@ -103,6 +104,10 @@ class RoutingNotApplicableError(ValueError):
     The instance names a source that does not exist, or one whose origin is not
     this app's: a fetcher instance for a receiver-based source has nothing to run.
     """
+
+
+class OrgUnreadableError(RoutingNotApplicableError):
+    """The source's org file does not load, so what is rendered for it stands."""
 
 
 class TenancyNotGivenError(TypeError):
@@ -410,8 +415,13 @@ def _fetched_tenant(source: Source, tenancy: Tenancy | None, app: AppDescriptor)
     org = source.fetcher.org if source.fetcher is not None else None
     if org is None:
         return default_tenant_id(tenancy)
+    tenancy = _required(tenancy, app)
+    if org in tenancy.unreadable:
+        raise OrgUnreadableError(
+            f"source {source.source!r} belongs to org {org!r}, whose file does not load"
+        )
     try:
-        return _required(tenancy, app).tenant_id(org)
+        return tenancy.tenant_id(org)
     except UnknownOrgError as exc:
         raise RoutingNotApplicableError(
             f"source {source.source!r} belongs to org {org!r}, which is not registered"
@@ -613,8 +623,18 @@ def status(
 
 
 def _keep_own(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[str, Any]:
-    """*compiled*, with the overlay's own ``routing.dlq`` keys and acknowledgements settings in it."""
+    """*compiled*, with what the overlay keeps of its own in it.
+
+    That is the ``routing.dlq`` keys, the acknowledgements settings, and the entry of
+    each external topic or credential the compile can't state.
+    """
+    if "external_topics" in compiled.get("routing", {}):
+        compiled = {**compiled, "routing": _keep_topics(app, doc, compiled["routing"])}
     kept = dict(compiled)
+    if isinstance(bindings := compiled.get("ingest_bindings"), dict):
+        path = f"{app.routing_paths['ingest_bindings']}.credentials"
+        credentials = held_bindings(bindings["credentials"], get_path(doc, path, default=None))
+        kept["ingest_bindings"] = {**bindings, "credentials": credentials}
     if "routing" in compiled:
         own = get_path(doc, f"{app.routing_paths['routing']}.dlq")
         stated = {k: v for k, v in own.items() if v is not None} if isinstance(own, dict) else {}
@@ -625,6 +645,24 @@ def _keep_own(app: AppDescriptor, doc: dict, compiled: dict[str, Any]) -> dict[s
         own = get_path(doc, app.routing_paths[block])
         if own is not None:
             kept[block] = own
+    return kept
+
+
+def _keep_topics(app: AppDescriptor, doc: dict, routing: dict[str, Any]) -> dict[str, Any]:
+    """*routing*, with the overlay's own entry for each external topic carrying no tenant id."""
+    stored = get_path(doc, f"{app.routing_paths['routing']}.external_topics", default=None)
+    held = {
+        entry.get("source"): entry
+        for entry in (stored if isinstance(stored, list) else [])
+        if isinstance(entry, dict) and isinstance(entry.get("source"), str)
+    }
+    topics = [
+        entry if entry["org_id"] else held.get(entry["source"])
+        for entry in routing["external_topics"]
+    ]
+    kept = {**routing, "external_topics": [entry for entry in topics if entry]}
+    if not kept["external_topics"]:
+        del kept["external_topics"]
     return kept
 
 

@@ -117,6 +117,7 @@ def _group_without(doc: dict[str, Any], org: str) -> dict[str, Any] | None:
 
 # How each kind of object that names orgs loses one, and the dot-paths the engine writes.
 _WITHOUT = {_HUNTS: (_hunt_without, _ENGINE_PATHS), GROUPS: (_group_without, ())}
+KINDS_NAMING_ORGS = frozenset(_WITHOUT)
 
 
 def _objects_without(

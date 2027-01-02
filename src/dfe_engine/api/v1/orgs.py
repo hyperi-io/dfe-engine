@@ -75,6 +75,7 @@ from dfe_engine.auth import Scope
 from dfe_engine.auth.audit import audit_org_change, audit_resource_change
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.delete_marks import MarkNotStoredError
 from dfe_engine.gitcrud.routing import WriteOutcome
 from dfe_engine.orgs.available_ids import OrgIdDiscoveryError
 from dfe_engine.orgs.available_ids import available_org_ids as discover_available_org_ids
@@ -86,6 +87,7 @@ from dfe_engine.orgs.bound_records import (
     key_identifiers,
     revoke_org_keys,
 )
+from dfe_engine.orgs.credential_lock import CredentialLock
 from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
 from dfe_engine.orgs.lifecycle import OrgLifecycleManager
 from dfe_engine.orgs.models import (
@@ -109,7 +111,7 @@ from dfe_engine.orgs.registry import (
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
     check_org_role_groups,
-    org_group_twin,
+    org_group_clash,
 )
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
 from dfe_engine.orgs.token_listeners import ListenersNotStoredError
@@ -125,6 +127,7 @@ _NOT_DELETED = (
 _DELETE_AGAIN = "Send the delete again."
 _NOT_DISABLED = "The org was not disabled, but any hunt naming it was already updated."
 _DISABLE_AGAIN = "Send the request again."
+_NOT_CHANGED = "The org was not changed, but any hunt naming it was already updated."
 
 # Writes take turns with the hunt routes, whose hunts an org write rewrites.
 router = APIRouter(prefix="/orgs", tags=["Organisations"], dependencies=[WRITE_TURN])
@@ -319,7 +322,7 @@ def _create_hunts_first(
 
     Raises:
         ProblemError: 409 ``conflict`` for a name taken, a tenant id another org holds or a
-            group differing from one of the new org's only in case, or 409
+            stored group in the way of one of the new org's two, or 409
             ``tenant_id_held`` for a tenant id a hunt still reads for another org. Also
             409 ``conflict`` while a change to a pack, rule group or choice that names the
             org is in review.
@@ -332,12 +335,8 @@ def _create_hunts_first(
     if other is not None:
         raise _collision(name=body.name, org_ids=body.org_ids, other=other)
     registry.require_explained_ids(body.name, body.org_ids or [])
-    if (twin := org_group_twin(group_store=stores.groups, org=body.name)) is not None:
-        raise ProblemError(
-            409,
-            f"Org name '{body.name}' differs only in case from that of the stored group '{twin}'",
-            code="conflict",
-        )
+    if (clash := org_group_clash(group_store=stores.groups, org=body.name)) is not None:
+        raise ProblemError(409, f"Org name '{body.name}' {clash}", code="conflict")
     identifiers = key_identifiers(group_store=stores.groups, org=body.name)
     if named := damaged_files_naming(identifiers=identifiers, stores=stores, org=body.name):
         told = DamagedRecordFileError(named)
@@ -528,7 +527,15 @@ async def update_org(
                 route="/api/v1/orgs/{name}",
             ) from exc
     org, outcome = await run_blocking(
-        functools.partial(_update_org, registry, hunts, name, body, user.user_id)
+        functools.partial(
+            _update_in_turn,
+            request.app.state.org_update_lock,
+            registry,
+            hunts,
+            name,
+            body,
+            user.user_id,
+        )
     )
     synced = None
     if body.org_ids is not None or body.enabled is not None:
@@ -572,6 +579,20 @@ def _write_org(
                 return read, registry.update(read.name, held=held, read_ids=read.org_ids, **fields)
         except OrgIdsMovedError:
             continue
+
+
+def _update_in_turn(
+    lock: CredentialLock,
+    registry: OrgRegistry,
+    hunts: Any,
+    name: str,
+    body: UpdateOrgRequest,
+    actor: str,
+) -> tuple[Org, WriteOutcome | None]:
+    """Run one engine's org update at a time, so hunts and org record end with the same ids."""
+    # A disable takes no turn: it refuses with 409 where the org moved under it.
+    with nullcontext() if body.enabled is False else lock:
+        return _update_org(registry, hunts, name, body, actor)
 
 
 def _update_org(
@@ -628,13 +649,16 @@ def _update_org(
         restored = functools.partial(_tokens_restored, registry, name)
     with restored():
         outcome = store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
+    unwritten = _NOT_DISABLED if body.enabled is False else _NOT_CHANGED
     try:
         with restored():
             before, org = _write_org(registry, existing, tenant_ids, held, update_fields)
     except OrgChangedError as exc:
-        raise _org_moved(name, told=f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
-    except (SecretsError, RecordNotChangedError) as exc:
-        raise _stopped(exc, f"{_NOT_DISABLED} {_DISABLE_AGAIN}") from exc
+        raise _org_moved(name, told=f"{unwritten} {_DISABLE_AGAIN}") from exc
+    except KeyError as exc:  # another engine deleted it since the read above
+        raise ProblemError(404, f"Org '{name}' not found", code="not_found") from exc
+    except (SecretsError, RecordNotChangedError, MarkNotStoredError) as exc:
+        raise _stopped(exc, f"{unwritten} {_DISABLE_AGAIN}") from exc
     except ListenersNotStoredError as exc:
         raise listeners_problem(
             exc, route="/api/v1/orgs/{name}", told=_NOT_DISABLED, again=_DISABLE_AGAIN
@@ -677,8 +701,8 @@ async def delete_org(
     rather than reading the rows the org left behind. A production+team posture
     routes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.
 
-    An API key, account or sign-in provider file, or a file of the org's admin or viewer
-    group, that does not load answers 503, changing nothing.
+    An API key, account, sign-in provider or pack record file, or a file of the org's
+    admin or viewer group, that does not load answers 503, changing nothing.
 
     Your org cannot be deleted, nor can an org another org's ingest credential binds or
     writes to, one owning a site another org's site forwards to, or one a fetched source
@@ -732,6 +756,8 @@ async def delete_org(
             await lifecycle.delete_org(name, admin_id=user.user_id, held=held)
         except OrgRecordsLeftError as exc:
             left = exc  # The org is gone, so the apps still have to follow.
+        except KeyError as exc:  # another engine deleted it first
+            raise ProblemError(404, f"Org '{name}' not found", code="not_found") from exc
         except OrgBoundError as exc:
             raise _org_bound(exc, name, request, user, told=f"{_NOT_DELETED} ") from exc
         except (SecretsError, RecordNotChangedError) as exc:

@@ -10,6 +10,8 @@ replaced with a modified version of it.
 
   pySigma-backend-elasticsearch -- https://pypi.org/project/pySigma-backend-elasticsearch/ -- LGPL-3.0-only
   The licence text is in pysigma_backend_elasticsearch-<version>.dist-info/licenses/LICENSE.
+  It adds permissions to the GNU General Public License version 3:
+  https://www.gnu.org/licenses/gpl-3.0.txt
 
   pysigma-backend-splunk -- https://pypi.org/project/pysigma-backend-splunk/ -- LGPL-2.1-only
   The licence text is in pysigma_backend_splunk-<version>.dist-info/licenses/LICENSE.

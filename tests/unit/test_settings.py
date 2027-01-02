@@ -1802,3 +1802,8 @@ class TestEverySettingIsRead:
         }
         settings = {name for _, fields in _ENV_FIELDS for name in fields} | set(_ENV_JSON_FIELDS)
         assert settings.isdisjoint(read_by_command)
+
+
+def test_a_credential_lock_timeout_no_lock_can_wait_is_refused() -> None:
+    with pytest.raises(ValueError, match="credential_lock_timeout_seconds"):
+        DFESettings(orgs={"credential_lock_timeout_seconds": 10**12})

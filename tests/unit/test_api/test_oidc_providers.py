@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from dfe_engine.auth.oidc.credential_env import resolve_credential
 from dfe_engine.http_errors import credential_failure_message
+from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.settings import DFESettings
 from tests.support.failing_stores import make_delete_failing_secrets, make_name_held_secrets
 from tests.support.loopback import CountingListener
@@ -671,9 +672,13 @@ class TestDeleteProvider:
             source_provider="gone-idp",
             oidc_id="gone-idp",
         )
+        app.state.group_store.add_member("dfe-viewers", "jit-user")
+        app.state.account_sensitive_attributes.put("jit-user", {"clearance": "high"})
 
         resp = client.delete("/api/v1/auth/oidc-providers/gone-idp", headers=admin_headers)
         assert resp.status_code == 200
+        assert "jit-user" not in app.state.group_store.get("dfe-viewers").members
+        assert app.state.account_sensitive_attributes.get("jit-user") == {}
         rows = resp.json()["disabled_accounts"]
         by_previous = {row["previous_username"]: row for row in rows}
         assert set(by_previous) == {"jit-user", "scim-user"}
@@ -1661,3 +1666,32 @@ class TestProviderFieldRules:
             headers=admin_headers,
         )
         assert resp.status_code == 200, resp.text
+
+
+def test_an_org_file_that_breaks_during_a_create_leaves_no_secret(
+    app, client, admin_headers, monkeypatch
+) -> None:
+    secrets_stored: list[str] = []
+
+    def broken_once_the_secret_is_stored(*_args) -> None:
+        if secrets_stored:
+            raise UnreadableOrgError(["acme"])
+
+    removed: list[str] = []
+    monkeypatch.setattr(
+        "dfe_engine.api.v1.oidc_providers._store_secret",
+        lambda **_: secrets_stored.append("client_secret"),
+    )
+    monkeypatch.setattr(
+        "dfe_engine.api.v1.oidc_providers.refuse_unknown_orgs",
+        broken_once_the_secret_is_stored,
+    )
+    monkeypatch.setattr(
+        "dfe_engine.api.v1.oidc_providers._delete_stored_secrets",
+        lambda _request, provider: removed.append(provider.display_name),
+    )
+
+    made = _create_provider(client, admin_headers, client_secret="s3cret")
+
+    assert made.status_code == 503, made.text
+    assert removed == ["Test Provider"]

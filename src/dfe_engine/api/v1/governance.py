@@ -81,7 +81,7 @@ from dfe_engine.gitcrud.commit_policy import (
     build_message,
     validate_name,
 )
-from dfe_engine.gitcrud.engine import get_path, set_path
+from dfe_engine.gitcrud.engine import UnreadableResourceError, get_path, set_path
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitcrud.routing import (
     ReviewRequiredError,
@@ -112,6 +112,7 @@ from dfe_engine.source.flow import stage_instance_ceiling
 from dfe_engine.source.site_writes import SourceBoundError
 
 router = APIRouter(prefix="/governance", tags=["Governed Ops: Actions"], dependencies=[WRITE_TURN])
+from dfe_engine.yaml_utils import YAMLError
 
 _POLICY_CLASS = "policies"
 
@@ -364,127 +365,135 @@ def invoke_action(
     """
     _check_name(name)
     store = _actions(request)
+    gc = _gitcrud(request)
     settings = request.app.state.settings
     params = body.params if body else None
-    try:
-        action = store.get(name)
-    except ResourceNotFoundError as exc:
-        raise ProblemError(404, str(exc), code="not_found") from exc
 
-    # Per-action RBAC: the action declares the permission needed to run it.
-    check_action(request, user, action.required_action)
-
-    policy = getattr(request.app.state, "policy_store", None)
-    override = has_override(request, user)
-    unreadable = _unreadable(request, user, action)
-
-    def told(cls: str, resource: str, reason: str | Exception) -> str:
-        if f"{cls}/{resource}" in unreadable:
-            return _UNREAD_REFUSAL
-        return _worded(request, user, reason)
-
-    # Validate + build the diff via a dry run first: this surfaces protected-var /
-    # forbidden / policy / param violations BEFORE any review-vs-direct routing,
-    # so a bad invoke never opens a PR (and 4xx keeps precedence over 409).
-    with _invoke_refusals():
-        preview = store.invoke(
-            name,
-            user.user_id,
-            params=params,
-            policy=policy,
-            dry_run=True,
-            override=override,
-            told=told,
-        )
-
-    # The infra overlay's guards judge what the action leaves, as on a direct write there.
-    for change in action.changes:
-        document = preview.documents.get((change.cls, change.name))
-        # An unset on a file that isn't there leaves no document.
-        if document is None:
-            continue
+    def attempt() -> InvokeResponse:
+        # Every check and the write are held to one head, so a commit between them reads again.
+        base = gc.head_revision()
         try:
-            guard_action_change(request, change.cls, change.name, change.path, document)
-        except ProblemError as exc:
-            target = f"{change.cls}/{change.name}"
-            if target not in unreadable or exc.problem.code != SCALE_DOWN_REFUSAL:
-                raise
-            raise ProblemError(
-                403, f"{target}:{change.path}: {_UNREAD_REFUSAL}", code="action_forbidden"
-            ) from exc
+            action = store.get(name)
+        except ResourceNotFoundError as exc:
+            raise ProblemError(404, str(exc), code="not_found") from exc
 
-    for (cls, resource), document in preview.documents.items():
-        refusal = _target_refusal(request, cls, resource, document)
-        if refusal is None:
-            continue
-        target = f"{cls}/{resource}"
-        if target in unreadable:
-            raise ProblemError(403, f"{target}: {_UNREAD_REFUSAL}", code="action_forbidden")
-        raise ProblemError(422, f"{target}: {refusal}", code=ErrorCode.INVALID_TARGET)
+        # Per-action RBAC: the action declares the permission needed to run it.
+        check_action(request, user, action.required_action)
 
-    masked = store.masked_params(action)
-    diff = _shown_diff(request, user, preview.diff, unreadable)
-    if dry_run:
-        return InvokeResponse(
-            dry_run=True, changed=False, commit_sha=None, diff=diff, not_shown=unreadable
-        )
+        policy = getattr(request.app.state, "policy_store", None)
+        override = has_override(request, user)
+        unreadable = _unreadable(request, user, action)
 
-    for (cls, resource), document in preview.documents.items():
-        if cls == HUNT_CLASS:
-            service_from_settings(settings).fence_targets(
-                _new_hunt_targets(request, resource, document)
-            )
+        def told(cls: str, resource: str, reason: str | Exception) -> str:
+            if f"{cls}/{resource}" in unreadable:
+                return _UNREAD_REFUSAL
+            return _worded(request, user, reason)
 
-    def _write(branch: str):
-        # The write walks the action again, over whatever landed since the dry run.
+        # Validate + build the diff via a dry run first: this surfaces protected-var /
+        # forbidden / policy / param violations BEFORE any review-vs-direct routing,
+        # so a bad invoke never opens a PR (and 4xx keeps precedence over 409).
         with _invoke_refusals():
-            return store.invoke(
+            preview = store.invoke(
                 name,
                 user.user_id,
                 params=params,
                 policy=policy,
-                dry_run=False,
+                dry_run=True,
                 override=override,
-                branch=branch,
                 told=told,
             )
 
-    try:
-        outcome = route_write(
-            gc=_gitcrud(request),
-            forge=_forge(request),
-            environment=settings.env,
-            mode=settings.gitops.mode,
-            rbac_class="governance",
-            resource=f"action/{name}",
-            actor=user.user_id,
-            title=f"action({name}): invoke",
-            body=f"Invoke action '{name}' by {user.user_id}. Opened for review "
-            "because production+team may not commit straight to main.",
-            write=_write,
+        # The infra overlay's guards judge what the action leaves, as on a direct write there.
+        for change in action.changes:
+            document = preview.documents.get((change.cls, change.name))
+            # An unset on a file that isn't there leaves no document.
+            if document is None:
+                continue
+            try:
+                guard_action_change(request, change.cls, change.name, change.path, document)
+            except ProblemError as exc:
+                target = f"{change.cls}/{change.name}"
+                if target not in unreadable or exc.problem.code != SCALE_DOWN_REFUSAL:
+                    raise
+                raise ProblemError(
+                    403, f"{target}:{change.path}: {_UNREAD_REFUSAL}", code="action_forbidden"
+                ) from exc
+
+        for (cls, resource), document in preview.documents.items():
+            refusal = _target_refusal(request, cls, resource, document)
+            if refusal is None:
+                continue
+            target = f"{cls}/{resource}"
+            if target in unreadable:
+                raise ProblemError(403, f"{target}: {_UNREAD_REFUSAL}", code="action_forbidden")
+            raise ProblemError(422, f"{target}: {refusal}", code=ErrorCode.INVALID_TARGET)
+
+        masked = store.masked_params(action)
+        diff = _shown_diff(request, user, preview.diff, unreadable)
+        if dry_run:
+            return InvokeResponse(
+                dry_run=True, changed=False, commit_sha=None, diff=diff, not_shown=unreadable
+            )
+
+        for (cls, resource), document in preview.documents.items():
+            if cls == HUNT_CLASS:
+                service_from_settings(settings).fence_targets(
+                    _new_hunt_targets(request, resource, document)
+                )
+
+        def _write(branch: str):
+            with _invoke_refusals():
+                return store.invoke(
+                    name,
+                    user.user_id,
+                    params=params,
+                    policy=policy,
+                    dry_run=False,
+                    override=override,
+                    branch=branch,
+                    told=told,
+                    base_revision=base,
+                )
+
+        try:
+            outcome = route_write(
+                gc=gc,
+                forge=_forge(request),
+                environment=settings.env,
+                mode=settings.gitops.mode,
+                rbac_class="governance",
+                resource=f"action/{name}",
+                actor=user.user_id,
+                title=f"action({name}): invoke",
+                body=f"Invoke action '{name}' by {user.user_id}. Opened for review "
+                "because production+team may not commit straight to main.",
+                write=_write,
+            )
+        except ReviewRequiredError as exc:
+            raise ProblemError(409, str(exc), code="review_required") from exc
+        shown_params = {
+            key: contract.REDACTED if key in masked else value
+            for key, value in (params or {}).items()
+        }
+        audit_resource_change(
+            user.user_id,
+            "action",
+            name,
+            "invoked",
+            {"commit": outcome.commit_sha, "pr": outcome.pr_url, "params": shown_params},
         )
-    except ReviewRequiredError as exc:
-        raise ProblemError(409, str(exc), code="review_required") from exc
-    shown_params = {
-        key: contract.REDACTED if key in masked else value for key, value in (params or {}).items()
-    }
-    audit_resource_change(
-        user.user_id,
-        "action",
-        name,
-        "invoked",
-        {"commit": outcome.commit_sha, "pr": outcome.pr_url, "params": shown_params},
-    )
-    return InvokeResponse(
-        dry_run=False,
-        changed=outcome.changed,
-        commit_sha=outcome.commit_sha,
-        auto_merged=outcome.auto_merged,
-        review_required=outcome.review_required,
-        pr_url=outcome.pr_url,
-        diff=diff,
-        not_shown=unreadable,
-    )
+        return InvokeResponse(
+            dry_run=False,
+            changed=outcome.changed,
+            commit_sha=outcome.commit_sha,
+            auto_merged=outcome.auto_merged,
+            review_required=outcome.review_required,
+            pr_url=outcome.pr_url,
+            diff=diff,
+            not_shown=unreadable,
+        )
+
+    return gc.retry_on_conflict(attempt)
 
 
 class ValidateResponse(BaseModel):
@@ -804,8 +813,9 @@ class HuntScheduleState(ReviewFields):
     mode_error: str | None = Field(
         default=None,
         description=(
-            "Why the stored settings file was not used, which makes the mode simple until a "
-            "PUT rewrites it. Null when it reads cleanly or there is none"
+            "Why the stored settings file was not used. A file that can't be read keeps the mode "
+            "last read and any other fault makes it simple. A PUT rewrites the file. Null when "
+            "it reads cleanly or there is none"
         ),
     )
     pending_mode: ScheduleMode | None = Field(
@@ -947,9 +957,11 @@ def put_hunt_schedule(
         def _write(branch: str):
             target, value = (SCHEDULE_CLASS, SCHEDULE_NAME), body.mode.value
             guard = (user.user_id, message, base, branch)
-            if stored.error:
+            try:
+                return gc.set_key(*target, SCHEDULE_KEY, value, *guard)
+            except UnreadableResourceError, YAMLError, UnicodeDecodeError:
+                # A file holding no mapping has no other key to keep.
                 return gc.put(*target, {SCHEDULE_KEY: value}, *guard)
-            return gc.set_key(*target, SCHEDULE_KEY, value, *guard)
 
         return unchanged, posture.route(
             gc=gc,

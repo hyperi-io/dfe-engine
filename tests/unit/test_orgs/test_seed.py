@@ -18,7 +18,7 @@ from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.orgs import seed as seed_module
 from dfe_engine.orgs.bound_records import OrgStores
 from dfe_engine.orgs.credential_lock import CredentialLockError
-from dfe_engine.orgs.registry import OrgExistsError, OrgRegistry
+from dfe_engine.orgs.registry import OrgExistsError, OrgRegistry, UnreadableOrgError
 from dfe_engine.orgs.role_groups import ensure_org_role_groups
 from dfe_engine.orgs.seed import seed_orgs
 from dfe_engine.settings import SeedOrg
@@ -46,8 +46,14 @@ def groups(tmp_path):
         OrgExistsError("made by another engine"),
         CredentialLockError("held elsewhere"),
         SavedObjectsLeftError("a deleted org"),
+        UnreadableOrgError(["initech"]),
     ],
-    ids=["made since the look", "the lock is held", "a mark can't be read"],
+    ids=[
+        "made since the look",
+        "the lock is held",
+        "a mark can't be read",
+        "an org file stopped loading",
+    ],
 )
 def test_one_seed_refused_at_the_write_leaves_the_rest(
     groups, keys, registry, monkeypatch, refusal

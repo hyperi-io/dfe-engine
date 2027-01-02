@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 from dulwich import porcelain
 
+from dfe_engine.api.v1 import packs as packs_api
 from dfe_engine.appmgmt import instances
 from dfe_engine.gitops.repo import GitopsUnavailableError
 from dfe_engine.orgs.registry import OrgRegistry
@@ -498,6 +499,33 @@ def test_an_org_delete_over_an_unreadable_record_changes_nothing(bench: Bench) -
     assert bench.crud.head_revision() == head
 
 
+@pytest.mark.parametrize(("orgs", "status"), [(["org_a"], 409), (["org_a", "org_b"], 200)])
+@pytest.mark.parametrize(
+    ("ref", "dropped"),
+    [
+        pytest.param(COLD, False, id="hunt"),
+        pytest.param(COLD, True, id="hunt-the-pack-drops"),
+        pytest.param("rule_groups/ovens", False, id="rule-group"),
+    ],
+)
+def test_an_org_comes_off_a_pack_only_while_what_names_it_can_be_read(
+    bench: Bench, ref: str, dropped: bool, orgs: list[str], status: int
+) -> None:
+    _ship_group(bench)
+    bench.install(BAKERY, orgs=["org_a", "org_b"])
+    damage(bench, f"config/{ref}.yaml")
+    if dropped:
+        bench.ship(BAKERY, "1.1.0", lambda folder: shutil.rmtree(folder / "hunts"))
+    head = bench.crud.head_revision()
+
+    made = bench.act(BAKERY, "update", {"orgs": orgs})
+
+    assert made.status_code == status, made.text
+    if status == 409:
+        assert made.json()["objects"] == [ref]
+        assert bench.crud.head_revision() == head
+
+
 def test_an_org_clean_up_goes_round_a_record_naming_another(bench: Bench) -> None:
     bench.install(BAKERY, orgs=["org_a", "org_b"])
     damage(bench, "packs/torn.yaml", "orgs: [org_a")
@@ -934,3 +962,24 @@ def test_an_update_keeps_the_default_a_first_install_filled(bench: Bench) -> Non
     assert before
     assert bench.crud.get("sources", "deliveries")["display_name"] == before
     assert actions(updated)["sources/deliveries"] == "unchanged"
+
+
+@pytest.mark.parametrize("again", [False, True], ids=["deleted", "deleted-and-made-again"])
+def test_an_org_deleted_while_a_pack_is_installed_is_left_off_it(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, again: bool
+) -> None:
+    commit = packs_api._commit
+
+    def org_goes_first(*args: Any) -> Any:
+        bench.app.state.org_registry.delete("org_b")
+        if again:
+            bench.app.state.org_registry.create("org_b")
+        return commit(*args)
+
+    monkeypatch.setattr(packs_api, "_commit", org_goes_first)
+
+    installed = bench.install(BAKERY, orgs=["org_a", "org_b"])
+
+    assert bench.crud.get("packs", BAKERY)["orgs"] == ["org_a"]
+    assert bench.crud.get("hunts", HUNT)["customers"] == ["org_a"]
+    assert [w for w in installed["warnings"] if "'org_b'" in w]

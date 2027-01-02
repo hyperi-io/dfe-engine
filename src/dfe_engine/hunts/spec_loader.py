@@ -48,7 +48,7 @@ from dfe_engine.gitcrud.registry import default_registry
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.customers import ORG_LISTS, hunt_customers, hunt_tenant_ids
 from dfe_engine.hunts.delivery import alerts_block
-from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement
+from dfe_engine.hunts.hunt_spec import HuntSpec, HuntStatement, LoadedSpecs
 from dfe_engine.hunts.rule_batches import BatchRule, group_rules
 from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_guard import refuse_direct_query
@@ -262,6 +262,11 @@ def _is_whole(hunts: Path) -> bool:
     return root.is_dir() and any(root.iterdir())
 
 
+def checkout_of(hunt_dir: str | Path) -> Path:
+    """Where *hunt_dir* is now, which git-sync changes with each new revision."""
+    return Path(hunt_dir).resolve()
+
+
 def _one_revision(hunt_dir: str | Path, rules_dir: str | Path) -> tuple[Path, Path]:
     """Both directories in the checkout their common link points to at this moment."""
     hunts, rules = Path(hunt_dir).absolute(), Path(rules_dir).absolute()
@@ -279,7 +284,7 @@ def load_specs(
     max_detections: int = MAX_DETECTIONS_PER_RUN,
     lookup_databases: Collection[str] = (),
     columns_of: ColumnLookup | None = None,
-) -> dict[str, HuntSpec]:
+) -> LoadedSpecs:
     """Load every *.yaml hunt def in hunt_dir into HuntSpec objects keyed by hunt_id.
 
     The hunt_id is the filename STEM (identity is the filename, never an in-file id).
@@ -307,6 +312,7 @@ def load_specs(
 
     Raises:
         CheckoutMovingError: The link moved during every load.
+        OSError: The hunts directory is there and can't be listed.
     """
     for _ in range(_MOST_LOADS):
         revision = _one_revision(hunt_dir, rules_dir)
@@ -333,13 +339,16 @@ def _load_revision(
     max_detections: int,
     lookup_databases: Collection[str],
     columns_of: ColumnLookup | None,
-) -> dict[str, HuntSpec]:
-    if not directory.is_dir():
+) -> LoadedSpecs:
+    try:
+        # Listed by hand, as glob reads a directory it can't list as an empty one.
+        paths = sorted(p for p in directory.iterdir() if p.name.endswith(".yaml"))
+    except FileNotFoundError, NotADirectoryError:
         logger.debug(f"hunt dir {directory} does not exist; no specs loaded")
-        return {}
+        return LoadedSpecs()
 
-    specs: dict[str, HuntSpec] = {}
-    for path in sorted(directory.glob("*.yaml")):
+    specs = LoadedSpecs()
+    for path in paths:
         stem = path.stem
         try:
             validate_name(stem)
@@ -371,6 +380,9 @@ def _load_revision(
                 continue
             if spec is not None:
                 specs[stem] = spec
+        except OSError as exc:
+            logger.warning(f"hunt {stem} unread: {exc}")
+            specs.unread.add(stem)
         except Exception as exc:  # one bad file must never break the whole load
             logger.warning(f"skipping hunt {stem}: {exc}")
             continue

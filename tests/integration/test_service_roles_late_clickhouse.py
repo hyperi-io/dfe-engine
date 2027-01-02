@@ -83,27 +83,13 @@ def _users(client) -> set[str]:
     return {row[0] for row in client.query("SELECT name FROM system.users").result_rows}
 
 
-@pytest.fixture
-def hunt_runner_minted(monkeypatch):
-    """The seeded service roles with the hunt runner's user minted, whatever the pin ships.
-
-    dfe-schemas declares the hunt runner a minted user from 9f39032 on. A pinned
-    release that predates it would make no user for this test to wait for.
-    """
-    roles = [
-        role.model_copy(update={"mint_user": True}) if role.name == "hunt_runner" else role
-        for role in default_service_roles()
-    ]
-    monkeypatch.setattr("dfe_engine.governance.ch.reconciler.default_service_roles", lambda: roles)
-
-
 @pytest.mark.parametrize(
     ("isolation", "trigger"),
     [("false", "ch_service_role_reconcile"), ("true", "ch_rbac_reconcile")],
     ids=["isolation-off", "isolation-on"],
 )
 def test_the_hunt_runner_user_appears_once_a_late_clickhouse_answers(
-    late_clickhouse, hunt_runner_minted, tmp_path, monkeypatch, isolation, trigger
+    late_clickhouse, tmp_path, monkeypatch, isolation, trigger
 ):
     params, start_clickhouse = late_clickhouse
     monkeypatch.setenv(TENANT_ISOLATION_ENV, isolation)
@@ -152,7 +138,7 @@ def _projected_tiers(client) -> int:
 
 
 def test_with_the_schema_phase_on_the_projection_fills_once_a_late_clickhouse_answers(
-    late_clickhouse, hunt_runner_minted, tmp_path, monkeypatch
+    late_clickhouse, tmp_path, monkeypatch
 ):
     """The schema pass that converges late creates the projection tables, and they get filled.
 

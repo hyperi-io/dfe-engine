@@ -27,7 +27,12 @@ from dfe_engine.clickhouse.role_catalogue import catalogue
 
 from .bindings import derive_group_bindings
 from .models import ChServiceRole, default_service_roles
-from .reconciler import ReconcileResult, reconcile_ch_rbac, reconcile_ch_service_roles
+from .reconciler import (
+    ChRbacReconciler,
+    ReconcileResult,
+    reconcile_ch_rbac,
+    reconcile_ch_service_roles,
+)
 
 _ENABLED_VALUES = ("true", "1", "yes")
 
@@ -85,15 +90,29 @@ def reconcile_from_stores(
         orgs, unreadable = (
             org_registry.snapshot() if org_registry is not None else ([], frozenset())
         )
-        groups = group_store.list() if group_store is not None else []
+        groups, broken_groups = (
+            group_store.snapshot() if group_store is not None else ([], frozenset())
+        )
+        # Orgs that clash on a tenant id load, so their users are not held.
+        broken_orgs = unreadable - (org_registry.clashing() if unreadable else frozenset())
+        held_groups: set[str] = set(broken_groups)
+        bindings = derive_group_bindings(
+            groups,
+            orgs,
+            role_config=role_config,
+            unreadable=unreadable,
+            broken=broken_orgs,
+            pins=ChRbacReconciler(admin_client).tenant_pins() if broken_orgs else None,
+            held=held_groups,
+        )
         return reconcile_ch_rbac(
             admin_client,
             secrets_store=build_secrets(settings.secrets),
             orgs=orgs,
-            bindings=derive_group_bindings(
-                groups, orgs, role_config=role_config, unreadable=unreadable
-            ),
+            bindings=bindings,
             unreadable_orgs=sorted(unreadable),
+            held_orgs=sorted(broken_orgs),
+            held_groups=sorted(held_groups),
             service_roles=service_roles_for(settings),
             provided_passwords=provided_service_passwords(),
         )

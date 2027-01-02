@@ -74,6 +74,11 @@ def clear_saved_scopes(
         raise SavedObjectsLeftError(what) from exc
 
 
+def _lines(text: str) -> list[str]:
+    # A tenant id may hold other line-break characters, so only a newline ends a line.
+    return [line for line in text.split("\n") if line]
+
+
 class DeleteMarks:
     """The marks kept beside one store's records.
 
@@ -113,9 +118,12 @@ class DeleteMarks:
             return False, None
         try:
             if stat.S_ISREG(path.stat().st_mode):
-                return True, path.read_text(encoding="utf-8").splitlines()
+                lines = _lines(path.read_text(encoding="utf-8"))
+                self._logged.discard(name)
+                return True, lines
         except FileNotFoundError:
             if not path.is_symlink():
+                self._logged.discard(name)
                 return False, None  # gone since it was listed
         except OSError, UnicodeDecodeError:
             pass
@@ -125,7 +133,7 @@ class DeleteMarks:
     def _report(self, name: str) -> None:
         if self._first(name):
             logger.error(
-                "a delete mark can't be read, so its name is held until the file is fixed. "
+                "a delete mark can't be read or written, so its name is held until the file is fixed. "
                 "Removing it leaves what the repository table holds under the name and its ids",
                 path=str(self._dir / name),
             )
@@ -138,7 +146,8 @@ class DeleteMarks:
 
     def holds(self, name: str) -> bool:
         """Whether *name* is marked."""
-        return (self._dir / name).exists()
+        path = self._dir / name
+        return path.exists() or path.is_symlink()
 
     def claimed(self, markers: set[str]) -> list[str]:
         """Each marked name that is one of *markers*, or notes one.
@@ -161,6 +170,7 @@ class DeleteMarks:
 
         Raises:
             MarkNotStoredError: The disk refused the mark.
+            SavedObjectsLeftError: The mark already there can't be read.
         """
         try:
             f, kept = self._write(name, lines)
@@ -178,13 +188,21 @@ class DeleteMarks:
         else:
             _sync_folder(self._dir.parent)
         while True:
-            f = open(self._dir / name, "a+", encoding="utf-8", errors="replace", newline="\n")
+            f = open(self._dir / name, "a+", encoding="utf-8")
             try:
                 fcntl.flock(f, fcntl.LOCK_EX)
                 # Removed while this waited for the lock, so make another.
                 if still_named(f.fileno(), self._dir / name):
                     f.seek(0)
-                    kept = f.read().splitlines()
+                    try:
+                        text = f.read()
+                    except UnicodeDecodeError:
+                        # Held, since what it noted can't be told.
+                        self._report(name)
+                        raise _unreadable(name) from None
+                    kept = _lines(text)
+                    if text and not text.endswith("\n"):
+                        f.write("\n")
                     f.writelines(f"{line}\n" for line in lines if line not in kept)
                     f.flush()
                     # On disk before the record goes, or a crash could keep one change only.
@@ -226,7 +244,7 @@ class DeleteMarks:
                 lines = None
                 if stat.S_ISREG(os.fstat(f.fileno()).st_mode):
                     with suppress(UnicodeDecodeError):
-                        lines = f.read().splitlines()
+                        lines = _lines(f.read())
                 if lines is None:
                     self._report(name)
                     raise _unreadable(name)

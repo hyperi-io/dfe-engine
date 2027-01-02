@@ -35,7 +35,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
@@ -47,7 +47,12 @@ from scalo.logger import logger
 
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.store_names import case_twin, store_key
-from dfe_engine.delete_marks import ClearSaved, DeleteMarks, clear_saved_scopes
+from dfe_engine.delete_marks import (
+    ClearSaved,
+    DeleteMarks,
+    SavedObjectsLeftError,
+    clear_saved_scopes,
+)
 from dfe_engine.file_lock import still_named
 from dfe_engine.names import VALID_NAME, InvalidNameError
 from dfe_engine.yaml_utils import (
@@ -565,19 +570,23 @@ class AccountStore:
         self,
         username: str,
         change: Callable[[Account], builtins.list[LinkedIdentity]],
+        *,
+        end_sessions: bool = False,
         **fields: object,
     ) -> Account:
         """Replace *username*'s linked sign-ins with what *change* makes of the account as it is stored now.
 
         *change* runs under the account's lock, so a sign-in another request added or removed is
         kept or stays removed. What it raises leaves the account as it was. *fields* are applied
-        as :meth:`update` applies them.
+        as :meth:`update` applies them. *end_sessions* ends every session in the same write.
 
         Raises:
             KeyError: If no account with *username* exists.
         """
         with self._changing(username) as (path, account):
             updates = _access_updates(account, {**fields, "identities": change(account)})
+            if end_sessions:
+                updates.update(_session_end(account))
             account = account.model_copy(update={**updates, "updated_at": _now()})
             self._write(path, account)
         return account
@@ -701,6 +710,20 @@ class AccountStore:
                     if not account.is_link_record and not account.is_soft_deleted
                     for marker in (account.username, account.session_subject)
                 }
+                loaded = {account.username for account in self.snapshot()}
+                # A file that does not load still holds its sign-in subject.
+                for entry in _yaml_entries(self._dir):
+                    if (stem := entry.name.removesuffix(".yaml")) not in loaded:
+                        try:
+                            left = _subjects_left_in(Path(entry.path))
+                        except FileNotFoundError:
+                            continue  # deleted since the listing
+                        except OSError as exc:
+                            advice = "Send the request again once every account file can be read."
+                            raise SavedObjectsLeftError(
+                                f"account '{username}'", advice=advice
+                            ) from exc
+                        held.update((stem, *left))
                 scopes = [
                     ("user", i) for i in dict.fromkeys([username, *subjects]) if i not in held
                 ]
@@ -713,7 +736,13 @@ class AccountStore:
         """Forget the delete of *username*, under which nothing was saved."""
         self.deletes.forget(username)
 
-    def delete(self, username: str, *, allow_protected: bool = False) -> None:
+    def delete(
+        self,
+        username: str,
+        *,
+        allow_protected: bool = False,
+        before_unlink: Callable[[], object] | None = None,
+    ) -> None:
         """Remove an account.
 
         The delete stays marked until :meth:`finish_delete` has cleared its saved objects.
@@ -722,6 +751,8 @@ class AccountStore:
             username: Account to delete.
             allow_protected: Delete a recovery credential -- the e2e-server
                 store wipe, and nothing else.
+            before_unlink: Removes what is held by the name, while the account
+                is still there to delete again.
 
         Raises:
             KeyError: If no account with *username* exists.
@@ -740,8 +771,13 @@ class AccountStore:
         if account is not None and account.is_link_record:
             self._unlink(username, path)  # nothing is saved under a link record
             return
-        subjects = [account.session_subject] if account else _subjects_left_in(path)
+        subjects = [account.session_subject] if account else []
+        if account is None:
+            with suppress(OSError):  # a file that can't be read names none
+                subjects = _subjects_left_in(path)
         with self.deletes.marking(username, subjects):
+            if before_unlink is not None:
+                before_unlink()
             self._unlink(username, path)
         if self.on_delete_marked is not None:
             self.on_delete_marked()
@@ -852,7 +888,7 @@ class AccountStore:
 
         Raises:
             FileNotFoundError: There is no file, or it holds nothing.
-            AccountFileError: The file doesn't parse as an account.
+            AccountFileError: The file can't be read, or doesn't parse as an account.
         """
         try:
             data: dict | None = yaml_load_cached(path)
@@ -860,7 +896,7 @@ class AccountStore:
                 raise FileNotFoundError(path)
             data["username"] = path.stem
             return Account.model_validate(data)
-        except OSError:
+        except FileNotFoundError:
             raise
         except Exception as exc:
             # The parser's own error quotes the file, so it isn't chained.
@@ -904,19 +940,28 @@ class AccountStore:
             FileExistsError: A file already holds *path*. It is left untouched.
         """
         text = yaml_dump_string(account.model_dump(exclude={"username"}), target=str(path))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with _locked(path) as f:
-            if _holds_account(path):
-                raise FileExistsError(path)
-            try:
-                f.truncate(0)
-                f.write(text)
-                f.flush()
-                os.fsync(f.fileno())
-            except BaseException:
-                # A partial file would read as a broken account under this name.
-                path.unlink(missing_ok=True)
-                raise
+        write_unless_held(path, text)
+
+
+def write_unless_held(path: Path, text: str) -> None:
+    """Write *text* to *path* in one locked step, unless a file there already holds content.
+
+    Raises:
+        FileExistsError: A file already holds *path*. It is left untouched.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _locked(path) as f:
+        if _holds_account(path):
+            raise FileExistsError(path)
+        try:
+            f.truncate(0)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        except BaseException:
+            # A partial file would read as a broken record under this name.
+            path.unlink(missing_ok=True)
+            raise
 
 
 # Fields update() may change. username and password_hash are excluded (the
@@ -982,18 +1027,25 @@ def _holds_account(path: Path) -> bool:
     """Whether *path* is a file with more than space, comments and ``---`` in it, even one that doesn't load."""
     try:
         return bool(yaml_load_cached(path))
-    except OSError:
+    except FileNotFoundError:
         return False
+    except OSError:
+        # Unreadable is not empty, so no create writes over it.
+        return path.stat().st_size > 0
     except Exception:
         return True
 
 
 def _subjects_left_in(path: Path) -> builtins.list[str]:
-    """The sign-in subject in an account file that is no valid account, where it still has one."""
+    """The sign-in subject in an account file that is no valid account, where it still has one.
+
+    Raises:
+        OSError: The file can't be read.
+    """
     try:
         data = yaml_load_cached(path)
     except OSError:
-        return []
+        raise
     except Exception:  # read the entry from the text
         data = None
     subject = data.get("subject") if isinstance(data, dict) else _subject_in_text(path)
@@ -1002,10 +1054,7 @@ def _subjects_left_in(path: Path) -> builtins.list[str]:
 
 def _subject_in_text(path: Path) -> str:
     """The ``subject:`` entry of a file that doesn't parse, else empty."""
-    try:
-        found = _SUBJECT_ENTRY.search(path.read_text(encoding="utf-8", errors="replace"))
-    except OSError:
-        return ""
+    found = _SUBJECT_ENTRY.search(path.read_text(encoding="utf-8", errors="replace"))
     if found is None:
         return ""
     try:
@@ -1084,12 +1133,15 @@ def anonymized_soft_delete_username() -> str:
     return f"{uuid.uuid4()}-deleted"
 
 
-def soft_delete_account(store: AccountStore, username: str) -> Account:
+def soft_delete_account(
+    store: AccountStore, username: str, *, before_unlink: Callable[[], object] | None = None
+) -> Account:
     """Disable *username* and rename it to an anonymized ``{uuid}-deleted`` id.
 
     Clears contact and subject fields and the linked sign-ins, whose link records
     are deleted, so the record no longer identifies the person. Ownership stamps
-    (``source_provider``, ``oidc_id``) stay for audit.
+    (``source_provider``, ``oidc_id``) stay for audit. *before_unlink* is as for
+    :meth:`AccountStore.delete`.
 
     Raises:
         KeyError: No account is stored under *username*.
@@ -1122,7 +1174,7 @@ def soft_delete_account(store: AccountStore, username: str) -> Account:
     )
     store.put(rewritten)
     # Old key must go. The account now lives only under the anonymized name.
-    store.delete(username)
+    store.delete(username, before_unlink=before_unlink)
     delete_link_records(store, existing)
     return rewritten
 

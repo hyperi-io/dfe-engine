@@ -95,7 +95,7 @@ from dfe_engine.auth.groups import Group
 from dfe_engine.auth.identity_links import link_candidates, linked_identity, without_identity
 from dfe_engine.auth.login_throttle import LoginThrottle
 from dfe_engine.auth.membership import (
-    forget_member,
+    forget_account,
     groups_held,
     groups_held_after,
     groups_held_by_link,
@@ -1596,9 +1596,16 @@ async def delete_account(
             code="last_admin",
         )
     # The store refuses the local admin and breakglass, the accounts the deploy repo carries.
-    store.delete(username)
+    store.delete(
+        username,
+        before_unlink=functools.partial(
+            forget_account,
+            group_store,
+            username,
+            attributes=request.app.state.account_sensitive_attributes,
+        ),
+    )
     delete_link_records(store, existing)
-    forget_member(group_store, username)
     audit_account_change(user.user_id, username, "deleted")
 
 
@@ -1607,6 +1614,7 @@ def delete_org_accounts(*, actor: str, org: str, request: Request) -> None:
     remove_org_accounts(
         account_store=request.app.state.account_store,
         actor=actor,
+        attributes=request.app.state.account_sensitive_attributes,
         group_store=request.app.state.group_store,
         org=org,
     )
@@ -1671,8 +1679,11 @@ async def unlink_identity(username: str, key: str, user: CurrentUser, request: R
     record = store.get(key)
     if (record is not None) and (record.linked_to == username):
         store.update(key, linked_to="")
-    store.update(username, identities=remaining)
-    account = store.end_sessions(username)
+    account = store.change_identities(
+        username,
+        lambda stored: without_identity(identities=stored.identities, key=key),
+        end_sessions=True,
+    )
     await persist_session_end(request, account, actor=user.user_id)
     audit_identity_unlinked(account=username, admin_id=user.user_id, key=key)
 

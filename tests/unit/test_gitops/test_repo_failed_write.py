@@ -261,6 +261,23 @@ def test_a_failed_rollback_holds_the_clone_until_it_is_put_right(
     _assert_tree_is_head(repo)
 
 
+def test_a_clone_is_settled_only_once_a_failed_rollback_is_undone(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = _local_clone(tmp_path)
+    with monkeypatch.context() as broken:
+        broken.setattr(porcelain, "reset", _refused)
+        with pytest.raises(PermissionError):
+            repo.publish({"a.yaml": "a: 1\n"}, message="write A", branch="review/a")
+
+    with no_reset(), repo.settled() as while_held:
+        pass
+    with repo.settled() as once_undone:
+        pass
+
+    assert (while_held, once_undone) == (False, True)
+
+
 @pytest.mark.parametrize("caught", [True, False])
 @pytest.mark.parametrize("stops_at", ["update_ref", "reset"])
 def test_a_batch_lands_nothing_of_a_write_whose_rollback_failed(

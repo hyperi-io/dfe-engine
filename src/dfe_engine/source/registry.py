@@ -60,7 +60,7 @@ from dfe_engine.source.site_writes import (
     refuse_added_trouble,
     refuse_bound_delete,
 )
-from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load
 
 if TYPE_CHECKING:
     from scalo.rules import RuleDiagnostic
@@ -137,6 +137,8 @@ def _parse_stored(name: str, stored: dict[str, Any]) -> Source:
             for e in exc.errors(include_input=False, include_url=False)[:_UNREADABLE_REASONS]
         )
         raise SourceUnreadableError(name, "; ".join(reasons)) from exc
+    except STORED_YAML_ERRORS as exc:
+        raise SourceUnreadableError(name, str(exc)) from exc
     if source.source != name:
         # Everything that reads one goes by the name inside, so it would stand for another source.
         raise SourceUnreadableError(name, f"it says it is the source {source.source!r}")
@@ -462,7 +464,8 @@ class SourceRegistry:
         """All stored source names."""
         if self._crud is not None:
             return self._crud.list(_SOURCES_CLASS)
-        return list(self._require_store().list_tables())
+        store = self._require_store()
+        return sorted({*store.list_tables(), *store._table_files()})
 
     def stored_names(self) -> list[str]:
         """Every source name main stores, including one whose definition does not parse."""
@@ -486,7 +489,14 @@ class SourceRegistry:
             except STORED_YAML_ERRORS as exc:
                 raise SourceUnreadableError(source_name, _NOT_YAML) from exc
         else:
-            raw = self._require_store().get(source_name)
+            store = self._require_store()
+            raw = store.get(source_name)
+            if raw is None and (path := store._table_files().get(source_name)):
+                # The store holds no file that doesn't parse, and None would read as deleted.
+                try:
+                    raw = yaml_load(path) or {}
+                except (OSError, *STORED_YAML_ERRORS) as exc:
+                    raise SourceUnreadableError(source_name, _NOT_YAML) from exc
         if raw is not None and not isinstance(raw, dict):
             raise SourceUnreadableError(source_name, _NOT_YAML)
         return raw
@@ -1502,21 +1512,14 @@ class SourceRegistry:
             Number of sources seeded.
         """
         from dfe_engine.schema.plan import core_schemas_root
-        from dfe_engine.source.core_sources import LANDING_SOURCE_FILE
+        from dfe_engine.source.core_sources import shipped_source_files
 
-        builtins_dir = core_schemas_root() / "sources"
-        if not builtins_dir.is_dir():
-            logger.warning(f"dfe-schemas ships no sources directory at {builtins_dir}")
-            return 0
+        shipped = shipped_source_files(core_schemas_root())
+        if not shipped:
+            logger.warning(f"dfe-schemas ships no source definitions under {core_schemas_root()}")
 
         items: list[tuple[str, str]] = []
-        for resource in sorted(builtins_dir.iterdir()):
-            # The landing definition is the engine's own: seed_core_sources fills
-            # its name from the manifest, which this path does not.
-            if not resource.name.endswith(".yaml") or resource.name == LANDING_SOURCE_FILE:
-                continue
-
-            source_name = resource.name.removesuffix(".yaml")
+        for source_name, resource in shipped.items():
             if not overwrite and self.source_exists(source_name):
                 logger.debug(f"Built-in source {source_name!r} already exists, skipping")
                 continue

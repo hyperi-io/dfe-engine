@@ -17,8 +17,6 @@ The schedule and coordination tables are the ones the schema phase applies, from
 the ``dfe_db`` fixture.
 """
 
-from __future__ import annotations
-
 import threading
 import time
 import uuid
@@ -34,6 +32,7 @@ from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.hunt_config_registry import HuntConfigRegistry
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.run_alert import AlertStatus, RunAlert
+from dfe_engine.hunts.run_status import clear_auto_disable
 from dfe_engine.hunts.runner import HuntRunner
 from dfe_engine.hunts.schedule import (
     due_count,
@@ -92,6 +91,29 @@ def test_due_count_is_zero_when_all_caught_up(ch_client, dfe_db):
         coord.set_watermark(h, server_now + 10**9)
 
     assert due_count(ch_client, dfe_db) == 0
+
+
+def test_due_count_wakes_for_a_run_now_and_not_for_a_stopped_hunt(ch_client, dfe_db):
+    coord = ChCoordinator(ch_client, database=dfe_db, sleep=lambda _s: None, monotonic=lambda: 0.0)
+    coord.ensure_schema()
+    server_now = int(ch_client.query("SELECT toInt64(now())").result_rows[0][0])
+    specs = {h: _spec(h, interval=86400) for h in ("asked", "stopped")}
+    half_a_day_off = (server_now + 43200) % 86400
+    publish_schedule(ch_client, dfe_db, specs, offsets=dict.fromkeys(specs, half_a_day_off))
+    # Both are past their scheduled fire and short of the next one.
+    for h in specs:
+        coord.set_watermark(h, server_now - 10)
+    assert due_count(ch_client, dfe_db) == 0
+
+    coord.request_run("asked", server_now - 5)
+    coord.request_run("stopped", server_now - 5)
+    assert due_count(ch_client, dfe_db) == 2
+
+    coord.record_auto_disable("stopped", "memory limit", server_now)
+    assert due_count(ch_client, dfe_db) == 1
+
+    clear_auto_disable(ch_client, dfe_db, "stopped")
+    assert due_count(ch_client, dfe_db) == 2
 
 
 def test_a_hunt_removed_then_added_back_is_scheduled_again(ch_client, dfe_db):
@@ -211,6 +233,13 @@ def test_a_running_runner_keeps_the_schedule_current_for_keda(ch_client, dfe_db,
     rows = _schedule_rows(ch_client, dfe_db)
     reload()
     assert _schedule_rows(ch_client, dfe_db) == rows
+
+    # A hunt whose file can't be read keeps its row.
+    (hunt_dir / "c.yaml").unlink()
+    (hunt_dir / "c.yaml").mkdir()
+    reload()
+    assert set(read_schedule(ch_client, dfe_db)) == {"c"}
+    assert due_count(ch_client, dfe_db) == 1
 
 
 def test_a_runner_with_the_leveller_keeps_the_offset_it_learned(ch_client, dfe_db, tmp_path: Path):

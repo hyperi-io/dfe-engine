@@ -96,6 +96,10 @@ def registry() -> TypeRegistry:
 
 
 class TestSchemaColumn:
+    def test_an_attribute_that_is_no_list_is_a_validation_error(self):
+        with pytest.raises(ValueError, match="attribute"):
+            SchemaColumn(name="a", type="string", attribute=5)
+
     def test_minimal(self):
         col = SchemaColumn(name="user_name", type="string")
         assert col.attribute == []
@@ -761,6 +765,18 @@ class TestSourceView:
     def test_a_field_target_that_reads_nothing_known_is_rejected(self, target):
         with pytest.raises(ValueError):
             SourceView(standard="ecs", custom_mappings={"user.name": target})
+
+    @pytest.mark.parametrize("blank", ["", "  "])
+    def test_a_blank_sigma_facet_reads_as_unset(self, blank):
+        view = SourceView(
+            standard="sigma",
+            category=blank,
+            service=blank,
+            log_sources=[{"category": blank, "service": "sshd", "where": []}],
+        )
+
+        assert (view.category, view.service) == (None, None)
+        assert view.log_sources[0].category is None
 
 
 # ---------------------------------------------------------------------------

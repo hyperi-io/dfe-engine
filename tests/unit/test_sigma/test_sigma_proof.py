@@ -96,14 +96,28 @@ def test_a_rule_with_no_result_is_named(scored, condition, error):
         pytest.param("_rule + 2", {"error"}, id="no_such_rule"),
     ],
 )
-def test_a_batch_that_miscounts_is_caught(tmp_path, number, found):
+@pytest.mark.parametrize("quoted", [0, 1], ids=["plain_counts", "quoted_counts"])
+def test_a_batch_that_miscounts_is_caught(tmp_path, number, found, quoted):
     made = _made(RULE["detection"])
     batch = f"SELECT {number} AS rule, _rule, _case FROM events WHERE {RIGHT}"
+    local = [*clickhouse_local(), f"--output_format_json_quote_64bit_integers={quoted}"]
 
-    scores = score([made] * 2, [([0, 1], batch)], clickhouse_local(), tmp_path / "store")
+    scores = score([made] * 2, [([0, 1], batch)], local, tmp_path / "store")
 
     for each in scores:
         assert {name for name in ("missed", "false", "error") if getattr(each, name)} == found
+
+
+def test_a_hit_on_a_case_the_rule_has_none_of_is_an_error(tmp_path):
+    made = _made(RULE["detection"])
+    batch = (
+        f"SELECT 1 AS rule, _rule, _case FROM events WHERE {RIGHT} "
+        f"UNION ALL SELECT 1, 0, {len(made)}"
+    )
+
+    (only,) = score([made], [([0], batch)], clickhouse_local(), tmp_path / "store")
+
+    assert only.error == "the query found a case the rule doesn't have"
 
 
 @pytest.mark.parametrize(

@@ -48,11 +48,13 @@ operator and an engine holding the docker socket would be a second one.
 """
 
 import copy
+import fcntl
 import os
 import shutil
 import stat
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -279,26 +281,42 @@ def listener_restarts(settings: Any) -> dict[IngestListener, ListenerRestart]:
         held = yaml_load(path) if path.is_file() else None
         restarts = {name: ListenerRestart(**entry) for name, entry in (held or {}).items()}
         return {name: _bare_command(restart) for name, restart in restarts.items()}
-    except (OSError, YAMLError, TypeError, AttributeError) as exc:
+    except (OSError, YAMLError, TypeError, AttributeError, ValueError) as exc:
         logger.warning("listener restarts not read", path=str(path), error=str(exc))
         return {}
 
 
 def _bare_command(restart: ListenerRestart) -> ListenerRestart:
-    """*restart* with any prefix an earlier engine stored before its command taken off."""
+    """*restart* with its time as a number and any stored prefix taken off its command."""
     command = restart.command
     for prefix in _STORED_PREFIXES:
         command = command.removeprefix(prefix)
-    return replace(restart, command=command)
+    return replace(restart, command=command, since=float(restart.since))
+
+
+@contextmanager
+def _restarts_held(out_root: Path) -> Generator[None]:
+    """Hold the restart record across a read and its write, where the directory lets it."""
+    try:
+        lock = (out_root / f"{_LISTENER_RESTARTS_FILE}.lock").open("a")
+    except OSError:
+        yield
+        return
+    with lock:
+        with suppress(OSError):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def drop_listener_restarts(settings: Any, taken: Mapping[IngestListener, ListenerRestart]) -> None:
     """Forget each restart in *taken* that is still stored as it was read."""
-    held = listener_restarts(settings)
-    for listener, restart in taken.items():
-        if held.get(listener) == restart:
-            del held[listener]
-    _write_listener_restarts(_out_root(settings), held)
+    out_root = _out_root(settings)
+    with _restarts_held(out_root):
+        held = listener_restarts(settings)
+        for listener, restart in taken.items():
+            if held.get(listener) == restart:
+                del held[listener]
+        _write_listener_restarts(out_root, held)
 
 
 def _write_listener_restarts(out_root: Path, held: dict[IngestListener, ListenerRestart]) -> None:
@@ -1032,6 +1050,19 @@ def _merged_overlay(
     return merged, not_run
 
 
+def _held_instances(app: AppDescriptor, settings: Any) -> dict[str, Any]:
+    """The instance block of the shared file rendered last, empty where none reads."""
+    target = _out_root(settings) / app.service / app.config_file
+    if not target.is_file():
+        return {}
+    try:
+        held = yaml_load_string(target.read_text(encoding="utf-8"))
+    except YAMLError:
+        return {}
+    block = get_path(held or {}, _inner_path(app.shared_instance), default=None)
+    return block if isinstance(block, dict) else {}
+
+
 def _differing_keys(held: dict[str, dict], agreed: dict[str, dict]) -> list[str]:
     """Each ``<root>.<key>`` whose value differs between two instances' shared halves."""
     differs: list[str] = []
@@ -1089,6 +1120,18 @@ def _render_one(
     rendered = yaml_dump_string(without_nulls(config))
     previous = target.read_text(encoding="utf-8") if target.is_file() else None
     config_changed = previous != rendered
+    auth_owed = False
+    if previous is not None and app.routing_compiler == "receiver":
+        name = reporting_name(instance, settings) if instance is not None else app.service
+        hint = apply_command(settings).format(service=container)
+        pending = ListenerRestart(since=time.time(), command=hint, telemetry_name=name)
+        # Stored ahead of the config, so a stop between the two keeps the restart owed.
+        with _restarts_held(out_root):
+            records = listener_restarts(settings)
+            held = dict(records)
+            auth_owed = _judge_auth_switches(held, previous, rendered, pending)
+            if held != records:
+                _write_listener_restarts(out_root, held)
     # Rewritten when only a file set changed, so the file's mtime moves: the
     # config file is the app's trigger surface, and a program appearing in a
     # directory it already names is invisible to a watcher polling that file.
@@ -1099,16 +1142,6 @@ def _render_one(
     # The manifest says which settings an app binds at startup: a hot-reloading
     # app takes a config change where it stands unless the change lands on one
     # of its restart paths, and every other app needs the process restarted.
-    auth_owed = False
-    records: dict[IngestListener, ListenerRestart] = {}
-    held: dict[IngestListener, ListenerRestart] = {}
-    if previous is not None and app.routing_compiler == "receiver":
-        name = reporting_name(instance, settings) if instance is not None else app.service
-        hint = apply_command(settings).format(service=container)
-        pending = ListenerRestart(since=time.time(), command=hint, telemetry_name=name)
-        records = listener_restarts(settings)
-        held = dict(records)
-        auth_owed = _judge_auth_switches(held, previous, rendered, pending)
     restart = not first_write and (
         (
             config_changed
@@ -1118,7 +1151,7 @@ def _render_one(
     )
     # A new instance has no container yet, so the deployer creates one rather
     # than restarting anything: `up` reads the index this render just wrote.
-    result = RenderedApp(
+    return RenderedApp(
         service=app.service,
         instance=instance.instance if instance is not None else "",
         directory=app_dir,
@@ -1129,9 +1162,6 @@ def _render_one(
         created=per_instance and first_write,
         apply_command=apply_command(settings),
     )
-    if held != records:
-        _write_listener_restarts(out_root, held)
-    return result
 
 
 _ABSENT = object()
@@ -1270,7 +1300,18 @@ def _retire_instance_containers(
     ]
 
 
-def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) -> list[RenderedApp]:
+def _listed(settings: Any, service: str) -> set[str]:
+    """The instance names the index holds."""
+    directory = custom_env_dir(settings)
+    index = directory / f"{service}{INSTANCE_INDEX_SUFFIX}" if directory else None
+    if index is None or not index.is_file():
+        return set()
+    return {line.strip() for line in index.read_text(encoding="utf-8").splitlines()} - {""}
+
+
+def render(
+    gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None, *, prune: bool = True
+) -> list[RenderedApp]:
     """Render every app's config from the deploy repo. Returns what was written.
 
     Safe to call on every write: an app whose rendered content is unchanged is
@@ -1279,6 +1320,9 @@ def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) ->
 
     ``into`` is filled as each app is written, so a caller still holds the apps
     written before one that raised.
+
+    ``prune`` False removes nothing an instance missing from this clone left behind, in
+    the shared file and the instance index too.
     """
     if not enabled(settings):
         return []
@@ -1289,9 +1333,16 @@ def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) ->
     for app in renderable(settings):
         if shares_one_container(app, settings):
             merged, not_run = _merged_overlay(gc, app, settings)
+            if not prune and (held := _held_instances(app, settings)):
+                if not merged:  # this clone has no instance to render over the file
+                    continue
+                merge_at = _inner_path(app.shared_instance)
+                ours = get_path(merged[CONFIG_ROOT], merge_at, default={})
+                set_path(merged[CONFIG_ROOT], merge_at, deep_merge(held, ours))
             written.append(_render_one(gc, app, None, settings, out_root, mount_root, doc=merged))
             written.extend(not_run)
-            written.extend(_retire_instance_containers(settings, app, out_root))
+            if prune:
+                written.extend(_retire_instance_containers(settings, app, out_root))
             continue
         found = _instances_for(gc, app)
         written.extend(
@@ -1300,6 +1351,10 @@ def render(gc: GitCrud, settings: Any, into: list[RenderedApp] | None = None) ->
         if app.multiplicity is not Multiplicity.PER_CONFIG:
             continue
         names = [i.instance for i in found if i is not None]
+        if not prune:
+            listed = _listed(settings, app.service)
+            write_instance_index(settings, app.service, sorted(listed | set(names)))
+            continue
         # An app-level render's file-set directories share this parent with the instances.
         dropped = _prune_instance_dirs(
             out_root / app.service, [*names, *(fs.name for fs in app.files)]
@@ -1329,7 +1384,11 @@ def restart_hints(rendered: list[RenderedApp]) -> list[str]:
 
 
 def render_and_report(
-    gc: GitCrud | None, settings: Any, failures: list[str] | None = None
+    gc: GitCrud | None,
+    settings: Any,
+    failures: list[str] | None = None,
+    *,
+    prune: bool = True,
 ) -> list[str]:
     """Render, log what changed, and return the restart hints for the API response.
 
@@ -1342,7 +1401,7 @@ def render_and_report(
         return []
     rendered: list[RenderedApp] = []
     try:
-        render(gc, settings, into=rendered)
+        render(gc, settings, into=rendered, prune=prune)
     except Exception as exc:  # the next write renders it again
         logger.warning("app config not rendered for the running containers", error=str(exc))
         if failures is not None:

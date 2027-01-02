@@ -185,6 +185,9 @@ def engines(openbao, tmp_path_factory) -> Iterator[_Pair]:
         "DFE_ENGINE_AUTH_DIR": str(root / "auth"),
         "DFE_ENGINE_AUTH_LOCAL_ADMIN_PASSWORD": password,
         "DFE_ENGINE_CLICKHOUSE_BOOTSTRAP_TABLES": "false",
+        # Nothing listens there, so no startup reconcile reaches a ClickHouse on this host.
+        "DFE_ENGINE_CLICKHOUSE_HOST": "127.0.0.1",
+        "DFE_ENGINE_CLICKHOUSE_PORT": "1",
         "DFE_ENGINE_SECRETS_PROVIDER": "openbao",
         "DFE_ENGINE_SECRETS_ADDR": openbao.address,
         "DFE_ENGINE_SECRETS_MOUNT": mount,
@@ -358,10 +361,12 @@ def test_a_credential_write_beside_the_other_engine_s_sync(
     with ThreadPoolExecutor(max_workers=2) as pool:
         # An org create syncs the bearer secrets, and stops with every token already read.
         syncing = pool.submit(b.create_org, f"{name}-other")
-        assert engines.b_reads.arrived.wait(timeout=60)
-        writing = pool.submit(write, a)
-        wait([writing], timeout=5)
-        engines.b_reads.release()
+        try:
+            assert engines.b_reads.arrived.wait(timeout=60)
+            writing = pool.submit(write, a)
+            wait([writing], timeout=5)
+        finally:
+            engines.b_reads.release()
         synced, written = syncing.result(timeout=90), writing.result(timeout=90)
 
     assert (synced.status_code, written.status_code) == (201, 200), (synced.text, written.text)

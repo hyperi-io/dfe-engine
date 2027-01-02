@@ -18,7 +18,7 @@ POST /api/v1/packs/{name}/remove   -> Remove it, leaving its tables
 import contextlib
 import functools
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -36,6 +36,7 @@ from dfe_engine.api.deps import (
     held_orgs,
     reads_every_org,
     refuse_unknown_orgs,
+    registered_orgs,
     require_own_org_action,
     require_platform_action,
 )
@@ -69,15 +70,18 @@ from dfe_engine.clickhouse.clickhouse_manager import console_read
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import (
     ConcurrencyConflictError,
+    DeployRepoBusyError,
     GitCrud,
     ResourceExistsError,
     printable_name,
 )
 from dfe_engine.gitcrud.routing import WriteOutcome, WritePosture
 from dfe_engine.gitops.branch_history import BranchHeads
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.governance.ch.models import org_user_name
 from dfe_engine.hunts.rule_creation_service import service_from_settings
 from dfe_engine.ingest.store import ORDER_SETTING, SETTINGS_CLASS
+from dfe_engine.orgs.bound_records import take_gone_orgs_off_packs
 from dfe_engine.orgs.models import ORG_NAME_PATTERN
 from dfe_engine.packs.change import (
     Action,
@@ -576,6 +580,8 @@ class _Planned:
     name: ChangeName
     change: PackChange
     topics_left: list[str]
+    # Each org the change puts on the pack, with when it was created.
+    orgs: Mapping[str, str | None] = field(default_factory=dict)
 
     def response(self, *, dry_run: bool) -> PackChangeResponse:
         """Describe the change, before or after it is made."""
@@ -635,9 +641,13 @@ def _plan(
                 console_sources=content.console_sources,
                 has_console=content.has_console,
             )
+            orgs: dict[str, str | None] = {}
             if wanted != "remove":
                 # Those kept from the install too, since an org can be deleted after it.
-                refuse_unknown_orgs(request, body.orgs or planner.orgs_of(name))
+                named = body.orgs or planner.orgs_of(name)
+                created = {org.name: org.created_at for org in registered_orgs(request)}
+                orgs = {org: created.get(org) for org in named}
+                refuse_unknown_orgs(request, named)
             match wanted:
                 case "install":
                     if not body.orgs:
@@ -652,7 +662,7 @@ def _plan(
     except (PackError, PackChangeError, ContentRefusedError, UnreadableRecordError) as exc:
         raise _refused(exc) from exc
     going = change.touched(SOURCES, Action.DELETE)
-    return _Planned(wanted, change, _topics_of(going, settings))
+    return _Planned(wanted, change, _topics_of(going, settings), orgs)
 
 
 def _commit(request: Request, user: AuthContext, planned: _Planned) -> WriteOutcome:
@@ -744,6 +754,26 @@ async def _make(
         result.review_required = True
         result.pr_url, result.review_branch = outcome.pr_url, outcome.branch
         return result
+    if (orgs := getattr(request.app.state, "org_registry", None)) is not None:
+        take_off = functools.partial(
+            take_gone_orgs_off_packs,
+            actor=user.user_id,
+            crud=_gitcrud(request),
+            registry=orgs,
+            held=planned.orgs,
+        )
+        try:
+            result.warnings += [
+                f"Org '{gone}' was deleted while the pack was being written, "
+                "so it is not on the pack"
+                for gone in await run_blocking(take_off)
+            ]
+        except (DeployRepoBusyError, GitopsRemoteError) as exc:
+            logger.warning("a deleted org may still be on a pack", error=str(exc))
+            result.warnings.append(
+                "An org deleted while the pack was being written may still be named on it, "
+                "since it couldn't be taken off"
+            )
     refresh_pushed(request.app.state.settings, change.touched(HELMVARS_CLASS, Action.CREATE))
     # One pass does all that follows, so what an engine that stops leaves undone is found again.
     trigger = getattr(request.app.state, "merged_deploy_converge", None)
@@ -803,8 +833,9 @@ async def converge_main(app: Any) -> MergedDeploysPass:
 
 
 def _records_on_main(gc: GitCrud) -> StoredRecords | None:
-    """Read the install records as main has them now, or None where the remote doesn't answer."""
-    return scan_records(gc) if gc.repo.follow_remote() else None
+    """Read the install records the remote's main holds now, or None where it doesn't answer."""
+    with gc.repo.settled() as answered:
+        return scan_records(gc) if answered else None
 
 
 async def _follow_hunts(app: Any, gc: GitCrud, records: Collection[InstallRecord]) -> list[str]:

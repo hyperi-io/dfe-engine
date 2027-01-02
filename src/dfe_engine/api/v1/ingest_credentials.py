@@ -49,7 +49,7 @@ its id is still taken.
 import functools
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
@@ -656,15 +656,18 @@ def _check_bound_orgs(request: Request, user: Any, org: str, spec: IngestCredent
             check_action(request, user, action, scope=Scope(type="org", id=bound))
 
 
-def _refuse_open_listeners(request: Request, user: Any, credential: IngestCredential) -> None:
-    """409 ``listener_open`` where *credential* would close a listener for a caller who may not.
+def _may_close(request: Request, user: Any) -> bool:
+    """Whether *user* may change which listeners are open, which takes the write at system scope."""
+    return is_action_allowed(request, user, scopes_dict["org_ingest_credentials_write"])
+
+
+def _open_among(request: Request, listeners: Iterable[IngestListener]) -> list[IngestListener]:
+    """Those of *listeners* that need no token.
 
     Raises:
-        ProblemError: 409 ``listener_open``, or 503 ``service_unavailable`` where the list of
-            closed listeners can't be read.
+        ProblemError: 503 ``service_unavailable`` where the list of closed listeners can't
+            be read.
     """
-    if is_action_allowed(request, user, scopes_dict["org_ingest_credentials_write"]):
-        return
     registry = _registry(request)
     try:
         closed = registry.token_listeners.get()
@@ -678,7 +681,19 @@ def _refuse_open_listeners(request: Request, user: Any, credential: IngestCreden
             event="closed ingest listeners not read",
         ) from exc
     shut = listeners_needing_token(replace(Tenancy.read(registry), token_listeners=closed))
-    opened = [name for name in credential.listeners if name not in shut]
+    return [name for name in listeners if name not in shut]
+
+
+def _refuse_open_listeners(request: Request, user: Any, credential: IngestCredential) -> None:
+    """409 ``listener_open`` where *credential* would close a listener for a caller who may not.
+
+    Raises:
+        ProblemError: 409 ``listener_open``, or 503 ``service_unavailable`` where the list of
+            closed listeners can't be read.
+    """
+    if _may_close(request, user):
+        return
+    opened = _open_among(request, credential.listeners)
     if not opened:
         return
     named = ", ".join(f"'{name}'" for name in opened)
@@ -887,8 +902,17 @@ def _store(
             could not be shown to hold.
     """
     registry = _registry(request)
+    may_close = _may_close(request, user)
+    added = frozenset(credential.listeners) - frozenset(current.listeners if current else ())
 
     def admit() -> None:
+        # Looked at again as the write lands, since an operator may have opened one.
+        if added and not may_close and _open_among(request, added):
+            raise ProblemError(
+                409,
+                "A listener was opened while this request was writing the credential, retry",
+                code=ErrorCode.CONFLICT,
+            )
         # A write of the tokens alone binds nothing new, so an org that has gone can't stop it.
         if current is None or credential.content() != current.content():
             _refuse_deleting(registry, credential)
@@ -900,7 +924,7 @@ def _store(
 
     try:
         return registry.ingest_credentials.put(
-            credential, new=new, current=current, admit=admit, revoke=revoke
+            credential, new=new, current=current, admit=admit, revoke=revoke, close=may_close
         )
     except CredentialIdTakenError as exc:
         raise ProblemError(409, str(exc), code="credential_id_taken") from exc
@@ -1019,7 +1043,7 @@ def _put_back_record(request: Request, credential: IngestCredential) -> str | No
             else None,
         )
     except SiteForwardedError as exc:
-        why, error = "another site forwards to it", exc
+        why, error = "another site forwards to it or may", exc
     except CredentialChangedError as exc:
         stored = credentials.get(credential.name)
         ours = stored is not None and stored.org == credential.org

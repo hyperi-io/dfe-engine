@@ -28,8 +28,10 @@ counts due-and-unclaimed hunts with the SAME arithmetic the worker uses
 (``latest_fire``): for interval I and offset P, boundary = now // I * I, fire =
 boundary + P once now >= boundary + P, else boundary + P - I, and the hunt is due iff
 
-    watermark < fire       # that fire is not already completed
+    (watermark < fire      # that fire is not already completed
+     OR a pending run-now) # an operator asked and the watermark has not passed it
     AND no active lease    # it is not currently running
+    AND not auto-disabled  # the runner has not stopped it
 
 That parity with the worker's own skip conditions (``runner.tick``) is what makes
 scale-to-zero safe: KEDA wakes a worker precisely when one would find work, and scales
@@ -47,7 +49,7 @@ from scalo.logger import logger
 
 from dfe_engine.clickhouse.inserts import keep_identical_rows
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.hunts.hunt_spec import HuntSpec
+from dfe_engine.hunts.hunt_spec import HuntSpec, unread_of
 from dfe_engine.schema.require import require_objects
 from dfe_engine.settings import PHASE_SPREAD_FRACTION
 
@@ -366,7 +368,7 @@ def publish_schedule(
         )
         if current.get(spec.hunt_id) != (spec.interval_seconds, offset):
             rows.append([spec.hunt_id, spec.interval_seconds, offset, 1])
-    gone = set(current) - live_ids
+    gone = set(current) - live_ids - unread_of(specs)
     for hunt_id in gone:
         rows.append([hunt_id, 0, 0, 0])  # tombstone: enabled=0, filtered before any intDiv
     if rows:
@@ -385,8 +387,37 @@ def publish_schedule(
     return len(live_ids)
 
 
+# The runner's stop on a hunt is its own hunt_state row, keyed ``<hunt_id>#stopped``, so
+# the counter row's read-then-write never carries it and no overrun can overwrite it.
+STOP_MARK = "#stopped"
+
+
+def pending_runs_sql(qdb: str, *, now: str = "{now:Int64}") -> str:
+    """Each run-now still to serve, as ``hunt_id, fire``, as of *now*.
+
+    A request whose fire the watermark has passed is served, by that fire or a later
+    one, so it is not pending. The runner, the run status and KEDA read the same rows.
+
+    Args:
+        qdb: The quoted data database.
+        now: The SQL for the time in epoch seconds, a bound parameter by default.
+    """
+    return (
+        "SELECT r.hunt_id AS hunt_id, r.fire AS fire FROM ("  # noqa: S608 - quoted configured database, values bound
+        "SELECT hunt_id, fire FROM ("
+        "SELECT hunt_id, fire, argMax(status, updated) AS status "
+        f"FROM {qdb}.hunt_run GROUP BY hunt_id, fire) WHERE status = 'requested'"
+        ") r LEFT JOIN (SELECT hunt_id, argMax(watermark, updated) AS wm "
+        f"FROM {qdb}.hunt_watermark GROUP BY hunt_id) w USING (hunt_id) "
+        f"WHERE r.fire <= {now} AND coalesce(w.wm, 0) < r.fire"
+    )
+
+
 def due_query(database: str) -> str:
     """The KEDA ClickHouse-scaler query: hunts due and unclaimed, or owing an alert that is due.
+
+    A run-now still to serve makes its hunt due, and a hunt the runner has stopped is
+    never due, as the runner's tick reads them.
 
     An owed alert counts, or a runner scaled to zero would never send it. The hunt
     half is pure-SQL parity with latest_fire + runner.tick's skip conditions. The
@@ -397,6 +428,12 @@ def due_query(database: str) -> str:
     current = "(intDiv(toInt64(now()), s.interval_seconds) * s.interval_seconds + s.phase_offset)"
     fire = f"if(toInt64(now()) >= {current}, {current}, {current} - s.interval_seconds)"
     db = quote_identifier(database)
+    requested = pending_runs_sql(db, now="toInt64(now())")
+    stopped = (
+        f"SELECT substring(hunt_id, 1, length(hunt_id) - {len(STOP_MARK)}) "  # noqa: S608 - quoted configured database
+        f"FROM {db}.hunt_state WHERE endsWith(hunt_id, '{STOP_MARK}') GROUP BY hunt_id "
+        "HAVING tupleElement(argMax(tuple(auto_disabled_at), updated), 1) IS NOT NULL"
+    )
     return (
         "SELECT count() AS due FROM ("  # noqa: S608 - quoted configured database
         "SELECT s.hunt_id AS hunt_id FROM ("
@@ -408,8 +445,10 @@ def due_query(database: str) -> str:
         f"FROM {db}.hunt_watermark GROUP BY hunt_id) w USING (hunt_id) "
         "LEFT JOIN (SELECT hunt_id, argMax(lease_until, claimed) AS lu "
         f"FROM {db}.hunt_lease GROUP BY hunt_id) l USING (hunt_id) "
-        f"WHERE coalesce(w.wm, 0) < {fire} "
+        f"WHERE (coalesce(w.wm, 0) < {fire} "
+        f"OR s.hunt_id IN (SELECT hunt_id FROM ({requested}))) "
         "AND coalesce(l.lu, 0) <= toInt64(now()) "
+        f"AND s.hunt_id NOT IN ({stopped}) "
         "UNION DISTINCT "
         # Keeps the FINAL read to the keys that ever waited.
         f"SELECT hunt_id FROM {db}.hunt_run FINAL WHERE (hunt_id, fire) IN "

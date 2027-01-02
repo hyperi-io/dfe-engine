@@ -781,14 +781,20 @@ class ActionStore:
         override: bool = False,
         branch: str = "",
         told: Told = _whole_reason,
+        base_revision: str | None = None,
     ) -> InvokeResult:
         """Apply all of an action's changes atomically (or preview with dry_run).
 
         ``params`` are checked against the action's declared constraints
         (InvalidParamsError on violation) and substituted into change values
         before any validation or write. ``told`` words a reason taken from a stored
-        document for the caller.
+        document for the caller. ``base_revision`` is the head the caller judged the
+        action at, and unset is the head this call reads it at.
+
+        Raises:
+            ConcurrencyConflictError: The head moved off that revision, so nothing is written.
         """
+        base = base_revision or self._crud.head_revision()
         action = self.get(name)
         resolved = resolve_params(action, params, masked=self.masked_params(action))
         docs, diff, _ = self._walk(
@@ -807,7 +813,11 @@ class ActionStore:
 
         items = [(cls, nm, doc) for (cls, nm), doc in docs.items()]
         res = self._crud.put_many(
-            items, actor, f"action({action.name}): invoke by {actor}", branch=branch
+            items,
+            actor,
+            f"action({action.name}): invoke by {actor}",
+            branch=branch,
+            base_revision=base,
         )
         return InvokeResult(
             dry_run=False,

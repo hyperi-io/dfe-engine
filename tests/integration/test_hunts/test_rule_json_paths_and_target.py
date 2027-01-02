@@ -115,7 +115,7 @@ def test_the_target_check_reads_system_columns(ch_client, database, results_tabl
     [
         (
             "Distributed",
-            "TABLE {name} AS {db}.detection ENGINE = Distributed('default', '{db}', 'detection')",
+            "TABLE {name} AS {db}.detection ENGINE = Distributed('{{cluster}}', '{db}', 'detection')",
         ),
         ("Merge", "TABLE {name} AS {db}.detection ENGINE = Merge('{db}', '^detection$')"),
         ("View", "VIEW {name} AS SELECT * FROM {db}.detection"),
@@ -128,5 +128,5 @@ def test_a_results_table_the_runner_could_never_write_to_is_named(
 
     assert _service(ch_client, database).target_error(database, "other") == (
         f"{database}.other has the {engine} engine, and the runner writes detections only to a "
-        "MergeTree table"
+        "MergeTree table or a materialized view"
     )

@@ -33,6 +33,7 @@ from dfe_engine.sigma.nodes import (
     Node,
     Not,
     Number,
+    SameAs,
     Text,
     Truth,
 )
@@ -859,3 +860,60 @@ def test_no_code_here_names_a_field_of_a_standard():
         if (hits := dotted.findall(path.read_text(encoding="utf-8")))
     }
     assert found == {}
+
+
+def _rule_of(category: str, detection: dict) -> SigmaRule:
+    return SigmaRule.from_dict(
+        {
+            "title": "t",
+            "logsource": {"category": category, "product": "windows"},
+            "detection": {"selection": detection, "condition": "selection"},
+        }
+    )
+
+
+def test_a_field_the_standard_refuses_leaves_the_other_rules_renamed():
+    rule = _rule_of("process_creation", {"CommandLine|contains": "x"})
+    fields = _fields({"c": "String"}, "cim", own={"NoSuchField": "c"})
+
+    assert rule_condition(rule, fields.renaming(rule.logsource))
+
+
+@pytest.mark.parametrize("column", ["c", "NoSuchField"])
+def test_a_field_the_standard_refuses_is_read_where_the_source_maps_it(column):
+    fields = _fields({column: "String"}, "cim", own={"NoSuchField": column})
+    found = _tested(fields, {"NoSuchField": "x"}, **PROCESS_RULE)
+    assert found == Text(marked("NoSuchField"), ("x",))
+
+
+def test_a_field_the_source_maps_is_compared_with_the_standards_name_of_another():
+    fields = _fields(JSON | {"img": "String"}, "cim", own={"Image": "img"})
+    found = _tested(fields, {"Image|fieldref": "ParentImage"}, **PROCESS_RULE)
+    assert found == SameAs(marked("Image"), "parent_process_path", "whole", cased=False)
+
+
+@pytest.mark.parametrize(
+    ("own", "detection"),
+    [
+        ({}, {"TargetUserName|fieldref": "User"}),
+        ({}, {"User|fieldref": "TargetUserName"}),
+        ({"Image": "img"}, {"Image|fieldref": "User"}),
+    ],
+    ids=["the_reference", "the_field", "beside_the_sources_own"],
+)
+def test_a_comparison_with_a_field_of_lost_values_is_refused(own, detection):
+    fields = _fields(JSON | {"img": "String"}, own=own)
+    with pytest.raises(UnknownValueError, match="every User value"):
+        _tested(fields, detection, **PROCESS_RULE)
+
+
+def test_a_comparison_with_a_field_the_source_holds_itself_is_not_refused():
+    fields = _fields(JSON | {"account": "String"}, own={"User": "account"})
+    found = _tested(fields, {"TargetUserName|fieldref": "User"}, **PROCESS_RULE)
+    read = "winlog.event_data.TargetUserName"
+    assert found == SameAs(read, marked("User"), "whole", cased=False)
+
+
+@pytest.mark.parametrize("name", ["", "a`b"])
+def test_a_name_no_json_path_can_spell_is_a_field_the_source_lacks(name):
+    assert name not in _fields(JSON)

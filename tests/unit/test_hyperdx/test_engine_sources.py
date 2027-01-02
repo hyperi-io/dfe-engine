@@ -40,6 +40,7 @@ from tests.unit.test_source.factories import make_source_registry
 NOT_REGISTERED = "HyperDX engine sources not registered, trying again until they are"
 REGISTERED = "HyperDX engine sources registered"
 NO_COLUMNS = "HyperDX source skipped, its deploy kept no columns, so deploy it again"
+NOT_LOADED = "HyperDX source skipped, its deploy record does not load"
 ENGINE_SOURCES = ["all_sources", "dlq"]
 
 
@@ -329,6 +330,57 @@ class TestLoadDeployedSources:
             [(entry.source.source, entry.columns) for entry in loaded],
             [e["source"] for e in audit_events if e["event"] == NO_COLUMNS],
         ) == ([("cisco-asa", ("_timestamp_load", "_json"))], ["fortinet"])
+
+    @pytest.mark.parametrize(
+        "record",
+        ["versions: [", "- a list", "source: another\n"],
+        ids=["not YAML", "not a mapping", "another source's"],
+    )
+    def test_a_deploy_record_that_does_not_load_skips_its_source_alone(
+        self, record: str, audit_events: list[dict], settings: DFESettings
+    ):
+        for name in ("cisco-asa", "fortinet"):
+            self._deploy(columns=["_json"], deployed_version="1.0.0", name=name, settings=settings)
+        store = SourceDeploymentStore.from_settings(settings)
+        (store.deploys_dir / "cisco-asa.yaml").write_text(record, encoding="utf-8")
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+
+        loaded = load_deployed_sources(registry=registry, settings=settings)
+
+        assert (
+            [entry.source.source for entry in loaded],
+            [e["source"] for e in audit_events if e["event"] == NOT_LOADED],
+        ) == (["fortinet"], ["cisco-asa"])
+
+    async def test_a_source_whose_record_is_repaired_arrives_on_the_next_attempt(
+        self, settings: DFESettings
+    ):
+        for name in ("cisco-asa", "fortinet"):
+            self._deploy(
+                columns=["_timestamp_load", "_json"],
+                deployed_version="1.0.0",
+                name=name,
+                settings=settings,
+            )
+        record = SourceDeploymentStore.from_settings(settings).deploys_dir / "cisco-asa.yaml"
+        whole = record.read_text(encoding="utf-8")
+        record.write_text("versions: [", encoding="utf-8")
+        registry = make_source_registry(sources_directory=Path(settings.source.sources_dir))
+        client = make_fake_hyperdx()
+        registration = make_engine_sources_registration(
+            client=client,
+            deployed_sources=functools.partial(
+                load_deployed_sources, registry=registry, settings=settings
+            ),
+        )
+
+        broken = await registration.attempt()
+        sent = {"cisco-asa", "fortinet"} & set(client.sources)
+        record.write_text(whole, encoding="utf-8")
+        repaired = await registration.attempt()
+
+        assert (broken, sent, repaired) == (False, {"fortinet"}, True)
+        assert "cisco-asa" in client.sources
 
     @pytest.mark.parametrize(
         "columns",

@@ -92,7 +92,7 @@ class Score:
     Attributes:
         missed: Cases the rule matches and the SQL doesn't.
         false: Cases the SQL matches and the rule doesn't.
-        error: Why the rule has no SQL result, if it has none.
+        error: Why the rule has no SQL result, or why its result can't be right.
         exercised: Whether any case matches the rule at all.
     """
 
@@ -369,7 +369,8 @@ def score(
         check=False,
     )
     lines = map(json.loads, done.stdout.splitlines())
-    answers = {n: found for n, found, *unknown in lines if not any(unknown)}
+    # A server setting may quote the 64-bit count, so "0" is read as a number.
+    answers = {n: found for n, found, *unknown in lines if not any(map(int, unknown))}
     if answers.pop(_LOADED, None) != [sum(map(len, judged))]:
         raise RuntimeError(f"clickhouse-local didn't load the events: {done.stderr[:2000]}")
     compiled = {r for rules, _ in queries for r in rules}
@@ -389,4 +390,6 @@ def _compare(rule: Sequence[Case], hits: Counter[int] | None, *, compiled: bool)
             result.missed.append(case)
         elif hits[number] > case.matches:
             result.false.append(case)
+    if any(number not in range(len(rule)) for number in hits):
+        result.error = "the query found a case the rule doesn't have"
     return result

@@ -15,7 +15,7 @@ rule (:func:`read_settings`), so a change needs no restart.
 
 import reprlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 
@@ -69,8 +69,9 @@ def _fault(doc: object) -> str | None:
 def read_settings(root: Path) -> StoredMode:
     """The mode the deploy repo checkout at *root* stores, by the rule every reader uses.
 
-    A missing file is the simple schedule. A file that can't be read, holds no mapping
-    or names no known mode is the simple schedule too, logged as an error.
+    A missing file is the simple schedule. A file that isn't YAML, holds no mapping or
+    names no known mode is the simple schedule too, logged as an error. A read the
+    filesystem refuses keeps the settings last read.
     """
     global _last
     stored = default_registry().get(CLASS)
@@ -88,7 +89,17 @@ def read_settings(root: Path) -> StoredMode:
     except FileNotFoundError:
         if not root.is_dir():  # a checkout swapped away is not a missing file
             return _last
-    except Exception as exc:  # OSError, a decode error, or ruamel's parser errors
+    except OSError as exc:  # says nothing of the content, so the mode last read stands
+        reason = f"{name} can't be read: {exc.strerror or type(exc).__name__}"
+        if reason != _last.error:
+            logger.error(
+                "hunt schedule settings file not readable; the settings last read are kept",
+                reason=reason,
+                cause=str(exc),
+            )
+        _last = replace(_last, error=reason)
+        return _last
+    except Exception as exc:  # a decode error, or ruamel's parser errors
         found, cause = StoredMode(error=f"{name} can't be read as YAML"), str(exc)
     if found.error and found.error != _last.error:
         logger.error(

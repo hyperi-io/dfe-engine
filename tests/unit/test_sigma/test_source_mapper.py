@@ -58,6 +58,12 @@ def _view(taxonomy: str | None = "windows", **kwargs) -> SourceView:
             True,
             id="declared_category_with_no_product",
         ),
+        pytest.param(
+            _view(log_sources=[{"category": "process_creation", "service": "", "where": []}]),
+            {"category": "process_creation"},
+            True,
+            id="an_empty_facet_is_an_unset_one",
+        ),
     ],
 )
 def test_a_source_takes_the_rules_of_its_log_sources(view, wanted, taken):

@@ -1618,6 +1618,22 @@ class GitopsRepo:
             return self._take_head(pending) or self.head_revision() == pending
 
     @contextmanager
+    def settled(self) -> Generator[bool]:
+        """Take the remote's head with no write in flight, and yield whether it answered.
+
+        False too while what a failed rollback left in the working tree can't be undone.
+        A read inside the block sees no commit that is still being pushed, so use it to
+        act on what main no longer holds.
+        """
+        with self._write_lock:
+            try:
+                self._require_recovered()
+                recovered = True
+            except GitopsUnavailableError:
+                recovered = False
+            yield recovered and self.follow_remote()
+
+    @contextmanager
     def read_locked(self) -> Generator[None]:
         """Hold the working tree still while the caller reads it.
 

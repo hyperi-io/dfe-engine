@@ -10,16 +10,18 @@
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from dfe_engine.api.deps import _registries
+from dfe_engine.api.v1 import packs as packs_module
 from dfe_engine.api.v1 import sources as sources_module
 from dfe_engine.appmgmt import AppInstance, derived, instances
 from dfe_engine.gitcrud import GitCrud
-from dfe_engine.gitcrud.engine import ConcurrencyConflictError
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitcrud.engine import ConcurrencyConflictError, DeployRepoBusyError
+from dfe_engine.gitops.repo import GitopsRepo, GitopsUnavailableError
 from dfe_engine.governance.ch.models import org_user_name
 from dfe_engine.hunts.rule_creation_service import RuleCreationService
 from dfe_engine.source.models import landing_topic
@@ -674,8 +676,17 @@ def test_what_the_console_did_not_take_is_named_and_tried_again(
         lambda whole: yaml_dump_string(
             {**whole, "console": [{**held, "kind": "dashboard"} for held in whole["console"]]}
         ),
+        lambda whole: yaml_dump_string(
+            {
+                **whole,
+                "console": [
+                    {**held, "doc": {**held["doc"], "marks": {1: "a", "b": 2}}}
+                    for held in whole["console"]
+                ],
+            }
+        ),
     ],
-    ids=["not-yaml", "cut-short", "another-kind"],
+    ids=["not-yaml", "cut-short", "another-kind", "keys-of-two-types"],
 )
 def test_the_console_keeps_a_pack_whose_record_broke(
     bench: Bench,
@@ -751,6 +762,26 @@ def test_the_console_keeps_a_pack_main_may_still_have(
     assert (behind in outcome.waiting) is (fault == "remote-away")
 
 
+def test_a_pack_installed_again_as_the_console_drops_it_is_put_back(
+    bench: Bench, backends: Backends, console: FakeHyperDX, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.install(BAKERY)
+    bench.settle()
+    record = bench.crud.get("packs", BAKERY)
+    bench.ok(bench.act(BAKERY, "remove"))
+    delete = console.delete_pack
+
+    async def meanwhile(name: str) -> Any:
+        bench.crud.put("packs", BAKERY, record, "another engine")
+        return await delete(name)
+
+    monkeypatch.setattr(console, "delete_pack", meanwhile)
+
+    bench.settle()
+
+    assert list(console.packs) == [BAKERY]
+
+
 def test_no_change_or_pass_waits_on_the_deploy_repo_on_the_event_loop(
     bench: Bench, backends: Backends, console: FakeHyperDX, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -795,3 +826,29 @@ def test_the_engine_runs_the_pass_by_itself_after_a_commit(running_bench: Bench)
             break
         trigger.wait_idle(0.1)
     assert BAKERY in console.packs
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [GitopsUnavailableError("no answer"), DeployRepoBusyError("busy")],
+    ids=["remote-down", "repo-busy"],
+)
+def test_an_install_answers_though_a_gone_org_cant_be_taken_off(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, raised: Exception
+) -> None:
+    def refuse(**_kwargs: Any) -> None:
+        raise raised
+
+    refreshed: list[Any] = []
+    asked: list[bool] = []
+    trigger = SimpleNamespace(request=lambda: asked.append(True))
+
+    # Undone before the app shuts down, which closes the real trigger.
+    with monkeypatch.context() as patch:
+        patch.setattr(packs_module, "take_gone_orgs_off_packs", refuse)
+        patch.setattr(packs_module, "refresh_pushed", lambda *args: refreshed.append(args))
+        patch.setattr(bench.app.state, "merged_deploy_converge", trigger)
+        answer = bench.install(BAKERY)
+
+    assert "may still be named on it" in answer["warnings"][-1]
+    assert (len(refreshed), asked[-1:]) == (1, [True])

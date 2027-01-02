@@ -140,6 +140,8 @@ class TestValidatorSchedulingFields:
             (None, {"mode": "rate", "interval": "5m"}, True),
             (None, {"mode": "rate", "interval": "9" * 310}, False),
             (None, {"mode": "rate", "cron": "4000d"}, False),
+            ("0", None, False),
+            (None, {"mode": "rate", "interval": 0}, False),
         ],
     )
     def test_cron_checked_as_the_runner_reads_it(self, rule_dir, cron, schedule, accepted):

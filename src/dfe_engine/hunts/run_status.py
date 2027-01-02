@@ -26,12 +26,12 @@ from a lease that only exists while a hunt is mid-execution.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any
 
 from dfe_engine.clickhouse.quoting import quote_identifier
-from dfe_engine.hunts.ch_coordinator import RULE_MARK, STOP_MARK, pending_runs_sql
+from dfe_engine.hunts.ch_coordinator import RULE_MARK
 from dfe_engine.hunts.run_alert import AlertStatus
+from dfe_engine.hunts.schedule import STOP_MARK, pending_runs_sql
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,28 +173,21 @@ def clear_auto_disable(ch: Any, database: str, hunt_id: str) -> None:
     """Write the hunt's stop marker row with a NULL time, which lifts the runner's stop.
 
     The stop is its own row, keyed ``<hunt_id>#stopped``, so the overrun counters are
-    untouched and there is no read to race the runner. The row carries its own
-    ``updated``: ClickHouse drops an insert block identical to a recent one on a
-    replicated table, and a clear left to the column default is the same block every
-    time, so the second clear of a hunt in its lifetime would never land.
+    untouched and there is no read to race the runner. ClickHouse stamps ``updated``,
+    as it does on the stop's row, and the stamp also keeps a replicated table from
+    dropping a second clear as a duplicate insert block.
 
     Args:
-        ch: a ClickHouse client exposing ``insert``.
+        ch: a ClickHouse client exposing ``command``.
         database: the data database the coordination tables live in.
         hunt_id: the hunt to re-enable.
     """
-    ch.insert(
-        "hunt_state",
-        [[f"{hunt_id}{STOP_MARK}", 0, 0, None, "", datetime.now(UTC)]],
-        column_names=[
-            "hunt_id",
-            "overrun_count",
-            "too_aggressive",
-            "auto_disabled_at",
-            "auto_disabled_reason",
-            "updated",
-        ],
-        database=database,
+    ch.command(
+        f"INSERT INTO {quote_identifier(database)}.hunt_state "
+        "(hunt_id, overrun_count, too_aggressive, auto_disabled_at, "
+        "auto_disabled_reason, updated) "
+        "SELECT {hunt_id:String}, 0, 0, NULL, '', now64(3)",
+        parameters={"hunt_id": f"{hunt_id}{STOP_MARK}"},
     )
 
 

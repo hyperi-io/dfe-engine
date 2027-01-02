@@ -164,6 +164,10 @@ async def push_console(
             break
         if name not in now.broken and not (name in now.good and now.good[name].console):
             left += _refusals(name, await console.delete_pack(name))
+            # An install that landed while the delete ran is put back below.
+            if (after := await read()) and name in after.good and after.good[name].console:
+                wanted[name] = push_body(after.good[name], team_of)
+                del held[name]
     for name, body in wanted.items():
         there = held.get(name, {})
         if not (there.get("applied") is True and there.get("digest") == body["digest"]):

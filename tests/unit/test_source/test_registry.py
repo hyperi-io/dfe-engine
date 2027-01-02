@@ -220,6 +220,42 @@ class TestList:
         registry.save_source(_make_source("broken", match_value="mended"))
         assert registry.get_source("broken").enabled
 
+    @pytest.mark.parametrize("text", ["source: [", "- a"])
+    def test_a_file_that_never_parsed_is_stored_not_absent(self, sources_dir, text: str):
+        (sources_dir / "broken.yaml").write_text(text, encoding="utf-8")
+        registry = SourceRegistry(sources_directory=sources_dir, writable=True)
+        try:
+            assert registry.stored_names() == ["broken"]
+            assert registry.source_exists("broken")
+            with pytest.raises(SourceUnreadableError, match="'broken' can't be read"):
+                registry.get_source("broken")
+            assert registry.get_all_sources() == []
+        finally:
+            registry.close()
+
+    @pytest.mark.parametrize(
+        ("text", "named"),
+        [
+            ("source: broken\nmatch: {field: a, value: b}\nversions: [1]\n", "versions"),
+            ("source: broken\ntransform: {}\nversions: 5\n", "versions"),
+            (
+                "source: broken\nmatch: {field: a, value: b}\n"
+                "transform: {engine: elastic, conf: {since: 2026-01-01}}\n",
+                "conf",
+            ),
+        ],
+    )
+    def test_a_wrongly_shaped_collection_stops_only_its_own_source(
+        self, registry: SourceRegistry, sources_dir, text: str, named: str
+    ):
+        registry.save_source(_make_source("filebeat", match_value="filebeat"))
+        (sources_dir / "broken.yaml").write_text(text, encoding="utf-8")
+        registry._require_store()._refresh_all()
+
+        assert [s.source for s in registry.get_all_sources()] == ["filebeat"]
+        with pytest.raises(SourceUnreadableError, match=f"'broken' can't be read: .*{named}"):
+            registry.get_source("broken")
+
     def test_a_file_that_declares_another_source_is_not_read_as_either(
         self, registry: SourceRegistry, sources_dir
     ):

@@ -241,6 +241,13 @@ class TestReportingAStandingProblemOnce:
     def _logged(events: list[dict], group: str) -> list[str]:
         return [e["event"] for e in events if e.get("group") == group]
 
+    def test_a_deleted_groups_problem_is_forgotten(self, audit_events):
+        derive_group_bindings([_group("g", org_ids=["nope"])], [_org("acme")])
+        derive_group_bindings([], [_org("acme")])
+        derive_group_bindings([_group("g", org_ids=["nope"])], [_org("acme")])
+
+        assert len(self._logged(audit_events, "g")) == 2
+
     @pytest.mark.parametrize(
         ("group", "orgs"),
         [

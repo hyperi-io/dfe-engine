@@ -9,12 +9,14 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from dfe_engine.auth.api_keys import APIKey, APIKeyStore
+from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -487,3 +489,47 @@ class TestKeyShownOnce:
 
         for k in store.list():
             assert long_token not in str(k.model_dump())
+
+
+class TestShortTokens:
+    def test_no_two_keys_share_a_short_token(self, store, monkeypatch) -> None:
+        minted = iter([("aaaaaaaa", "k1", "h1"), ("aaaaaaaa", "k2", "h2")])
+        spare = ("bbbbbbbb", "k3", "h3")
+        monkeypatch.setattr(
+            "dfe_engine.auth.api_keys.mint_token", lambda _kind: next(minted, spare)
+        )
+
+        store.create("first")
+        second, _ = store.create("second")
+
+        assert second.short_token == "bbbbbbbb"
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root lists any folder")
+    def test_a_folder_that_cannot_be_listed_is_not_read_as_empty(self, store) -> None:
+        store.create("ci")
+        store._keys_dir.chmod(0o300)
+        try:
+            with pytest.raises(PermissionError):
+                store.list()
+        finally:
+            store._keys_dir.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda store, key: store.create("second"),
+        lambda store, key: store.revoke(key.short_token),
+        lambda store, key: store.remove_groups("first", ["ops"]),
+    ],
+    ids=["create", "revoke", "remove_groups"],
+)
+def test_a_write_waits_for_another_engines(write, store: APIKeyStore) -> None:
+    key, _ = store.create("first", groups=["ops", "dev"])
+    store._lock = CredentialLock(store._keys_dir / ".lock", timeout_seconds=0.1)
+    other = CredentialLock(store._keys_dir / ".lock")
+
+    with other, pytest.raises(CredentialLockError):
+        write(store, key)
+
+    assert [(k.name, k.groups) for k in store.list()] == [("first", ["ops", "dev"])]

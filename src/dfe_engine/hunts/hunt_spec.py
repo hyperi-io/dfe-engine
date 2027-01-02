@@ -7,12 +7,31 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """Hunt definition, as loaded from the gitops config."""
 
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, InstanceOf, field_validator
 
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
 from dfe_engine.hunts.rule_batches import RuleGroup
+
+
+class LoadedSpecs(dict[str, "HuntSpec"]):
+    """The hunts one load built, by id.
+
+    Attributes:
+        unread: Hunts whose file is there but couldn't be read, so nothing is known of them.
+    """
+
+    def __init__(self) -> None:
+        """Start with no hunt loaded."""
+        super().__init__()
+        self.unread: set[str] = set()
+
+
+def unread_of(specs: Mapping[str, HuntSpec]) -> set[str]:
+    """The hunts the load behind *specs* couldn't read, none for a plain mapping."""
+    return specs.unread if isinstance(specs, LoadedSpecs) else set()
 
 
 class HuntStatement(BaseModel):

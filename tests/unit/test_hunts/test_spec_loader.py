@@ -13,6 +13,7 @@ hunt_id (never an in-file id), rate schedules resolve to interval_seconds, ancho
 and malformed hunts are skipped per-file without sinking the rest of the load.
 """
 
+import os
 from pathlib import Path
 
 import pytest
@@ -86,6 +87,31 @@ def test_malformed_hunt_skipped_but_sibling_loads(tmp_path: Path):
     assert "broken" not in specs
     assert "good" in specs
     assert specs["good"].interval_seconds == 300
+
+
+def test_a_hunt_file_that_cannot_be_read_is_unread_not_gone(tmp_path: Path):
+    _write(tmp_path, "a", "cron: '*/5 * * * *'\nquery: SELECT 1 WHERE {window}\n")
+    _write(tmp_path, "broken", "cron: [\n")
+    (tmp_path / "locked.yaml").mkdir()  # there, and reading it raises OSError
+
+    specs = load_specs(tmp_path)
+
+    assert set(specs) == {"a"}
+    assert specs.unread == {"locked"}
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory of any mode")
+def test_a_hunts_directory_that_cannot_be_listed_fails_the_load(tmp_path: Path):
+    hunts = tmp_path / "hunts"
+    hunts.mkdir()
+    _write(hunts, "a", "cron: '*/5 * * * *'\nquery: SELECT 1 WHERE {window}\n")
+    hunts.chmod(0o100)
+
+    try:
+        with pytest.raises(PermissionError):
+            load_specs(hunts)
+    finally:
+        hunts.chmod(0o700)
 
 
 def test_zero_interval_is_skipped(tmp_path: Path):

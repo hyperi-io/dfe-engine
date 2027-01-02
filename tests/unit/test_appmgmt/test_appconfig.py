@@ -13,8 +13,10 @@ so proving the overlay changed would prove nothing.
 """
 
 import dataclasses
+import errno
 import os
 import shutil
+import threading
 import uuid
 from pathlib import Path
 
@@ -804,6 +806,52 @@ class TestOneContainerForEverySource:
         assert removed == [f"{FETCHER}-old-a", f"{FETCHER}-old-b"]
         assert appconfig.REMOVE_HINT in appconfig.restart_hints(rendered)
 
+    @pytest.mark.parametrize("service", [FETCHER, VRL], ids=["shared", "per-instance"])
+    def test_a_render_that_may_not_prune_keeps_what_an_instance_it_lacks_left(
+        self, crud, tmp_path, service
+    ):
+        settings = _settings(tmp_path)
+        env_dir = Path(settings.deployment.app_env_dir)
+        env_dir.mkdir(parents=True)
+        _index(settings, service).write_text("unseen\n", encoding="utf-8")
+        env = env_dir / f"{service}-unseen{appconfig.CUSTOM_ENV_SUFFIX}"
+        env.write_text("KEY=1\n", encoding="utf-8")
+        _app_dir(settings, service, "unseen").mkdir(parents=True)
+
+        rendered = appconfig.render(crud, settings, prune=False)
+
+        assert _index(settings, service).read_text(encoding="utf-8") == "unseen\n"
+        assert env.exists()
+        assert _app_dir(settings, service, "unseen").is_dir()
+        assert not [r for r in rendered if r.removed]
+
+    @pytest.mark.parametrize("here", [["wikipedia"], []], ids=["another", "none"])
+    def test_a_render_that_may_not_prune_keeps_the_sources_this_clone_lacks(
+        self, crud, tmp_path, here
+    ):
+        settings = _settings(tmp_path)
+        unseen = _fetch(crud, "github-releases")
+        appconfig.render(crud, settings)
+        crud.delete(instances.HELMVARS_CLASS, unseen.overlay_name, ACTOR, message="test: rm")
+        for name in here:
+            _fetch(crud, name)
+
+        appconfig.render(crud, settings, prune=False)
+
+        assert _rendered(settings, FETCHER)["sources"]["rest"] == {
+            name: {"topic": name} for name in ["github-releases", *here]
+        }
+
+    def test_a_render_that_may_not_prune_adds_a_new_instance_to_the_index(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        Path(settings.deployment.app_env_dir).mkdir(parents=True)
+        _index(settings, VRL).write_text("unseen\n", encoding="utf-8")
+        _deploy(crud, VRL, "edge")
+
+        appconfig.render(crud, settings, prune=False)
+
+        assert _index(settings, VRL).read_text(encoding="utf-8") == "edge\nunseen\n"
+
     def test_a_kubernetes_deployment_renders_nothing_for_it(self, crud, tmp_path):
         # The chart renders one deployment per overlay there, unchanged.
         settings = _settings(tmp_path, target="kubernetes")
@@ -1292,6 +1340,82 @@ class TestWhatTakingTheChangeCosts:
         appconfig.drop_listener_restarts(settings, read[1])
 
         assert kept == read[1]
+        assert appconfig.listener_restarts(settings) == {}
+
+    def test_a_restart_is_recorded_before_the_config_that_needs_it(
+        self, crud, tmp_path, monkeypatch
+    ):
+        settings = _settings(tmp_path)
+        app = _deploy(crud, RECEIVER, config__grpc__auth__mode="none")
+        appconfig.render(crud, settings)
+        doc = instances.read_overlay(crud, app)
+        set_path(doc, "config.grpc.auth.mode", "bearer")
+        _put(crud, app, doc)
+        real = appconfig._atomic_write
+
+        def stop_at_the_config(path, content):
+            if path.name != ".listener-restarts.yaml":
+                raise OSError("stopped")
+            real(path, content)
+
+        monkeypatch.setattr(appconfig, "_atomic_write", stop_at_the_config)
+        with pytest.raises(OSError, match="stopped"):
+            appconfig.render(crud, settings)
+
+        assert "grpc" in appconfig.listener_restarts(settings)
+
+    @pytest.mark.parametrize("writer", ["drop", "render"])
+    def test_a_writer_of_the_restart_record_waits_for_its_holder(self, crud, tmp_path, writer):
+        settings = _settings(tmp_path)
+        app = _deploy(crud, RECEIVER, config__grpc__auth__mode="none")
+        appconfig.render(crud, settings)
+        doc = instances.read_overlay(crud, app)
+        set_path(doc, "config.grpc.auth.mode", "bearer")
+        _put(crud, app, doc)
+        target, args = {
+            "drop": (appconfig.drop_listener_restarts, (settings, {})),
+            "render": (appconfig.render, (crud, settings)),
+        }[writer]
+        writing = threading.Thread(target=target, args=args)
+
+        with appconfig._restarts_held(appconfig._out_root(settings)):
+            writing.start()
+            writing.join(1)
+            waited = writing.is_alive()
+        writing.join(5)
+
+        assert waited
+        assert not writing.is_alive()
+
+    def test_a_filesystem_that_refuses_the_lock_costs_no_render(self, crud, tmp_path, monkeypatch):
+        settings = _settings(tmp_path)
+        app = _deploy(crud, RECEIVER, config__grpc__auth__mode="none")
+        appconfig.render(crud, settings)
+        doc = instances.read_overlay(crud, app)
+        set_path(doc, "config.grpc.auth.mode", "bearer")
+        _put(crud, app, doc)
+
+        def refuse(_handle, _operation):
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        monkeypatch.setattr(appconfig.fcntl, "flock", refuse)
+        appconfig.render(crud, settings)
+        taken = appconfig.listener_restarts(settings)
+        appconfig.drop_listener_restarts(settings, taken)
+
+        assert "grpc" in taken
+        assert appconfig.listener_restarts(settings) == {}
+
+    @pytest.mark.parametrize("since", ["soon", "[1]"], ids=["not-a-number", "a-list"])
+    def test_a_restart_record_with_no_time_reads_as_none(self, tmp_path, since):
+        settings = _settings(tmp_path)
+        out_root = appconfig._out_root(settings)
+        out_root.mkdir(parents=True, exist_ok=True)
+        (out_root / ".listener-restarts.yaml").write_text(
+            f"grpc: {{since: {since}, command: up, telemetry_name: r}}\n",
+            encoding="utf-8",
+        )
+
         assert appconfig.listener_restarts(settings) == {}
 
     @pytest.mark.parametrize(

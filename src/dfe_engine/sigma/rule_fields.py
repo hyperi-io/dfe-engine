@@ -32,6 +32,7 @@ from dfe_engine.fieldmap.remap_view import JSON_COLUMN, LIST_ITEM, json_missing,
 from dfe_engine.sigma.log_source import log_source_test
 from dfe_engine.sigma.naming import (
     Steps,
+    UnknownMappingError,
     domain_fields,
     log_sources_for,
     marked,
@@ -116,6 +117,7 @@ class RuleFields:
         self._log_sources = log_sources
         self._places = mapped if places is None else places
         self._names: dict[tuple[str | None, ...], dict[str, list[str]]] = {}
+        self._unplaced: set[tuple[tuple[str | None, ...], str]] = set()
         self._split: dict[tuple[str | None, ...], dict[str, str | None]] = {}
 
     def columns_behind(self, texts: Iterable[str]) -> frozenset[str]:
@@ -174,12 +176,20 @@ class RuleFields:
         key = _facets(logsource)
         if key not in self._names:
             fields = sorted({*self._own, *values_fields(self._steps, logsource.product)})
-            self._names[key] = (
-                renamed_to(self._steps, logsource, fields, standard=self._standard)
-                if fields
-                else {}
-            )
+            self._names[key] = self._names_of(logsource, fields) if fields else {}
         return self._names[key]
+
+    def _names_of(self, logsource: SigmaLogSource, fields: list[str]) -> dict[str, list[str]]:
+        """Rename *fields* together, or one at a time where the standard refuses one of them."""
+        try:
+            return renamed_to(self._steps, logsource, fields, standard=self._standard)
+        except UnknownMappingError:
+            raise
+        except SigmaError:
+            if len(fields) == 1:
+                self._unplaced.add((_facets(logsource), fields[0]))
+                return {fields[0]: fields}
+            return {name: self._names_of(logsource, [name])[name] for name in fields}
 
     def _domains(self, logsource: SigmaLogSource) -> dict[str, str | None]:
         """Return the fields split into a domain and a name, each with its domain's, if any."""
@@ -205,10 +215,13 @@ class RuleFields:
     def _moved(self, logsource: SigmaLogSource) -> list[str]:
         """Return the fields the source keeps where the standard doesn't put them."""
         names = self._renamed(logsource)
+        key = _facets(logsource)
+        # A field the standard refused is moved whatever column the source gives it.
         return [
             field
             for field, target in self._own.items()
-            if self._at(target) not in [self._read(name, self._places) for name in names[field]]
+            if (key, field) in self._unplaced
+            or self._at(target) not in [self._read(name, self._places) for name in names[field]]
         ]
 
     def _holds(self, logsource: SigmaLogSource) -> set[str]:
@@ -249,7 +262,8 @@ class RuleFields:
         for column in (plain, plain.replace(".", "_")):
             if column in self._table:
                 return self._column(column, position)
-        return self._inside(name)
+        # A rule may write a name no JSON path can spell.
+        return None if not name or "`" in name else self._inside(name)
 
     def _at(self, target: str | FieldTarget, position: int | None = None) -> Column | None:
         if isinstance(target, str):

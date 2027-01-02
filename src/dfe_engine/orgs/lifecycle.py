@@ -51,7 +51,7 @@ from dfe_engine.orgs.bound_records import (
 )
 from dfe_engine.orgs.ingest_credentials import IngestListener, RecordNotChangedError
 from dfe_engine.orgs.models import Org
-from dfe_engine.orgs.registry import OrgRegistry
+from dfe_engine.orgs.registry import OrgIdsMovedError, OrgRegistry
 from dfe_engine.orgs.role_groups import (
     drop_org_role_groups,
     ensure_org_role_groups,
@@ -296,20 +296,29 @@ class OrgLifecycleManager:
             org = self._registry.get(name)
             if org is None:
                 raise KeyError(name)
-            tenant_ids = org_tenant_ids(org)
-            try:
-                # Stored ahead of the record going, so a delete cut short is known after a restart.
-                with self._registry.deletes.marking(name, tenant_ids) as dropped:
-                    self._delete_marked(
-                        name,
-                        admin_id=admin_id,
-                        held=held,
-                        removed=removed,
-                        tenant_ids=list(dict.fromkeys([*dropped, *tenant_ids])),
-                        dropped=dropped,
-                    )
-            except MarkNotStoredError as exc:
-                raise RecordNotChangedError(f"Org '{name}' not removed") from exc
+            while True:
+                tenant_ids = org_tenant_ids(org)
+                try:
+                    # Stored ahead of the record going, so a delete cut short is known after a restart.
+                    with self._registry.deletes.marking(name, tenant_ids) as dropped:
+                        self._delete_marked(
+                            name,
+                            admin_id=admin_id,
+                            held=held,
+                            read=org,
+                            removed=removed,
+                            tenant_ids=list(dict.fromkeys([*dropped, *tenant_ids])),
+                            dropped=dropped,
+                        )
+                    return
+                except MarkNotStoredError as exc:
+                    raise RecordNotChangedError(f"Org '{name}' not removed") from exc
+                except OrgIdsMovedError:
+                    # Another engine's update landed, so its ids are marked too.
+                    now = self._registry.get(name)
+                    if now is None or now.created_at != org.created_at:
+                        raise KeyError(name) from None
+                    org = now
 
     def _delete_marked(
         self,
@@ -317,6 +326,7 @@ class OrgLifecycleManager:
         *,
         admin_id: str,
         held: frozenset[IngestListener],
+        read: Org,
         removed: list[str],
         tenant_ids: list[str],
         dropped: list[str],
@@ -326,9 +336,10 @@ class OrgLifecycleManager:
         *dropped* is what an unfinished update had noted, which a refused delete leaves marked.
         """
         try:
-            self._registry.delete(name, held=held)
-        except Exception:
-            if self._registry.holds(name) and not dropped:
+            self._registry.delete(name, held=held, read=read)
+        except Exception as exc:
+            # A KeyError means the org read is gone, so a mark this call made covers nothing.
+            if (isinstance(exc, KeyError) or self._registry.holds(name)) and not dropped:
                 self._registry.deletes.remove(name)
             raise
         audit_org_change(admin_id=admin_id, org_name=name, change="deleted")

@@ -387,8 +387,36 @@ def _no_saved_objects_cleared_in_a_real_clickhouse(request, monkeypatch):
 
     from dfe_engine.repository.clearer import SavedObjects
 
-    server = FakeRepositoryCH(applied={("dfe", "repository")})
-    monkeypatch.setattr(SavedObjects, "client", lambda _self: server)
+    def _stand_in(saved: SavedObjects) -> FakeRepositoryCH:
+        database = saved._settings.clickhouse.effective_data_database
+        return FakeRepositoryCH(applied={(database, "repository")})
+
+    monkeypatch.setattr(SavedObjects, "client", _stand_in)
+
+
+@pytest.fixture(autouse=True)
+def _no_hunt_schedule_published_to_a_real_clickhouse(request, monkeypatch):
+    """Test-session guard: no unit test publishes a hunt schedule to a real ClickHouse.
+
+    A publish switches off the scheduled hunts the test did not store. A client of the
+    engine's own classes is refused, and a test's stand-in still takes the publish.
+    """
+    if any(request.node.get_closest_marker(m) for m in REAL_INFRA_MARKERS):
+        return
+
+    from clickhouse_connect.driver.client import Client
+
+    import dfe_engine.hunts.schedule_publish as _publish
+    from dfe_engine.clickhouse.clickhouse_manager import ClickHouseClientWrapper
+
+    real_publish = _publish.publish_hunt_schedule
+
+    def _guarded(client, *args, **kwargs):
+        if isinstance(client, Client | ClickHouseClientWrapper):
+            raise RuntimeError("unit tests do not publish to a ClickHouse (conftest guard)")
+        return real_publish(client, *args, **kwargs)
+
+    monkeypatch.setattr(_publish, "publish_hunt_schedule", _guarded)
 
 
 @pytest.fixture(autouse=True)

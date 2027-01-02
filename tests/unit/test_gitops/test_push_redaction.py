@@ -38,6 +38,7 @@ from dfe_engine.gitops.dulwich_auth import (
     RedactingErrStream,
     authed_https_url,
     redact_credentials,
+    remove_reflogs,
 )
 from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
 from tests.support.loopback import stop_server
@@ -316,6 +317,22 @@ def test_credentials_reach_the_remote_whatever_they_hold():
     url = authed_https_url("https://forge.example/r.git", "bot@example.com", "a/b:c\n")
     assert url == "https://bot%40example.com:a%2Fb%3Ac@forge.example/r.git"
     assert "a%2Fb" not in redact_credentials(url)
+
+
+def test_credentials_replace_the_ones_a_url_already_carries():
+    url = authed_https_url("https://old:gone@forge.example/r.git", "bot", "new")
+    assert url == "https://bot:new@forge.example/r.git"
+
+
+def test_removing_reflogs_keeps_the_stash_list(tmp_path: Path):
+    logs = tmp_path / ".git" / "logs"
+    (logs / "refs" / "heads").mkdir(parents=True)
+    for name in ("HEAD", "refs/heads/main", "refs/stash"):
+        (logs / name).write_text("entry\n", encoding="utf-8")
+
+    remove_reflogs(tmp_path)
+
+    assert [p.name for p in logs.rglob("*") if p.is_file()] == ["stash"]
 
 
 def test_an_empty_token_still_scrubs_the_userinfo_off_disk(tmp_path: Path, git_http_remote):

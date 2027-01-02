@@ -10,6 +10,7 @@
 import itertools
 from collections.abc import Generator
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -17,10 +18,13 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 from scalo.logger import logger
 
 from dfe_engine.hunts.ch_coordinator import Lease, LeaseLostError
+from dfe_engine.hunts.hunt_spec import HuntStatement, LoadedSpecs
 from dfe_engine.hunts.rule_batches import HuntFaultError, HuntPausedError
 from dfe_engine.hunts.runner import HuntFailures, HuntRunner
+from dfe_engine.hunts.runner_cli import _ReloadingRunner
 from dfe_engine.hunts.runner_metrics import HuntRunnerMetrics
 from dfe_engine.hunts.schedule import next_due, phase_offset
+from dfe_engine.hunts.spec_loader import checkout_of
 from dfe_engine.hunts.worker import HuntWorker
 from tests.support.recording_metrics import Observation
 from tests.unit.test_hunts.test_rule_batches import RULE, _groups
@@ -469,6 +473,20 @@ def test_a_backlog_goes_on_where_it_stopped_across_a_reload():
         runners.reload()
 
     assert worker.ran == ids
+
+
+def test_a_reload_that_cannot_list_the_hunts_keeps_the_last_runner():
+    built = iter([SimpleNamespace(next_hunt="", tick=lambda _now: "first")])
+
+    def build() -> SimpleNamespace:
+        for runner in built:
+            return runner
+        raise PermissionError(13, "Permission denied")
+
+    runners = _ReloadingRunner(build, lambda: None)  # ty: ignore[invalid-argument-type]  # a stand-in carrying only what a tick and a reload use
+    runners.reload()
+
+    assert runners.tick(0) == "first"
 
 
 @pytest.mark.parametrize(
@@ -1030,6 +1048,32 @@ def test_limit_tripped_counts_only_resource_limits_inside_the_window(failures, w
     assert all(r is None for r in reasons[:-1])
 
 
+def test_a_load_that_could_not_read_a_hunt_keeps_what_is_known_of_it():
+    class KeepingWorker(_Worker):
+        kept: set[str]
+
+        def retain(self, hunt_ids) -> None:
+            self.kept = set(hunt_ids)
+
+    failures = HuntFailures(jitter=lambda w: w, autodisable_failures=2)
+    assert failures.limit_tripped("h", 0, _code(241)) is None
+    failures.failed("h", 0, 0, _code(241))
+    statement = HuntStatement(sql="SELECT 1")
+    failures.rule_ran("h", statement, 0, 600, "too heavy")
+    failures.unrecorded_stops["h"] = ("resource_limit:241", 0)
+    specs = LoadedSpecs()
+    specs.unread.add("h")
+    worker = KeepingWorker()
+
+    HuntRunner(_RecordingCoordinator(), worker, specs, failures=failures)  # ty: ignore[invalid-argument-type]  # stand-ins carrying only the calls this path makes
+
+    assert worker.kept == {"h"}
+    assert failures.retry_at("h") is not None
+    assert failures.rule_rest("h", statement) is not None
+    assert failures.unrecorded_stops == {"h": ("resource_limit:241", 0)}
+    assert failures.limit_tripped("h", 1, _code(241)) == "resource_limit:241"
+
+
 def test_a_tripped_hunt_starts_its_count_again():
     tracker = HuntFailures(autodisable_failures=2, autodisable_window=3600)
     assert tracker.limit_tripped("h", 0, _code(241)) is None
@@ -1047,7 +1091,11 @@ class _StoppingCoordinator(_RecordingCoordinator):
         self.disabled = dict(disabled or {})
         self.recorded: list[tuple[str, str, int]] = []
         self.runs: list[dict] = []
+        self.cleared: dict[str, int] = {}
         self._raises = raises
+
+    def stop_cleared_at(self, hunt_id: str) -> int | None:
+        return self.cleared.get(hunt_id)
 
     def record_run(self, hunt_id: str, fire: int, rows_written: int, **extra) -> None:
         self.runs.append(extra)
@@ -1138,6 +1186,77 @@ def test_an_unreadable_hunt_state_keeps_this_runners_own_stops():
     assert worker.runs == 1
 
 
+class _ReadOnlyState(_StoppingCoordinator):
+    """A hunt_state that refuses writes until *writable*."""
+
+    writable = False
+
+    def record_auto_disable(self, hunt_id: str, reason: str, now: int) -> None:
+        if not self.writable:
+            raise DatabaseError("read only")
+        super().record_auto_disable(hunt_id, reason, now)
+
+
+@pytest.mark.parametrize(
+    ("cleared_after", "runs", "recorded"),
+    [(1, 2, 0), (-1, 1, 1)],
+    ids=["cleared_since_the_stop", "cleared_before_the_stop"],
+)
+def test_an_unrecorded_stop_gives_way_only_to_a_newer_clear(cleared_after, runs, recorded):
+    coord, worker = _ReadOnlyState(), _LimitWorker()
+    failures = HuntFailures(
+        initial_seconds=0, max_seconds=0, jitter=lambda _w: 0.0, autodisable_failures=1
+    )
+    runner, now = _due_runner(coord, worker, failures=failures)
+    runner.tick(now)
+
+    coord.cleared["h"] = now + cleared_after
+    coord.writable = True
+    # The re-run fails and trips again, which is recorded as a stop of its own.
+    runner.tick(now + 1)
+
+    assert worker.runs == runs
+    assert [at for _, _, at in coord.recorded] == [now + 1 if recorded == 0 else now]
+
+
+def test_an_auto_disable_hunt_state_refused_holds_and_is_written_again():
+    coord, worker = _ReadOnlyState(), _LimitWorker()
+    failures = HuntFailures(initial_seconds=0, jitter=lambda _w: 0.0, autodisable_failures=1)
+    runner, now = _due_runner(coord, worker, failures=failures)
+    runner.tick(now)
+
+    # A reload builds a new runner on the same failure record.
+    reloaded, _ = _due_runner(coord, worker, failures=failures)
+    reloaded.tick(now + 1)
+    coord.writable = True
+    reloaded.tick(now + 2)
+
+    assert worker.runs == 1
+    assert coord.recorded == [("h", "resource_limit:241", now)]
+
+
+def test_a_moved_checkout_is_reloaded_before_the_next_tick(tmp_path):
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+    link = tmp_path / "hunts"
+    link.symlink_to(tmp_path / "one")
+    loaded: list[str] = []
+
+    def build() -> SimpleNamespace:
+        name = link.resolve().name
+        loaded.append(name)
+        return SimpleNamespace(next_hunt="", tick=lambda _now: name)
+
+    runners = _ReloadingRunner(build, lambda: None, partial(checkout_of, link))  # ty: ignore[invalid-argument-type]  # a stand-in carrying only what a tick and a reload use
+    assert runners.tick(0) == "one"
+    (tmp_path / "next").symlink_to(tmp_path / "two")
+    (tmp_path / "next").replace(link)
+
+    assert runners.tick(1) == "two"
+    assert runners.tick(2) == "two"
+    assert loaded == ["one", "two"]
+
+
 class _RunRecordingCoordinator(_RecordingCoordinator):
     """A coordinator that keeps each execution row the runner stores."""
 
@@ -1163,6 +1282,11 @@ class _RunRecordingCoordinator(_RecordingCoordinator):
             "ClickHouse stopped with BAD_ARGUMENTS (code 36) on a value it read from a row or "
             "was given; the engine log has the reason",
             id="may-quote-a-row",
+        ),
+        pytest.param(
+            f"Code: 60. DB::Exception: Unknown table {'t' * 3000}. (UNKNOWN_TABLE)",
+            f"Code: 60. DB::Exception: Unknown table {'t' * 3000}. (UNKNOWN_TABLE)",
+            id="left-for-the-row-to-cut",
         ),
     ],
 )

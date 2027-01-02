@@ -14,7 +14,7 @@ import contextlib
 import functools
 import sys
 from collections.abc import AsyncGenerator, Callable, Generator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -75,7 +75,11 @@ async def _watch_reachable(
 
 
 async def _sweep_stranded_topics(
-    registry: Any, settings: DFESettings, transforms: set[str] | None
+    registry: Any,
+    settings: DFESettings,
+    transforms: set[str] | None,
+    *,
+    in_turn: Callable[[Callable[[], None]], None],
 ) -> tuple[list[str], list[str]]:
     """Startup's pass over the stranded ``_load`` topics, off the event loop. Never raises.
 
@@ -87,8 +91,14 @@ async def _sweep_stranded_topics(
     from dfe_engine.api.v1.sources import sweep_stranded_topics
     from dfe_engine.appmgmt.derived import ENGINE_ACTOR
 
+    # The turn is taken per source, so a broker that is down holds no write.
     removed, pending = await asyncio.to_thread(
-        sweep_stranded_topics, registry, settings, transforms, actor=ENGINE_ACTOR
+        sweep_stranded_topics,
+        registry,
+        settings,
+        transforms,
+        actor=ENGINE_ACTOR,
+        in_turn=in_turn,
     )
     if removed or pending:
         logger.info("stranded topics settled at startup", removed=removed, pending=pending)
@@ -96,7 +106,11 @@ async def _sweep_stranded_topics(
 
 
 async def _ensure_startup_topics(
-    sources: list[Any], settings: DFESettings, credentials: Sequence[IngestCredential]
+    load_sources: Callable[[], list[Any]],
+    settings: DFESettings,
+    credentials: Sequence[IngestCredential],
+    *,
+    turn: Callable[[], AbstractAsyncContextManager[None]],
 ) -> TopicEnsureResult:
     """Startup's ensure pass over every carried source's topics, off the event loop. Never raises.
 
@@ -108,17 +122,68 @@ async def _ensure_startup_topics(
 
     from dfe_engine.kafka.topics import (
         TopicEnsureResult,
-        ensure_all_source_topics,
+        build_admin,
+        deployment_topic_specs,
+        ensure_topics,
         ensure_wec_bookmarks,
+        source_replication_factor,
+        topics_managed_at_startup,
     )
 
-    ensured = TopicEnsureResult()
-    for ensure in (
-        functools.partial(ensure_all_source_topics, sources, settings),
-        functools.partial(ensure_wec_bookmarks, credentials, settings),
-    ):
+    async def carried_topics() -> TopicEnsureResult:
+        done = TopicEnsureResult()
+        if not topics_managed_at_startup(settings):
+            return done
+        sources = await asyncio.to_thread(load_sources)
+        if not sources:
+            return done
+        # The broker is asked outside the write turn, so a dead one holds no write.
+        admin = build_admin(settings=settings)
+        factor = await asyncio.to_thread(source_replication_factor, settings, admin=admin)
+
+        def specs_of(source: Any) -> list[Any]:
+            specs = deployment_topic_specs(source, settings, replication_factor=factor)
+            return [spec for spec in specs if spec.name]
+
         try:
-            done = await asyncio.to_thread(ensure)
+            present = set(await asyncio.to_thread(admin.list_topic_names))
+        except Exception as exc:
+            names = dict.fromkeys(spec.name for source in sources for spec in specs_of(source))
+            done.failed.extend((name, str(exc)) for name in names)
+            return done
+        for listed in sources:
+            names = [spec.name for spec in specs_of(listed)]
+            done.existing.extend(name for name in names if name in present)
+            if present.issuperset(names):
+                continue
+            # Read again in the turn, so a removed source's topics stay removed.
+            async with turn():
+                current = await asyncio.to_thread(load_sources)
+                wanted = [
+                    spec
+                    for source in current
+                    if source.source == listed.source
+                    for spec in specs_of(source)
+                    if spec.name not in present
+                ]
+                if not wanted:
+                    continue
+                made = await asyncio.to_thread(
+                    ensure_topics, wanted, admin=admin, settings=settings
+                )
+            done.created.extend(made.created)
+            done.existing.extend(made.existing)
+            done.failed.extend(made.failed)
+            present.update(made.created, made.existing)
+        return done
+
+    async def bookmark_topic() -> TopicEnsureResult:
+        return await asyncio.to_thread(ensure_wec_bookmarks, credentials, settings)
+
+    ensured = TopicEnsureResult()
+    for ensure in (carried_topics, bookmark_topic):
+        try:
+            done = await ensure()
         except Exception as exc:  # a broker still coming up must never break startup
             logger.warning("kafka topics not ensured at startup", error=str(exc))
             continue
@@ -152,14 +217,27 @@ def _log_rules_without_sources(source_registry: Any) -> None:
 
 def _build_org_registry(app: FastAPI, settings: DFESettings) -> None:
     """Build the org registry and where your org is named."""
+    from dfe_engine.orgs.credential_lock import CredentialLock
     from dfe_engine.orgs.home import HomeOrgStore
+    from dfe_engine.orgs.ingest_tokens import drop_token
     from dfe_engine.orgs.registry import OrgRegistry
     from dfe_engine.orgs.token_listeners import TokenListenerStore
+    from dfe_engine.secrets import build_secrets
 
     config_dir = settings.config_dir
     config_root = Path(config_dir) if config_dir else Path("config")
     app.state.org_registry = OrgRegistry(
         config_root / "orgs", lock_timeout_seconds=settings.orgs.credential_lock_timeout_seconds
+    )
+    app.state.org_update_lock = CredentialLock(
+        config_root / "orgs" / ".update.lock",
+        timeout_seconds=settings.orgs.credential_lock_timeout_seconds,
+        guards="the organisations",
+    )
+    # Ahead of the org seed, whose clean-up of an earlier org removes credentials.
+    app.state.dfe_secrets = build_secrets(settings.secrets)
+    app.state.org_registry.on_credential_removed(
+        functools.partial(drop_token, app.state.dfe_secrets)
     )
     # Imported here: at module level the repository package imports this one.
     from dfe_engine.repository.clearer import SavedObjects
@@ -178,6 +256,7 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
     from dfe_engine.api.deps import get_hunt_config_registry_optional
     from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.api_keys import APIKeyStore
+    from dfe_engine.auth.attributes import AttributeStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
     from dfe_engine.gitops.repo import GitopsRemoteError
@@ -205,6 +284,8 @@ def _seed_orgs(app: FastAPI, settings: DFESettings, *, auth_dir: Path) -> None:
             providers=OIDCProviderRegistry(auth_dir / "oidc-providers"),
             secrets=getattr(app.state, "dfe_secrets", None) or build_secrets(settings.secrets),
             deploy_repo=getattr(app.state, "gitcrud", None),
+            group_attributes=AttributeStore(auth_dir / "sensitive-group-attributes"),
+            account_attributes=AttributeStore(auth_dir / "sensitive-account-attributes"),
         )
         seed_orgs(
             stores=stores,
@@ -467,7 +548,8 @@ def _compile_deploy_repo(
     ) as exc:  # seeded again on the next start, a source binding it refused till then
         logger.warning("compatibility profiles not seeded at startup", error=str(exc))
     # Behind a remote that doesn't answer, this clone may hold less than main does.
-    if source_registry is not None and gitcrud.repo.follow_remote():
+    current = gitcrud.repo.follow_remote()
+    if source_registry is not None and current:
         try:
             transforms = transform_instances(gitcrud)
             tenancy = Tenancy.read(app.state.org_registry)
@@ -486,7 +568,7 @@ def _compile_deploy_repo(
     # Where no chart renders the overlay into the app's own config file, the
     # engine does it -- and it must happen before the containers that mount the
     # result are gated on this one becoming healthy.
-    for hint in appconfig.render_and_report(gitcrud, settings):
+    for hint in appconfig.render_and_report(gitcrud, settings, prune=current):
         logger.info("An app's rendered config needs its container restarted", hint=hint)
     return reconciled, transforms
 
@@ -626,11 +708,11 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
     """Rewrite the receiver's bearer secrets now, and after every org or credential write.
 
     Every writer goes through the org registry, so a credential removed by any of
-    them stops working and its token secret is dropped. A secrets backend or mirror
+    them stops working. A secrets backend or mirror
     Secret that is down never breaks startup or a write: the next change, or the next
     boot, rewrites the bearer secrets.
     """
-    from dfe_engine.orgs.ingest_tokens import drop_token, sync_bearer_tokens
+    from dfe_engine.orgs.ingest_tokens import sync_bearer_tokens
 
     registry = app.state.org_registry
     secrets = app.state.dfe_secrets
@@ -650,7 +732,6 @@ def _keep_bearer_tokens_in_step(app: FastAPI) -> None:
 
     registry.on_change(sync)
     registry.on_revoke(revoke)
-    registry.on_credential_removed(functools.partial(drop_token, secrets))
 
 
 @asynccontextmanager
@@ -789,7 +870,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         request_converge(app.state)
 
     from dfe_engine.api.deps import get_field_map_registry_optional
-    from dfe_engine.api.write_turn import write_turn_from_thread
+    from dfe_engine.api.write_turn import turn_for_app, write_turn_from_thread
     from dfe_engine.source.view_converge import (
         CONVERGE_ATTRIBUTE as VIEW_CONVERGE,
     )
@@ -883,12 +964,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 carried = await asyncio.to_thread(source_registry.get_all_sources)
             except Exception as exc:  # an unreadable registry must never break startup
                 logger.warning("kafka topics not ensured at startup", error=str(exc))
-        credentials = await asyncio.to_thread(app.state.org_registry.ingest_credentials.readable)
+        credentials = await asyncio.to_thread(app.state.org_registry.ingest_credentials.list)
         if not carried and not wec_rows(credentials):
             return
         # Not awaited: nothing is served until startup returns, and each broker call can stall.
         app.state.startup_topic_ensure = asyncio.create_task(
-            _ensure_startup_topics(carried, settings, credentials), name="startup-topic-ensure"
+            _ensure_startup_topics(
+                source_registry.get_all_sources if carried else list,
+                settings,
+                credentials,
+                turn=turn_for_app(app),
+            ),
+            name="startup-topic-ensure",
         )
 
     _build_org_registry(app, settings)
@@ -905,7 +992,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     def sweep_topics(transforms: set[str] | None) -> None:
         # Not awaited: nothing is served until startup returns, and each broker call can stall.
         app.state.stranded_topic_sweep = asyncio.create_task(
-            _sweep_stranded_topics(source_registry, settings, transforms),
+            _sweep_stranded_topics(source_registry, settings, transforms, in_turn=in_source_turn),
             name="stranded-topic-sweep",
         )
 
@@ -979,7 +1066,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     )
     app.state.group_sensitive_attributes = AttributeStore(auth_dir / "sensitive-group-attributes")
 
-    from dfe_engine.secrets import build_secret_mirror, build_secrets, warn_on_aws_managed_key
+    from dfe_engine.secrets import build_secret_mirror, warn_on_aws_managed_key
 
     # Ahead of the first store use, so a failed mint cannot hide which key it ran under.
     warn_on_aws_managed_key(settings.secrets)
@@ -992,7 +1079,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
     # The one entry point for secrets the engine mints - OIDC provider credentials and
     # rule feed tokens resolve through it, never through a backend SDK.
-    app.state.dfe_secrets = build_secrets(settings.secrets)
     app.state.bearer_mirror = build_secret_mirror(
         settings.ingest.bearer_secret, settings.outbound_tls("kubernetes").exception
     )
@@ -1081,6 +1167,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             reconcile_from_stores,
             request_ch_rbac_reconcile,
         )
+        from dfe_engine.governance.ch.trigger import RBAC_PASS_SECONDS, request_every
 
         def reconcile_ch_rbac_now() -> ReconcileResult:
             result = reconcile_from_stores(
@@ -1100,6 +1187,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             logger.info("CH RBAC reconcile complete")
         # Wired after the startup run, which already covers the orgs seeded above.
         app.state.org_registry.on_change(lambda: request_ch_rbac_reconcile(app.state))
+        app.state.ch_rbac_ticker = asyncio.create_task(
+            request_every(app.state.ch_rbac_reconcile, RBAC_PASS_SECONDS, now=False),
+            name="ch-rbac-ticker",
+        )
     else:
         # The service users are the workers' least privilege, not the tenant fence,
         # so the hunt runner and the view reader get theirs with isolation off too.
@@ -1136,6 +1227,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             registry=app.state.org_registry,
             clear_saved=app.state.saved_objects,
             deploy_repo=app.state.gitcrud,
+            group_attributes=app.state.group_sensitive_attributes,
+            account_attributes=app.state.account_sensitive_attributes,
         ),
         on_providers_removed=functools.partial(refresh_relying_party, app),
     )
@@ -1311,6 +1404,26 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             ),
             name="source-ticker",
         )
+    else:
+        # With no deploy repo nothing merges, and a delete left unfinished still needs retrying.
+        from dfe_engine.api.v1.sources import converge_merged_deploys
+        from dfe_engine.governance.ch.trigger import request_every
+
+        loop = asyncio.get_running_loop()
+
+        def finish_source_deletes() -> Any:
+            deletes = converge_merged_deploys(app, deploys=False)
+            return asyncio.run_coroutine_threadsafe(deletes, loop).result()
+
+        app.state.source_delete_retry = ReconcileTrigger(
+            finish_source_deletes,
+            metrics=ReconcileMetrics(app.state.metrics_manager),
+            reconcile="merged_deploys",
+        )
+        app.state.source_ticker = asyncio.create_task(
+            request_every(app.state.source_delete_retry, settings.gitops.converge_interval_seconds),
+            name="source-ticker",
+        )
 
     if gitcrud is not None:
         _run_feeds_in_the_background(app, settings)
@@ -1353,7 +1466,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             retry_schema_pass()
         request_converge(app.state)
         request_view_converge(app.state)
-        for name in TRIGGER_ATTRIBUTES:
+        for name in (*TRIGGER_ATTRIBUTES, "saved_objects_reconcile"):
             trigger = getattr(app.state, name, None)
             if trigger is not None:
                 trigger.request()
@@ -1410,10 +1523,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     if startup_topic_ensure is not None:
         startup_topic_ensure.cancel()
         await asyncio.gather(startup_topic_ensure, return_exceptions=True)
-    source_ticker = getattr(app.state, "source_ticker", None)
-    if source_ticker is not None:
-        source_ticker.cancel()
-        await asyncio.gather(source_ticker, return_exceptions=True)
+    for ticker in (
+        getattr(app.state, "source_ticker", None),
+        getattr(app.state, "ch_rbac_ticker", None),
+    ):
+        if ticker is not None:
+            ticker.cancel()
+            await asyncio.gather(ticker, return_exceptions=True)
     rule_pass = getattr(app.state, "rule_pass", None)
     if rule_pass is not None:
         rule_pass.stop()
@@ -1427,6 +1543,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     rule_feeds_pass = getattr(app.state, "rule_feeds_pass", None)
     if rule_feeds_pass is not None:
         await asyncio.to_thread(rule_feeds_pass.close, 10.0)
+    source_delete_retry = getattr(app.state, "source_delete_retry", None)
+    if source_delete_retry is not None:
+        await asyncio.to_thread(source_delete_retry.close, 10.0)
     merged_deploy_converge = getattr(app.state, "merged_deploy_converge", None)
     if merged_deploy_converge is not None:
         # A run reads the registries and the deploy repo, so it ends before they close.

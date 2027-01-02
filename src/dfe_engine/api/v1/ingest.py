@@ -39,6 +39,7 @@ listener is the whole deployment's.
 """
 
 import functools
+from contextlib import nullcontext
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -113,7 +114,7 @@ from dfe_engine.orgs.ingest_tokens import (
     compile_listener_auth,
     listeners_needing_token,
     listing_credentials,
-    unreadable_listed,
+    unreadable_orgs_listing,
 )
 from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.tenancy import Tenancy
@@ -783,8 +784,8 @@ def _awaiting_restart(settings: Any) -> dict[IngestListener, list[str]]:
     taken: dict[IngestListener, appconfig.ListenerRestart] = {}
     for listener, restart in recorded.items():
         start = started[restart.telemetry_name]
-        # A start time may carry whole seconds only, so one in the write's second may precede it.
-        if start is not None and start > int(restart.since):
+        # A start time may carry whole seconds only, so such a one in the write's second may precede it.
+        if start is not None and start > (restart.since if start % 1 else int(restart.since)):
             taken[listener] = restart
         else:
             waiting[listener] = [restart.command]
@@ -878,6 +879,24 @@ def list_ingest_listeners(
     return paginate(listeners, query)
 
 
+def _unreadable_credential_files(
+    listener: IngestListener, names: frozenset[str], shown: set[str] | None
+) -> ProblemError:
+    """409 ``ingest_credentials_unreadable``, naming the files to a caller who reads every org."""
+    files = ", ".join(f"ingest-credentials/{name}.yaml" for name in sorted(names))
+    told = (
+        f": {files}. Fix or remove the file"
+        if shown is None
+        else ". An administrator of every org has to fix the file"
+    )
+    return ProblemError(
+        409,
+        f"Listener '{listener}' stays closed while an ingest credential file can't be read, "
+        f"since it may cover it{told}, then open the listener",
+        code="ingest_credentials_unreadable",
+    )
+
+
 def _write_listener(
     request: Request, listener: IngestListener, *, user: CurrentUser, close: bool, dry_run: bool
 ) -> IngestListenerResponse | None:
@@ -887,31 +906,41 @@ def _write_listener(
         What the write would leave, on a dry run only.
 
     Raises:
-        ProblemError: 409 ``listener_in_use`` while an accepted credential lists it,
+        ProblemError: 409 ``ingest_credentials_unreadable`` while a credential file
+            cannot be read, ``listener_in_use`` while an accepted credential lists it,
             ``ingest_listeners_unreadable`` while the stored list cannot be read, or
             ``conflict`` when another write moved the list first, or 503 when the list
             could not be read or saved.
     """
     registry = request.app.state.org_registry
-    tenancy = _read_tenancy(request)
+    # An open holds it from the read to the write, so no credential lands between the two.
+    held = nullcontext() if close or dry_run else registry.bearer_lock
     try:
-        holders = listing_credentials(tenancy, listener)
-        if not close and listener in unreadable_listed(tenancy):
-            raise UnreadableOrgError(sorted(tenancy.unreadable))
-        if holders and not close:
-            raise _in_use(listener, holders, _shown_orgs(request, user))
-        # Read first, so a dry run answers as the write would.
-        registry.token_listeners.get()
-        if dry_run:
-            return IngestListenerResponse(
-                name=listener,
-                token_required=close,
-                credential_count=len(holders),
-                credentials=_covering(holders, _shown_orgs(request, user)),
-                restart_command=_restart_command(request.app.state.settings),
-            )
-        write = registry.token_listeners.require if close else registry.token_listeners.release
-        write([listener], actor=user.user_id)
+        with held:
+            tenancy = _read_tenancy(request)
+            if not close and tenancy.unreadable_credentials:
+                raise _unreadable_credential_files(
+                    listener,
+                    tenancy.unreadable_credentials,
+                    _shown_orgs(request, user),
+                )
+            holders = listing_credentials(tenancy, listener)
+            if not close and (unread := unreadable_orgs_listing(tenancy, listener)):
+                raise UnreadableOrgError(sorted(unread))
+            if holders and not close:
+                raise _in_use(listener, holders, _shown_orgs(request, user))
+            # Read first, so a dry run answers as the write would.
+            registry.token_listeners.get()
+            if dry_run:
+                return IngestListenerResponse(
+                    name=listener,
+                    token_required=close,
+                    credential_count=len(holders),
+                    credentials=_covering(holders, _shown_orgs(request, user)),
+                    restart_command=_restart_command(request.app.state.settings),
+                )
+            write = registry.token_listeners.require if close else registry.token_listeners.release
+            write([listener], actor=user.user_id)
     except UnreadableListenersError as exc:
         raise unreadable_listeners(exc) from exc
     except ConcurrencyConflictError as exc:
@@ -945,6 +974,10 @@ _LISTENER_WRITE = [
     Depends(require_action(scopes_dict["org_ingest_credentials_write"])),
     Depends(require_ingest_listeners_reauth),
 ]
+_LIST_REFUSALS = (
+    "ingest_listeners_unreadable: the stored list of closed listeners cannot be read. "
+    "conflict: another write moved the list first"
+)
 
 
 async def _listener_write(
@@ -981,6 +1014,7 @@ async def _listener_write(
     "/listeners/{listener}/close",
     response_model=IngestListenerWriteResponse,
     dependencies=_LISTENER_WRITE,
+    responses={409: {"description": _LIST_REFUSALS}},
 )
 async def close_ingest_listener(
     listener: IngestListener, user: CurrentUser, request: Request, dry_run: DryRun
@@ -998,14 +1032,20 @@ async def close_ingest_listener(
     "/listeners/{listener}/open",
     response_model=IngestListenerWriteResponse,
     dependencies=_LISTENER_WRITE,
-    responses={409: {"description": "listener_in_use: an ingest credential still lists it"}},
+    responses={
+        409: {
+            "description": "listener_in_use: an ingest credential still lists it. "
+            "ingest_credentials_unreadable: a credential file, which may list it, cannot be read. "
+            + _LIST_REFUSALS
+        }
+    },
 )
 async def open_ingest_listener(
     listener: IngestListener, user: CurrentUser, request: Request, dry_run: DryRun
 ) -> IngestListenerWriteResponse:
     """Let a listener take requests without a token again.
 
-    Only a listener no accepted ingest credential lists can be opened. A record it then
-    takes lands under the default tenant id. Opening an open listener changes nothing.
+    Only a listener no accepted ingest credential lists can be opened, and none while a
+    credential file cannot be read. A record it then takes lands under the default tenant id. Opening an open listener changes nothing.
     """
     return await _listener_write(request, listener, user=user, close=False, dry_run=dry_run)

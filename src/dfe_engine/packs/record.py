@@ -73,6 +73,15 @@ class ConsoleObject(BaseModel):
     id: str
     doc: dict[str, Any]
 
+    @field_validator("doc")
+    @classmethod
+    def _hashable(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            canonical(value)
+        except TypeError as exc:
+            raise ValueError("a mapping's keys are of types that can't be ordered") from exc
+        return value
+
 
 class InstallRecord(BaseModel):
     """One installed pack.

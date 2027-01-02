@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import threading
 import time
 from pathlib import Path
@@ -31,6 +32,7 @@ from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
+from dfe_engine.source.deployment import SourceDeploymentStore
 from dfe_engine.yaml_utils import yaml_load
 from tests.support.deployed_source import mark_deployed
 from tests.support.held_callers import caller_in_group, define_role
@@ -500,6 +502,13 @@ class TestAMergedReviewsOverlaysCommitToMain:
 
         gc, forge, _registry = self._held_deploy_merged(client, app, admin_headers, tmp_path)
         before = gc.head_revision()
+        # A record whose source main lacks, which a pass that finishes deletes takes down.
+        records = SourceDeploymentStore.from_settings(app.state.settings)
+        records.retire_source_records("gone")
+        deletes_only = functools.partial(sources_module.converge_merged_deploys, app, deploys=False)
+        assert client.portal.call(deletes_only) == sources_module.MergedDeploysPass()
+        assert "gone" in records.recorded_names()
+        assert gc.head_revision() == before
 
         request = Request({"type": "http", "app": app, "headers": []})
         outcome = sources_module.MergedDeploysPass()
@@ -623,10 +632,19 @@ class TestAMergedDeleteFinishesTheDelete:
         registry.delete_source("crates", created_by="test")
         return registry, store
 
-    def test_only_a_source_gone_from_main_is_found(self, client, app, admin_headers, tmp_path):
+    def test_only_an_operator_source_gone_from_main_is_found(
+        self, client, app, admin_headers, tmp_path
+    ):
         from dfe_engine.api.v1.sources import source_work
+        from dfe_engine.schema.core_schema import landing_table_name
 
         registry, store = self._deployed_then_merged_away(client, app, admin_headers, tmp_path)
+        landing = landing_table_name()
+        # A main that lists no source at all reads as unread, so one stays.
+        kept = _fetcher_body("pallets")
+        assert client.post("/api/v1/sources", json=kept, headers=admin_headers).status_code == 201
+        registry.delete_source(landing, created_by="test", core_reconcile=True)
+        (store.deploys_dir / f"{landing}.yaml").write_text(f"source: {landing}\n", encoding="utf-8")
 
         assert source_work(registry, store).deletes == ["crates"]
 
@@ -894,9 +912,7 @@ class TestADirectDeleteIsFinishedByAPass:
         ("production", "solo", False),
     ],
 )
-def test_every_engine_with_a_deploy_repo_runs_its_pass_on_a_timer(
-    api_settings, tmp_path, env, mode, repo
-):
+def test_every_engine_finishes_a_left_delete_on_a_timer(api_settings, tmp_path, env, mode, repo):
     from fastapi.testclient import TestClient
 
     from dfe_engine.api.app import create_app
@@ -916,17 +932,24 @@ def test_every_engine_with_a_deploy_repo_runs_its_pass_on_a_timer(
     with TestClient(application):
         state = application.state
         assert (getattr(state, "merged_deploy_converge", None) is not None) is repo
-        if not repo:
-            return
+        assert (getattr(state, "source_delete_retry", None) is None) is repo
         search = FakeHyperDX()
         state.hyperdx_client = search
         records = SourceDeploymentStore.from_settings(state.settings)
         # Twice, because the pass the engine starts with can take the first.
         for _ in range(2):
-            search.packs["gone"] = {"digest": "", "applied": True, "objects": [], "teams": []}
+            # Only an engine with a deploy repo holds packs to the console.
+            if repo:
+                search.packs["gone"] = {
+                    "digest": "",
+                    "applied": True,
+                    "objects": [],
+                    "teams": [],
+                }
+            search.sources["gone"] = {}
             records.retire_source_records("gone")
             deadline = time.monotonic() + 30
-            while search.packs or "gone" in records.recorded_names():
+            while search.packs or search.sources or "gone" in records.recorded_names():
                 assert time.monotonic() < deadline, "no pass ran by itself"
                 time.sleep(0.05)
 

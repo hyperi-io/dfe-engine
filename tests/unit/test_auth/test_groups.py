@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
 import json
+import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
@@ -109,6 +110,7 @@ _UNLOADABLE = [
     pytest.param("roles: [admin\nmembers: [bob]\n", "unreadable", id="malformed-yaml"),
     pytest.param("- admin\n- bob\n", "not_a_mapping", id="not-a-mapping"),
     pytest.param("just a string\n", "not_a_mapping", id="a-scalar"),
+    pytest.param("", "unreadable", id="empty"),
 ]
 
 
@@ -205,8 +207,32 @@ class TestAStoredGroupFileThatDoesNotLoad:
 
         assert (groups_dir / "climber.yaml").read_text(encoding="utf-8") == _BAD_SCOPE
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root lists any folder")
+    @pytest.mark.parametrize("read", ["list", "snapshot"])
+    def test_a_folder_that_cannot_be_listed_is_not_read_as_empty(self, store, groups_dir, read):
+        groups_dir.chmod(0o000)
+        try:
+            with pytest.raises(PermissionError):
+                getattr(store, read)()
+        finally:
+            groups_dir.chmod(0o700)
+
 
 class TestGroupStoreCreate:
+    def test_create_leaves_a_group_made_while_it_was_under_way(self, tmp_path):
+        store = GroupStore(tmp_path / "groups")
+        other = GroupStore(tmp_path / "groups")
+
+        def made_meanwhile(name: str) -> None:
+            other.create(name, roles=["admin"])
+
+        store.finish_delete = made_meanwhile
+
+        with pytest.raises(GroupExistsError):
+            store.create("ops", roles=["viewer"])
+
+        assert present(other.get("ops")).roles == ["admin"]
+
     def test_create_success(self, tmp_path):
         store = GroupStore(tmp_path / "groups")
         group = store.create("admins", roles=["admin"], description="Admin group")

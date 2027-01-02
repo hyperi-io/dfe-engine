@@ -34,8 +34,10 @@ boundary = intDiv(now(), interval) * interval      -- start of this interval
 current  = boundary + phase_offset                  -- this interval's scheduled fire
 fire     = if(now() >= current, current,            -- the latest fire at or before now
               current - interval)
-due      = watermark < fire                          -- that fire not already completed
+due      = (watermark < fire                         -- that fire not already completed
+            OR a run-now is pending)                 -- the watermark has not passed it
            AND lease_until <= now()                  -- not currently running
+           AND the hunt is not auto-disabled         -- the runner has not stopped it
 ```
 
 A count above 0 scales up and 0 scales down, to zero only where `minReplicaCount: 0` is set (the default floor is 1 pod). The `enabled=1` filter sits in an inner subquery so a tombstone (interval 0) never reaches the `intDiv`.

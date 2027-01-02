@@ -43,7 +43,7 @@ from dfe_engine.hunts import schedule
 from dfe_engine.hunts.hunt_spec import HuntSpec
 from dfe_engine.hunts.lookups import LookupDatabaseError
 from dfe_engine.hunts.schedule import phase_offset
-from dfe_engine.hunts.schedule_mode import ScheduleMode, checkout_mode
+from dfe_engine.hunts.schedule_mode import ScheduleMode, checkout_mode, read_settings
 from dfe_engine.hunts.schedule_publish import spec_sources
 from dfe_engine.settings import (
     DFESettings,
@@ -336,13 +336,31 @@ def test_the_leveller_follows_the_mode_file_and_moves_the_schedule_back(tmp_path
     ]
 
 
-def test_a_checkout_that_has_gone_keeps_the_mode_last_read(tmp_path):
-    mode = checkout_mode(_checkout(tmp_path / "checkout", "auto_level"))
+def _swap_checkout_away(checkout):
+    checkout.rename(checkout.with_name("swapped"))
+
+
+def _refuse_the_read(checkout):
+    stored = checkout / "governance" / "settings" / "hunts.yaml"
+    stored.rename(stored.with_name("moved.yaml"))
+    stored.mkdir()
+
+
+@pytest.mark.parametrize("lose", [_swap_checkout_away, _refuse_the_read])
+def test_settings_that_cannot_be_reached_are_kept_as_last_read(tmp_path, lose):
+    checkout = tmp_path / "checkout"
+    mode = checkout_mode(_checkout(checkout, "auto_level"))
     assert mode() is ScheduleMode.AUTO_LEVEL
 
-    (tmp_path / "checkout").rename(tmp_path / "swapped")
+    lose(checkout)
 
     assert mode() is ScheduleMode.AUTO_LEVEL
+    stored = read_settings(checkout)
+    assert stored.mode is ScheduleMode.AUTO_LEVEL
+    if lose is _refuse_the_read:
+        assert stored.error == "governance/settings/hunts.yaml can't be read: Is a directory"
+    else:
+        assert stored.error is None
 
 
 def test_a_switch_publishes_the_mode_the_leveller_acts_on(monkeypatch):

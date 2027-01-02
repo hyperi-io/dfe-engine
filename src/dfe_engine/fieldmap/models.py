@@ -162,7 +162,12 @@ class FieldMap(BaseModel):
     @field_validator("sigma")
     @classmethod
     def _lower_products(cls, v: dict[str, list[Any]]) -> dict[str, list[Any]]:
-        return {product.lower(): steps for product, steps in v.items()}
+        lowered: dict[str, list[Any]] = {}
+        for product, steps in v.items():
+            if product.lower() in lowered:
+                raise ValueError(f"product '{product.lower()}' is named twice, in different case")
+            lowered[product.lower()] = steps
+        return lowered
 
     @model_validator(mode="after")
     def _only_a_default_renames_rules(self) -> Self:

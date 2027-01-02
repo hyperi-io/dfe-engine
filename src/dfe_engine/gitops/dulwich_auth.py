@@ -123,7 +123,7 @@ def authed_https_url(
     if not token or urlsplit(url).scheme not in ("http", "https"):
         return url
     user = quote(username or default_username, safe="")
-    scheme, rest = url.split("://", 1)
+    scheme, rest = _without_userinfo(url).split("://", 1)
     return f"{scheme}://{user}:{quote(token, safe='')}@{rest}"
 
 
@@ -146,14 +146,23 @@ def scrub_remote_credentials(repo_path: str | Path, remote_url: str) -> None:
 def remove_reflogs(repo_path: str | Path) -> None:
     """Delete a clone's reflogs, whose clone entries hold the URL with its credentials.
 
+    The stash list is a reflog too, holds no URL and stays.
+
     The engine reads no reflog. Call it where nothing else writes to the clone, since dulwich
     logs every ref it moves.
 
     Raises:
         OSError: A reflog is still on disk.
     """
+    logs = Path(repo_path) / ".git" / "logs"
+    stash = logs / "refs" / "stash"
     with contextlib.suppress(FileNotFoundError):
-        shutil.rmtree(Path(repo_path) / ".git" / "logs")
+        if not stash.is_file():
+            shutil.rmtree(logs)
+            return
+        for path in logs.rglob("*"):
+            if path != stash and not path.is_dir():
+                path.unlink()
 
 
 def _without_userinfo(url: str) -> str:

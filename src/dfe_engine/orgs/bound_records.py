@@ -12,7 +12,9 @@ An org's name is all these records hold of it, so a later org of the name would 
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,11 +27,12 @@ from dfe_engine.auth.audit import (
     audit_resource_change,
 )
 from dfe_engine.auth.identity_links import unlink_provider
-from dfe_engine.auth.membership import forget_member
+from dfe_engine.auth.membership import forget_account
 from dfe_engine.auth.oidc.credential_env import delete_stored_secrets
 from dfe_engine.delete_marks import ClearSaved, SavedObjectsLeftError, clear_saved_scopes
 from dfe_engine.feeds.orgs import remove_org_from_feeds
 from dfe_engine.governance.ch.models import group_secret_path, org_secret_path
+from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import (
     OrgRecordsLeftError,
     drop_org_role_groups,
@@ -43,6 +46,7 @@ from dfe_engine.packs.record import damaged_records
 if TYPE_CHECKING:
     from dfe_engine.auth.accounts import AccountStore
     from dfe_engine.auth.api_keys import APIKeyStore
+    from dfe_engine.auth.attributes import AttributeStore
     from dfe_engine.auth.groups import GroupStore
     from dfe_engine.auth.oidc.registry import OIDCProviderRegistry
     from dfe_engine.gitcrud import GitCrud
@@ -76,6 +80,8 @@ class OrgStores:
         registry: The org registry, which holds the ingest credentials.
         clear_saved: Clears saved objects.
         deploy_repo: The deploy repo, which holds the packs' install records.
+        group_attributes: The groups' sensitive attributes.
+        account_attributes: The accounts' sensitive attributes.
     """
 
     groups: GroupStore
@@ -86,6 +92,30 @@ class OrgStores:
     registry: OrgRegistry | None = None
     clear_saved: ClearSaved | None = None
     deploy_repo: GitCrud | None = None
+    group_attributes: AttributeStore | None = None
+    account_attributes: AttributeStore | None = None
+
+
+def take_gone_orgs_off_packs(
+    *, actor: str, crud: GitCrud, registry: OrgRegistry, held: Mapping[str, str | None]
+) -> list[str]:
+    """Take each org of *held*, by name and creation time, off the packs where it has since gone.
+
+    A write that puts an org on a pack calls this once it is stored, since a delete may have swept the packs before.
+
+    Returns:
+        The names taken off.
+    """
+    gone = []
+    for name, created_at in held.items():
+        try:
+            org = registry.get(name)
+        except UnreadableOrgError:
+            continue  # an unreadable org is still there
+        if org is None or org.created_at != created_at:
+            remove_org_from_packs(actor=actor, crud=crud, org=name)
+            gone.append(name)
+    return gone
 
 
 def key_identifiers(*, group_store: GroupStore, org: str) -> set[str]:
@@ -182,7 +212,12 @@ def revoke_org_keys(
 
 
 def remove_org_accounts(
-    *, account_store: AccountStore, actor: str, group_store: GroupStore, org: str
+    *,
+    account_store: AccountStore,
+    actor: str,
+    attributes: AttributeStore | None = None,
+    group_store: GroupStore,
+    org: str,
 ) -> list[str]:
     """Delete every account bound to *org*, as a single account delete does.
 
@@ -198,9 +233,13 @@ def remove_org_accounts(
         and (not (account.is_soft_deleted))
     ]
     for account in doomed:
-        account_store.delete(account.username)
+        account_store.delete(
+            account.username,
+            before_unlink=partial(
+                forget_account, group_store, account.username, attributes=attributes
+            ),
+        )
         delete_link_records(account_store, account)
-        forget_member(group_store, account.username)
         audit_account_change(actor, account.username, "deleted")
     return [account.username for account in doomed]
 
@@ -259,6 +298,15 @@ def _forget_passwords(*, org: str, required: bool, stores: OrgStores) -> bool:
     return gone_all
 
 
+def _drop_group_attributes(*, org: str, stores: OrgStores) -> None:
+    """Delete the sensitive attributes of *org*'s two groups, leaving those of one still there."""
+    if stores.group_attributes is None:
+        return
+    for name in org_role_groups(org=org):
+        if not stores.groups.holds(name):
+            stores.group_attributes.delete(name)
+
+
 def clear_earlier_org(
     *,
     actor: str,
@@ -294,6 +342,7 @@ def clear_earlier_org(
             for credential in stores.registry.remove_left_credentials(org):
                 audit_resource_change(actor, "ingest_credential", credential, "deleted")
         drop_org_role_groups(group_store=stores.groups, org=org)
+        _drop_group_attributes(org=org, stores=stores)
         passwords_gone = _forget_passwords(org=org, required=passwords_required, stores=stores)
         if stores.keys is not None:
             revoke_org_keys(actor=actor, identifiers=identifiers, key_store=stores.keys, org=org)
@@ -312,7 +361,11 @@ def clear_earlier_org(
                 secrets=stores.secrets,
             )
         remove_org_accounts(
-            account_store=stores.accounts, actor=actor, group_store=stores.groups, org=org
+            account_store=stores.accounts,
+            actor=actor,
+            attributes=stores.account_attributes,
+            group_store=stores.groups,
+            org=org,
         )
     except OrgRecordsLeftError:
         raise

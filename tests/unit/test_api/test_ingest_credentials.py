@@ -34,6 +34,7 @@ from scalo.logger import logger
 from scalo.metrics import create_metrics
 from scalo.secrets import SecretsError
 
+from dfe_engine.api import app as engine_app
 from dfe_engine.api.deps import _registries, get_source_registry
 from dfe_engine.api.v1 import governance as governance_api
 from dfe_engine.api.v1 import ingest as ingest_api
@@ -55,7 +56,7 @@ from dfe_engine.kube_health import KubeMetrics, kube_health
 from dfe_engine.orgs import ingest_tokens
 from dfe_engine.orgs import token_listeners as listener_store
 from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
-from dfe_engine.orgs.home import PLAIN_FILE
+from dfe_engine.orgs.home import PLAIN_FILE, HomeOrgStore
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     LISTENER_SECTIONS,
@@ -100,6 +101,7 @@ from tests.support.present import present
 from tests.support.reauth import create_app_without_reauth
 from tests.support.receiver_contract import mount_receiver
 from tests.unit.test_api.test_app_contracts import _deploy_vrl
+from tests.unit.test_orgs.factories import make_gitcrud
 
 BASE = "/api/v1/orgs/acme/ingest-credentials"
 CREATE = {"If-None-Match": "*"}
@@ -778,6 +780,12 @@ class TestTheReceiverFollows:
 LISTENERS = "/api/v1/ingest/listeners"
 
 
+def _torn_credential(app) -> None:
+    """A credential file that does not load, under an id of beta's."""
+    torn = app.state.org_registry.ingest_credentials._dir / "beta-torn.yaml"
+    torn.write_text("a: [", encoding="utf-8")
+
+
 def _delete(client, headers, name="agents", etag="", query=""):
     etag = etag or client.get(f"{BASE}/{name}", headers=headers).headers["ETag"]
     return client.delete(f"{BASE}/{name}{query}", headers={**headers, "If-Match": etag})
@@ -1413,6 +1421,57 @@ class TestAListenerStaysClosed:
         assert "is covered by ingest credential 'agents' of org 'acme'" in resp.json()["detail"]
         assert _listeners(client, admin_headers)["http"] == (True, 1)
 
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"])
+    def test_none_opens_while_a_credential_file_cannot_be_read(
+        self, client, app, api_settings, admin_headers, orgs, query
+    ):
+        _close(client, admin_headers, "grpc")
+        _torn_credential(app)
+        tenant = _reads_acme_alone(app, api_settings)
+
+        mine = client.post(f"{LISTENERS}/grpc/open{query}", headers=admin_headers)
+        theirs = tenant.post(f"{LISTENERS}/grpc/open{query}")
+
+        for resp in (mine, theirs):
+            assert resp.status_code == 409, resp.text
+            assert resp.json()["code"] == "ingest_credentials_unreadable"
+        assert "ingest-credentials/beta-torn.yaml" in mine.json()["detail"]
+        assert "An administrator of every org has to fix the file" in theirs.json()["detail"]
+        assert "beta-torn" not in theirs.text
+        assert _listeners(client, admin_headers)["grpc"] == (True, 0)
+
+    @pytest.mark.parametrize("query", ["", "?dry_run=true"])
+    def test_a_refused_open_names_the_unreadable_orgs_of_its_credentials(
+        self, client, app, admin_headers, orgs, query
+    ):
+        _create(client, admin_headers, listeners=["http"])
+        for name in ("acme", "gamma"):
+            path = app.state.org_registry._dir / f"{name}.yaml"
+            path.write_text("a: [", encoding="utf-8")
+
+        resp = client.post(f"{LISTENERS}/http/open{query}", headers=admin_headers)
+
+        assert resp.status_code == 503, resp.text
+        detail = resp.json()["detail"]
+        assert "'acme.yaml'" in detail
+        assert "gamma" not in detail
+
+    def test_only_a_reader_of_every_org_is_told_which_file_cannot_be_read(
+        self, client, app, admin_headers, acme_admin, tmp_path
+    ):
+        _wire(app, tmp_path)
+        _close(client, admin_headers, "http")
+        _torn_credential(app)
+
+        scoped = _create(client, acme_admin, listeners=["http"])
+        platform = _create(client, admin_headers, name="other", listeners=["http"])
+
+        for resp in (scoped, platform):
+            assert resp.status_code == 201, resp.text
+        assert "ingest credential beta-torn can't be read" in platform.json()["apps_sync_error"]
+        assert "an ingest credential file can't be read" in scoped.json()["apps_sync_error"]
+        assert "beta-torn" not in scoped.text
+
     def test_the_list_names_the_credentials_that_cover_each_listener(
         self, client, admin_headers, orgs
     ):
@@ -1635,7 +1694,7 @@ class TestAListenerStaysClosed:
         self, client, app, admin_headers, orgs, monkeypatch
     ):
         credentials = app.state.org_registry.ingest_credentials
-        monkeypatch.setattr(credentials, "list", _raising(OSError("/srv/held")))
+        monkeypatch.setattr(credentials, "scan", _raising(OSError("/srv/held")))
 
         resp = client.post(f"{LISTENERS}/http/close", headers=admin_headers)
 
@@ -1737,6 +1796,54 @@ class TestClosingAListener:
         assert added.json()["code"] == "listener_open"
         assert kept.status_code == 200, kept.text
         assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+    @pytest.mark.parametrize("edit", [False, True], ids=["create", "edit"])
+    def test_an_org_admin_s_write_keeps_one_opened_under_it_open(
+        self, client, app, admin_headers, acme_admin, monkeypatch, edit
+    ):
+        _close(client, admin_headers, "grpc", "http")
+        headers = CREATE
+        if edit:
+            created = _create(client, acme_admin, listeners=["grpc"])
+            headers = {"If-Match": created.headers["ETag"]}
+        store = app.state.org_registry.token_listeners
+        _first_write_lands_before(
+            monkeypatch, app, "put", lambda: store.release(["http"], actor="operator")
+        )
+
+        resp = client.put(
+            f"{BASE}/agents",
+            json={"listeners": ["grpc", "http"]},
+            headers={**acme_admin, **headers},
+        )
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "conflict"
+        assert _listeners(client, admin_headers)["http"] == (False, 0)
+
+    def test_an_open_holds_the_credential_lock_to_its_write(
+        self, client, app, admin_headers, monkeypatch
+    ):
+        _close(client, admin_headers, "http")
+        registry = app.state.org_registry
+        other = CredentialLock(registry.bearer_lock._path, timeout_seconds=0.05)
+        release = registry.token_listeners.release
+        held = []
+
+        def probing(*args, **kwargs):
+            try:
+                with other:
+                    held.append(False)
+            except CredentialLockError:
+                held.append(True)
+            return release(*args, **kwargs)
+
+        monkeypatch.setattr(registry.token_listeners, "release", probing)
+
+        resp = client.post(f"{LISTENERS}/http/open", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert held == [True]
 
     def test_an_org_admin_adds_one_after_the_close(self, client, admin_headers, acme_admin):
         _close(client, admin_headers, "http")
@@ -1878,14 +1985,22 @@ class TestAChangeWaitingOnARestart:
 
         assert modes == ["bearer", "none"]
 
-    @pytest.mark.parametrize(("later", "waits"), [(0, True), (1, False)])
-    def test_a_start_in_the_second_of_the_write_has_not_taken_it(
-        self, client, app, admin_headers, orgs, tmp_path, otel, later, waits
+    @pytest.mark.parametrize(
+        ("start", "waits"),
+        [
+            (lambda since: float(int(since)), True),
+            (lambda since: float(int(since) + 1), False),
+            (lambda since: since - 0.001, True),
+        ],
+        ids=["whole second of the write", "the next second", "just before the write"],
+    )
+    def test_a_start_ahead_of_the_write_has_not_taken_it(
+        self, client, app, admin_headers, orgs, tmp_path, otel, start, waits
     ):
         _compose(app, tmp_path)
         _close(client, admin_headers, "grpc")
         since = appconfig.listener_restarts(app.state.settings)["grpc"].since
-        otel.started = float(int(since) + later)
+        otel.started = start(since)
 
         assert ("grpc" in _restarts(client, admin_headers)) is waits
 
@@ -2021,6 +2136,28 @@ class TestYourOrg:
         assert (read.status_code, read.json()["code"]) == (409, "home_org_unreadable")
         assert (deleted.status_code, deleted.json()["code"]) == (409, "home_org")
         assert replaced.status_code == 200, replaced.text
+
+    def test_a_name_given_first_by_another_engine_is_not_written_over(
+        self, client, app, admin_headers, api_settings, orgs, monkeypatch, tmp_path
+    ):
+        crud = make_gitcrud(path=tmp_path / "deploy")
+        # A repo with no commit has no revision to hold a write to.
+        crud.repo.publish({"README.md": "deploy\n"}, "seed")
+        config_dir = Path(api_settings.config_dir)
+        store = HomeOrgStore(config_dir=config_dir, crud=crud)
+        monkeypatch.setattr(app.state.org_registry, "home", store)
+        write = store.set
+
+        def beaten(**kwargs):
+            HomeOrgStore(config_dir=config_dir, crud=crud).set(actor="b", name="beta")
+            write(**kwargs)
+
+        monkeypatch.setattr(store, "set", beaten)
+
+        resp = _name_your_org(client, admin_headers, "acme")
+
+        assert resp.status_code == 412, resp.text
+        assert store.get() == "beta"
 
     def test_a_doc_naming_a_lost_org_is_replaced(self, client, admin_headers, api_settings, orgs):
         doc = Path(api_settings.config_dir) / PLAIN_FILE
@@ -3490,6 +3627,20 @@ def test_a_closed_list_that_cannot_be_read_stops_the_write(
     assert "http" not in app.state.org_registry.token_listeners.get()
 
 
+def test_a_rotate_adds_no_listener_so_it_needs_no_closed_list(
+    client, app, admin_headers, acme_admin, monkeypatch
+):
+    assert _create(client, admin_headers).status_code == 201
+
+    def get(self):
+        raise UnreadableListenersError("read failed")
+
+    monkeypatch.setattr(TokenListenerStore, "get", get)
+    resp = client.post(f"{BASE}/agents/rotate", headers=acme_admin)
+
+    assert resp.status_code == 200, resp.text
+
+
 BETA = "/api/v1/orgs/beta/ingest-credentials"
 WINDOWS_CA = "/etc/dfe-receiver/wec/acme-issuing-ca.pem"
 
@@ -3869,6 +4020,36 @@ class TestARelayCredential:
         config = gc.get("helmvars", RECEIVER_OVERLAY)["config"]
         assert list(config["ingest_bindings"]["credentials"]) == ["north"]
         assert _bearer(app, "http") == f"north:{made.json()['token']}\n"
+
+    @pytest.mark.parametrize(
+        "write",
+        ["windows-create", "site-create", "site-forwards", "site-edit", "org-disable", "list"],
+    )
+    def test_it_is_written_while_another_credential_s_file_does_not_load(
+        self, client, app, admin_headers, sources, monkeypatch, write
+    ):
+        monkeypatch.setattr(credentials_api, "ensure_wec_bookmarks", lambda *_: TopicEnsureResult())
+        app.state.settings.ingest.wec = WecSettings(
+            cert_file="/wec/tls.crt", key_file="/wec/tls.key"
+        )
+        north = _site(client, admin_headers, writes=_writes(acme=["dns"]))
+        assert north.status_code == 201, north.text
+        _torn_credential(app)
+        writes = _writes(acme=["dns"])
+        etag = north.headers["ETag"]
+
+        resp = {
+            "windows-create": lambda: _windows(client, admin_headers, _kerberos()),
+            "site-create": lambda: _site(client, admin_headers, "east", writes=writes),
+            "site-forwards": lambda: _site(client, admin_headers, "east", forwards=["north"]),
+            "site-edit": lambda: _site(client, admin_headers, etag=etag, writes=writes),
+            "org-disable": lambda: client.put(
+                "/api/v1/orgs/acme", json={"enabled": False}, headers=admin_headers
+            ),
+            "list": lambda: client.get(BASE, headers=admin_headers),
+        }[write]()
+
+        assert resp.is_success, resp.text
 
     def test_an_operator_makes_reads_changes_and_deletes_one(
         self, client, app, admin_headers, sources, tmp_path
@@ -5378,3 +5559,20 @@ class TestASettingThatCouldLoseASitesRecords:
         assert "source.acknowledgements" in slept.json()["apps_sync_error"]
         assert gc.get("helmvars", vrl.overlay_name) == doc
         assert vrl.parked_name not in gc.list("helmvars")
+
+
+def test_a_removed_credentials_token_is_dropped_from_the_org_seed_on(app, monkeypatch):
+    seed = engine_app._seed_orgs
+    listening: list[int] = []
+
+    def watched(built, *args, **kwargs):
+        listening.append(len(built.state.org_registry._removal_listeners))
+        seed(built, *args, **kwargs)
+
+    monkeypatch.setattr(engine_app, "_seed_orgs", watched)
+
+    with TestClient(app):
+        pass
+
+    assert listening == [1]
+    assert len(app.state.org_registry._removal_listeners) == 1

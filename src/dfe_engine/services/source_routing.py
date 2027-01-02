@@ -893,7 +893,8 @@ def _external_topic(source: Source, tenancy: Tenancy | None) -> LoaderExternalTo
     """The loader's hold on the topic *source*'s external pipeline writes, or None without one.
 
     A source naming no org is held to the tenant a record naming no org takes. One
-    whose org is not registered is left out with a warning rather than held to that
+    whose org file does not load has an empty ``org_id``, which keeps the entry already
+    rendered (:func:`~dfe_engine.appmgmt.routing.apply`). One whose org is not registered is left out with a warning rather than held to that
     tenant, which would put its records in a tenant that is not theirs.
     """
     pipeline = source.external_pipeline()
@@ -902,6 +903,8 @@ def _external_topic(source: Source, tenancy: Tenancy | None) -> LoaderExternalTo
     topic = source.topic_land if source.external is not None else transformed_topic(source.source)
     if pipeline.org is None:
         org_id = default_tenant_id(tenancy)
+    elif tenancy is not None and pipeline.org in tenancy.unreadable:
+        org_id = ""
     else:
         try:
             if tenancy is None:

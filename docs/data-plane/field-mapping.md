@@ -52,7 +52,7 @@ mappings:
 
 The view reads the column when the table has it, else the `_json` path, else it leaves the field out. A `_json` path is also left out when its field name is a column on the table, because the alias would hide that column, unless the view sets `include_source_columns: false`. A view with no readable field is not created.
 
-`process.args[1]` reads one item of a list, counted from 0. The number has up to four digits. A list inside `_json` has to hold text alone.
+In a `json_path`, `process.args[1]` reads one item of a list, counted from 0. The number has up to four digits. A list inside `_json` has to hold text alone.
 
 A standard's `_default` map may also have a `sigma` key, which says how a Sigma rule's fields are renamed to that standard ([sigma-rules.md](sigma-rules.md#which-field-a-rule-reads)). An operator's `_default` file without one keeps the shipped renaming.
 
@@ -79,4 +79,4 @@ The pass runs in the background. It works one source at a time, in the turn a de
 
 The builder is `src/dfe_engine/fieldmap/remap_view.py` and the pass `src/dfe_engine/source/view_converge.py`.
 
-Views store nothing and are computed at query time. Consumers: [hunt-runner-scaling.md](hunt-runner-scaling.md) (detections), [query-api.md](query-api.md), and the Observe explore UI.
+Views store nothing and are computed at query time. Consumers: raw queries of the [query API](query-api.md), and the Observe explore UI. Detection rules read the source's table, not a view.

@@ -74,6 +74,7 @@ from dfe_engine.auth.deployment_hints import (
 from dfe_engine.auth.oidc.models import OIDCProvider
 from dfe_engine.gitcrud import retention
 from dfe_engine.orgs.models import Org
+from dfe_engine.orgs.registry import UnreadableOrgError
 
 if TYPE_CHECKING:
     from dfe_engine.auth.accounts import AccountStore
@@ -423,7 +424,10 @@ def _has_home_org(ctx: SetupContext) -> bool:
     registry, name = ctx.org_registry, _home_org_name(ctx)
     if registry is None or name is None:
         return False
-    return name in registry.unreadable() or registry.get(name) is not None
+    try:
+        return registry.get(name) is not None
+    except UnreadableOrgError:
+        return True
 
 
 def _home_org_name(ctx: SetupContext) -> str | None:
@@ -440,9 +444,12 @@ def _home_org_name(ctx: SetupContext) -> str | None:
 def _home_org(ctx: SetupContext) -> Org | None:
     """Your org, None while none is named or its doc or file cannot be read."""
     registry, name = ctx.org_registry, _home_org_name(ctx)
-    if registry is None or name is None or name in registry.unreadable():
+    if registry is None or name is None:
         return None
-    return registry.get(name)
+    try:
+        return registry.get(name)
+    except UnreadableOrgError:
+        return None
 
 
 def _has_real_user(ctx: SetupContext) -> bool:

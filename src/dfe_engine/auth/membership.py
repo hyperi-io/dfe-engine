@@ -9,9 +9,13 @@
 """Which groups an account holds, and keeping ``Account.groups`` and ``Group.members`` in step."""
 
 from collections.abc import Collection, Iterable, Mapping
+from typing import TYPE_CHECKING
 
 from dfe_engine.auth.accounts import Account, AccountStore, LinkedIdentity
 from dfe_engine.auth.groups import Group, GroupStore
+
+if TYPE_CHECKING:
+    from dfe_engine.auth.attributes import AttributeStore
 
 
 def linked_providers(names: Iterable[str], bindings: Mapping[str, str]) -> frozenset[str]:
@@ -206,15 +210,56 @@ def groups_named(identifiers: Iterable[str], groups: Iterable[Group]) -> list[Gr
     return list(named.values())
 
 
-def forget_member(group_store: GroupStore, username: str) -> None:
-    """Remove *username* from every group that lists it.
+def forget_account(
+    group_store: GroupStore, username: str, *, attributes: AttributeStore | None = None
+) -> None:
+    """Remove *username* from every group that lists it, and its sensitive *attributes*.
 
-    Membership is keyed by name, so without this an account recreated under the name
-    would inherit every group the deleted one held.
+    Both are keyed by name, so without this an account recreated under the name would
+    inherit them. Pass it as the ``before_unlink`` of the account's delete.
     """
+    if attributes is not None:
+        attributes.delete(username)
     for group in group_store.list():
         if username in group.members:
             group_store.remove_member(group.name, username)
+
+
+def delete_group_with_members(
+    group_store: GroupStore,
+    account_store: AccountStore,
+    group_name: str,
+    members: Collection[str],
+    *,
+    attributes: AttributeStore,
+) -> None:
+    """Delete a group, its sensitive *attributes* and its name on the *members*' accounts.
+
+    A rejected delete leaves all three as they were.
+
+    Raises:
+        KeyError: If the group does not exist.
+        GroupHasMembersError: If the group has a member not in *members*.
+        MarkNotStoredError: If the disk refused the delete's mark.
+        SavedObjectsLeftError: If the mark already there can't be read.
+    """
+    detached: list[str] = []
+    dropped: dict = {}
+
+    def detach() -> None:
+        detached.extend(members)
+        sync_account_groups_for_membership_change(account_store, group_name, removed=members)
+        dropped.update(attributes.get(group_name))
+        attributes.delete(group_name)
+
+    try:
+        group_store.delete(group_name, members=members, before_unlink=detach)
+    except Exception:
+        if group_store.holds(group_name):
+            sync_account_groups_for_membership_change(account_store, group_name, added=detached)
+            if dropped:
+                attributes.put(group_name, dropped)
+        raise
 
 
 def sync_account_groups_for_membership_change(

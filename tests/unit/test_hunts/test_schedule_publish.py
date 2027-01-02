@@ -72,6 +72,7 @@ def test_an_unreachable_clickhouse_does_not_fail_the_hunt_change(tmp_path):
         assert not registry.exists("a")
     finally:
         registry.close()
+        schedule.close()
 
 
 class _HeldClickHouse:
@@ -80,6 +81,7 @@ class _HeldClickHouse:
     def __init__(self) -> None:
         self.asked, self.release = threading.Semaphore(0), threading.Event()
         self.attempts: list[threading.Thread] = []
+        self.publishers: list[StoredHuntSchedule] = []
 
     def __call__(self):
         self.attempts.append(threading.current_thread())
@@ -93,6 +95,8 @@ def held() -> Iterator[_HeldClickHouse]:
     clickhouse = _HeldClickHouse()
     yield clickhouse
     clickhouse.release.set()
+    for publisher in clickhouse.publishers:  # cancels the retry a failed publish left
+        publisher.close()
     for attempt in clickhouse.attempts:  # it logs its failure, which the next test could catch
         if attempt is not threading.current_thread():
             attempt.join(10)
@@ -102,7 +106,7 @@ def _schedule(
     tmp_path: Path, client, *, poll: float = 60, budget: float = 10
 ) -> StoredHuntSchedule:
     (tmp_path / "hunts").mkdir()
-    return StoredHuntSchedule(
+    schedule = StoredHuntSchedule(
         DFESettings(
             env="test",
             clickhouse=ClickHouseSettings(interactive_budget_seconds=budget),
@@ -111,6 +115,8 @@ def _schedule(
         client=client,
         rules_dir=tmp_path / "rules",
     )
+    client.publishers.append(schedule)
+    return schedule
 
 
 def test_a_hunt_change_does_not_wait_for_clickhouse(tmp_path, held):

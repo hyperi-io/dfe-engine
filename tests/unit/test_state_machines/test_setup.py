@@ -562,6 +562,14 @@ def test_an_unreadable_your_org_doc_reads_as_unset(ctx, tmp_path):
     assert STEP_ORGANISATIONS in SETUP_MACHINE.evaluate(ctx).pending_steps
 
 
+def test_your_org_with_an_unloadable_file_is_named_but_not_carried(ctx):
+    _name_your_org(ctx)
+    (ctx.org_registry._dir / "acme.yaml").write_text("a: [", encoding="utf-8")
+
+    assert STEP_ORGANISATIONS not in SETUP_MACHINE.evaluate(ctx).pending_steps
+    assert SETUP_MACHINE.status(ctx).your_org is None
+
+
 def test_status_never_carries_accounts(ctx):
     """Whether a user exists is a step verdict. The account list is not exposed."""
     _add_user(ctx)

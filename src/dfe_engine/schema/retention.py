@@ -54,6 +54,7 @@ from dfe_engine.settings import DFESettings
 from dfe_engine.source.deployment import SourceDeploymentStore
 from dfe_engine.source.models import SchemaColumn, Source
 from dfe_engine.source.type_registry import TypeRegistry, TypeRegistryError
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 LiveStatus = Literal["altered", "unchanged", "not_deployed", "failed"]
 
@@ -238,11 +239,17 @@ def reconcile_source_ttls(
         # reconcile_core_ttls and the schema phase own the engine's own tables.
         if source.resource_type == "core":
             continue
-        doc = store.load_deploy_document(source.source)
+        table = source.table_name
+        try:
+            doc = store.load_deploy_document(source.source)
+        except (OSError, *STORED_YAML_ERRORS) as exc:
+            logger.warning(f"{database}.{table}: deploy record unreadable, TTL not applied: {exc}")
+            outcome.sources_skipped += 1
+            outcome.failed.append(f"{database}.{table}")
+            continue
         version = doc.deployed_version if doc is not None else None
         if not (version) or (version not in source.versions):
             continue
-        table = source.table_name
         before_table()
         try:
             if not (tables.applier.table_exists(database, table)):

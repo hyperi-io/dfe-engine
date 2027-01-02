@@ -464,7 +464,7 @@ class TestDeleteOrg:
         assert client.get("/api/v1/auth/accounts", headers=kim).status_code == 200
 
         with monkeypatch.context() as patched:
-            _group_writes_fail(patched, "acme-admins")
+            _group_deletes_fail(patched, "acme-admins")
             gone = client.delete("/api/v1/orgs/acme", headers=admin_headers)
             stuck = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
             absent = client.get("/api/v1/orgs/acme", headers=admin_headers)
@@ -557,28 +557,43 @@ def test_a_create_over_a_group_file_that_does_not_load_makes_nothing(client, app
     assert (refused.status_code, absent.status_code, made.status_code) == (503, 404, 201)
 
 
-def test_an_org_name_differing_only_in_case_from_a_stored_group_is_a_conflict(
-    client, app, admin_headers
+@pytest.mark.parametrize(
+    ("group", "fields", "told"),
+    [
+        pytest.param("Acme-admins", {}, "'Acme-admins'", id="differs-in-case"),
+        pytest.param("acme-viewers", {}, "'acme-viewers'", id="a-system-group-has-the-name"),
+        pytest.param(
+            "provided",
+            {"source_id": "acme-admins", "source_provider": "okta"},
+            "'provided'",
+            id="another-group-s-provider-id",
+        ),
+    ],
+)
+def test_an_org_name_a_stored_group_is_in_the_way_of_is_a_conflict(
+    client, app, admin_headers, group, fields, told
 ):
-    client.post("/api/v1/orgs", json={"name": "Acme"}, headers=admin_headers)
+    app.state.group_store.create(group, ["viewer"], **fields)
+    app.state.api_key_store.create("theirs", groups=["acme-admins"])
 
     resp = client.post("/api/v1/orgs", json={"name": "acme"}, headers=admin_headers)
 
     assert (resp.status_code, resp.json()["code"]) == (409, "conflict")
-    assert "'Acme-admins'" in resp.json()["detail"]
+    assert told in resp.json()["detail"]
     assert app.state.org_registry.get("acme") is None
+    assert app.state.api_key_store.get("theirs").groups == ["acme-admins"]
 
 
-def _group_writes_fail(monkeypatch, name: str) -> None:
-    """Fail every update of group *name*, as a full disk would."""
-    real = GroupStore.update
+def _group_deletes_fail(monkeypatch, name: str) -> None:
+    """Fail every delete of group *name*, as a full disk would."""
+    real = GroupStore.delete
 
-    def update(self, group, **fields):
+    def delete(self, group, **fields):
         if group == name:
             raise OSError(errno.ENOSPC, "No space left on device")
         return real(self, group, **fields)
 
-    monkeypatch.setattr(GroupStore, "update", update)
+    monkeypatch.setattr(GroupStore, "delete", delete)
 
 
 # ---------------------------------------------------------------------------

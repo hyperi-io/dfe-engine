@@ -6,18 +6,26 @@
 #  License:      BUSL-1.1
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 
+import fcntl
 import inspect
+import os
 import re
 import time
 import typing
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.orgs import registry as registry_module
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.orgs.models import UNASSIGNED_REFUSAL, HomeOrgError, Org
-from dfe_engine.orgs.registry import OrgRegistry, UnreadableOrgError
+from dfe_engine.orgs.registry import (
+    OrgIdsMovedError,
+    OrgRegistry,
+    UnreadableOrgError,
+)
 from tests.support.present import present
 from tests.unit.test_orgs.factories import make_home_org_store, make_org_registry
 
@@ -323,6 +331,16 @@ class TestUnassignedTenant:
         with pytest.raises(ValueError, match=re.escape(UNASSIGNED_REFUSAL)):
             registry.update("acme", org_ids=["acme", "unassigned"])
 
+    def test_a_stored_org_holding_it_is_unreadable(self, registry: OrgRegistry, tmp_path: Path):
+        registry.create("acme")
+        registry.create("zeta")
+        path = tmp_path / "orgs" / "zeta.yaml"
+        path.write_text(path.read_text().replace("- zeta", "- unassigned"), encoding="utf-8")
+
+        orgs, unreadable = registry.snapshot()
+
+        assert ([org.name for org in orgs], unreadable) == (["acme"], {"zeta"})
+
 
 class TestRefuseHomeDelete:
     def test_rejects(self, homed_registry: OrgRegistry):
@@ -519,3 +537,103 @@ class TestBadFiles:
         registry.create("acme", org_ids=["t-acme"])
         registry._write(registry._path("t-acme"), Org(name="t-acme", org_ids=["other"]))
         assert registry.unreadable() == frozenset()
+
+
+def _gone(registry: OrgRegistry) -> None:
+    registry.delete("acme")
+
+
+def _made_again(registry: OrgRegistry) -> None:
+    registry.delete("acme")
+    registry.create("acme")
+
+
+def _ids_moved(registry: OrgRegistry) -> None:
+    registry.update("acme", org_ids=["acme", "acme-eu"])
+
+
+@pytest.mark.parametrize(
+    ("meanwhile", "refusal"),
+    [(_gone, KeyError), (_made_again, KeyError), (_ids_moved, OrgIdsMovedError)],
+)
+def test_a_delete_removes_only_the_org_its_caller_read(registry, meanwhile, refusal):
+    read = registry.create("acme")
+    meanwhile(registry)
+    kept = registry.get("acme")
+
+    with pytest.raises(refusal):
+        registry.delete("acme", read=read)
+
+    assert registry.get("acme") == kept
+
+
+def test_a_delete_another_one_beat_says_the_org_is_gone(registry, monkeypatch):
+    registry.create("acme")
+    real = registry.hold_listeners
+
+    def hold(name, **kwargs):
+        (registry._dir / "acme.yaml").unlink()
+        return real(name, **kwargs)
+
+    monkeypatch.setattr(registry, "hold_listeners", hold)
+
+    with pytest.raises(KeyError):
+        registry.delete("acme")
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda registry: registry.create("beta", org_ids=["beta", "t-old"]),
+        lambda registry: registry.update("gamma", org_ids=["gamma", "t-old"]),
+    ],
+    ids=["create", "update"],
+)
+def test_an_id_a_delete_mark_notes_is_not_given_out(registry, write):
+    registry.create("gamma")
+    with registry.deletes.marking("acme", ["t-old"]):
+        pass
+
+    with pytest.raises(SavedObjectsLeftError):
+        write(registry)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory of any mode")
+def test_a_directory_that_cannot_be_listed_is_not_read_as_empty(registry):
+    registry.create("acme")
+    registry._dir.chmod(0o300)
+    try:
+        with pytest.raises(PermissionError):
+            registry.list()
+        assert registry.holds("acme")
+    finally:
+        registry._dir.chmod(0o700)
+
+
+def test_two_delete_probes_at_once_see_no_delete(registry, monkeypatch):
+    with registry.deleting("acme"):
+        pass
+    flock = fcntl.flock
+    seen: list[bool] = []
+    others: list[Thread] = []
+
+    def flock_then_probe_again(held, how):
+        flock(held, how)
+        if how == fcntl.LOCK_EX | fcntl.LOCK_NB and not others:
+            others.append(Thread(target=lambda: seen.append(registry.being_deleted("acme"))))
+            others[0].start()
+            others[0].join(0.5)
+
+    monkeypatch.setattr(fcntl, "flock", flock_then_probe_again)
+    first = registry.being_deleted("acme")
+    others[0].join()
+
+    assert (first, seen) == (False, [False])
+
+
+def test_a_new_org_s_own_name_is_checked_when_it_is_given_other_ids(registry):
+    with registry.deletes.marking("beta", ["gamma"]):
+        pass
+
+    with pytest.raises(SavedObjectsLeftError):
+        registry.create("gamma", ["t-gamma"])

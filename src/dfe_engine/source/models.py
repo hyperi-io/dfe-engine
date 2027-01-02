@@ -16,6 +16,7 @@ Usage:
 import hashlib
 import json
 import re
+from collections.abc import Iterable
 from datetime import date
 from functools import cache, lru_cache
 from typing import Annotated, Any, Literal, get_args
@@ -255,7 +256,8 @@ class SchemaColumn(BaseModel):
             return [v]
         if v is None:
             return []
-        return list(v)
+        # Anything else is left for the list check, since a TypeError here isn't a ValidationError.
+        return list(v) if isinstance(v, Iterable) else v
 
     @field_validator("use_case", mode="before")
     @classmethod
@@ -881,7 +883,12 @@ def _check_source_conf(conf: dict[str, Any]) -> None:
     """
     if not conf:
         return
-    size = len(json.dumps(conf, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    try:
+        text = json.dumps(conf, separators=(",", ":"), ensure_ascii=False)
+    except TypeError as exc:
+        # Pydantic reports a ValueError as a validation error and lets a TypeError through.
+        raise ValueError(f"conf holds a value JSON can't write: {exc}") from exc
+    size = len(text.encode("utf-8"))
     if size > SOURCE_CONF_MAX_BYTES:
         raise ValueError(f"conf is {size} bytes, over the {SOURCE_CONF_MAX_BYTES} byte limit")
     _check_conf_value(conf, "conf", 1)
@@ -1375,6 +1382,12 @@ class FieldTarget(BaseModel):
 
 
 # Plain aliases, so the API spec shows the types and not their names.
+def _blank_is_unset(value: str | None) -> str | None:
+    return value if value and value.strip() else None
+
+
+# A blank facet would match no rule, and an unset one matches any.
+_Facet = Annotated[str | None, AfterValidator(_blank_is_unset)]
 _LogSourceField = Annotated[str, Field(min_length=1, pattern=r"\S")]
 _LogSourceValue = str | int | bool
 _LogSourceValues = _LogSourceValue | Annotated[list[_LogSourceValue], Field(min_length=1)]
@@ -1399,8 +1412,8 @@ class LogSource(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, json_schema_extra=_log_source_rules)
 
-    category: str | None = Field(default=None, description="Sigma logsource category")
-    service: str | None = Field(default=None, description="Sigma logsource service")
+    category: _Facet = Field(default=None, description="Sigma logsource category")
+    service: _Facet = Field(default=None, description="Sigma logsource service")
     where: list[Annotated[dict[_LogSourceField, _LogSourceValues], Field(min_length=1)]] = Field(
         description=(
             "Alternatives, each field -> a value or a list of values, in the naming standard's "
@@ -1451,14 +1464,14 @@ class SourceView(BaseModel):
     taxonomy: str | None = Field(
         default=None, description="Sigma logsource product this source serves (sigma views only)"
     )
-    category: str | None = Field(
+    category: _Facet = Field(
         default=None,
         description=(
             "Sigma logsource category this source serves (None = any). A source declaring one "
             "holds that category's events alone"
         ),
     )
-    service: str | None = Field(
+    service: _Facet = Field(
         default=None,
         description=(
             "Sigma logsource service this source serves (None = any). A source declaring one "
@@ -2197,7 +2210,8 @@ class Source(BaseModel):
             top_match = data.pop("match", None)
             top_transform = data.pop("transform", None)
             if top_match is not None or top_transform is not None:
-                for ver in data["versions"].values():
+                versions = data["versions"]
+                for ver in versions.values() if isinstance(versions, dict) else ():
                     if not isinstance(ver, dict):
                         continue
                     if top_match is not None and "match" not in ver:

@@ -15,9 +15,12 @@ the server's own ``system.row_policies`` and on what a pinned tenant user reads.
 """
 
 import hashlib
+import os
 import shutil
 import uuid
+from collections.abc import Sequence
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
@@ -52,7 +55,7 @@ def _filter(ch_client, db: str, table: str = TABLE) -> str | None:
     return rows[0][0] if rows else None
 
 
-def _count_as(ch_params: dict, user: str, password: str, table_fqn: str) -> int:
+def _rows_as(ch_params: dict, user: str, password: str, sql: str) -> Sequence[Sequence[Any]]:
     import clickhouse_connect
 
     client = clickhouse_connect.get_client(
@@ -63,9 +66,14 @@ def _count_as(ch_params: dict, user: str, password: str, table_fqn: str) -> int:
         secure=ch_params["secure"],
     )
     try:
-        return int(client.query(f"SELECT count() FROM {table_fqn}").result_rows[0][0])
+        return client.query(sql).result_rows
     finally:
         client.close()
+
+
+def _count_as(ch_params: dict, user: str, password: str, table_fqn: str) -> int:
+    rows = _rows_as(ch_params, user, password, f"SELECT count() FROM {table_fqn}")
+    return int(rows[0][0])
 
 
 @pytest.fixture
@@ -219,27 +227,41 @@ def test_a_view_that_reads_past_its_callers_policy_is_fenced(
     _pin(ch_client, world, "orga")
 
     seen = {
-        view: _count_as(ch_params, world["user"], world["password"], f"{db}.{view}")
+        view: _rows_as(
+            ch_params, world["user"], world["password"], f"SELECT payload FROM {db}.{view}"
+        )
         for view in ("past", "through")
     }
 
-    assert seen == {"past": int(by_org), "through": 1}
+    own = [("a1",)]
+    assert {view: list(map(tuple, rows)) for view, rows in seen.items()} == {
+        "past": own if by_org else [],
+        "through": own,
+    }
     assert ch_client.query(f"SELECT count() FROM {db}.past").result_rows == [(2,)]
 
 
 class _Watched:
-    """The admin client, calling ``check`` with each statement once it has run."""
+    """The admin client, calling ``check`` with each statement once it has run.
+
+    The reconciler catches what a statement raises, so a failed check is kept in ``lost``.
+    """
 
     def __init__(self, client, check) -> None:
         self._client = client
         self._check = check
+        self.lost: list[tuple[str, Exception]] = []
 
     def query(self, *args, **kwargs):
         return self._client.query(*args, **kwargs)
 
     def command(self, stmt, *args, **kwargs):
         done = self._client.command(stmt, *args, **kwargs)
-        self._check(stmt)
+        try:
+            self._check(stmt)
+        except Exception as exc:
+            self.lost.append((stmt, exc))
+            raise
         return done
 
 
@@ -300,6 +322,7 @@ def test_an_org_user_stays_fenced_after_every_statement_of_a_role_rename(
                 fence_tables(watched, tiers=[tier], database=db)
             reconcile(watched)
 
+            assert watched.lost == []
             assert [step for step in seen if step[1] != [2, 0]] == []
             assert len(seen) > 6
             named = ch_client.query(
@@ -377,19 +400,26 @@ def test_a_renamed_tenant_setting_never_lets_an_org_user_name_its_own_orgs(
         ch_client.command(f"DROP USER `{user}`")
         assert reconcile(watched) == []
         assert [reads(TABLE), reads("fresh"), reads(TABLE, new)] == [2, 2, 0]
+        assert watched.lost == []
         assert seen == []
     finally:
         ch_client.command(f"DROP USER IF EXISTS `{user}`, `{org_user_name('leaving')}`")
 
 
-def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client):
+def test_the_fence_covers_every_shipped_object_that_holds_rows(ch_client, tmp_path, monkeypatch):
     """A plain view that names no org reads through to tables that hold their own policy."""
     db = f"dfe_test_shipped_{uuid.uuid4().hex[:10]}"
+    # Neither the checkout's .env nor what conftest loaded from it may reach the plan.
+    monkeypatch.chdir(tmp_path)
+    for name in [key for key in os.environ if key.startswith("DFE_ENGINE_")]:
+        if name not in ("DFE_ENGINE_ENV", "DFE_ENGINE_AUTH_ENABLED"):
+            monkeypatch.delenv(name)
     settings = load_settings().model_copy(deep=True)
     settings.clickhouse.data_database = db
     tier = ChTier(name="shipped", kind="analyst", grants=[f"SELECT ON {db}.*"])
     try:
-        apply_plan(ch_client, build_plan(settings=settings))
+        report = apply_plan(ch_client, build_plan(settings=settings))
+        assert not report.refused, [outcome.describe() for outcome in report.refused]
         fence_tables(ch_client, tiers=[tier], database=db)
 
         shipped = ch_client.query(

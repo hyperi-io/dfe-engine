@@ -10,10 +10,12 @@
 import errno
 import fcntl
 import os
+from contextlib import nullcontext
 
 import pytest
 from scalo.logger import logger
 
+from dfe_engine.orgs.credential_lock import CredentialLock, CredentialLockError
 from dfe_engine.orgs.ingest_credentials import (
     BEARER_LISTENERS,
     CredentialIdTakenError,
@@ -100,6 +102,48 @@ class TestStore:
         registry.ingest_credentials.put(_credential())
 
         assert {org.name for org in registry.list()} == {"default", "acme", "beta"}
+
+    @pytest.mark.parametrize("how", ["damaged", "empty", "dangling link"])
+    def test_a_file_that_does_not_load_is_skipped_and_named_once(self, registry, how):
+        store = registry.ingest_credentials
+        store.put(_credential())
+        store.put(_credential("beta-agents", "beta"))
+        path = store._dir / "acme-agents.yaml"
+        path.unlink()
+        if how == "dangling link":
+            path.symlink_to(path.with_name("gone"))
+        else:
+            path.write_text("a: [" if how == "damaged" else "", encoding="utf-8")
+        lines: list[str] = []
+        sink = logger.add(lines.append, level="ERROR", format="{message} {extra}")
+
+        tenancy, again = Tenancy.read(registry), Tenancy.read(registry)
+        logger.remove(sink)
+
+        assert [c.name for c in tenancy.credentials] == ["beta-agents"]
+        assert tenancy.unreadable_credentials == again.unreadable_credentials == {"acme-agents"}
+        assert len([line for line in lines if "acme-agents.yaml" in line]) == 1
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root lists a directory of any mode")
+    def test_a_directory_that_cannot_be_listed_is_not_read_as_empty(self, registry):
+        store = registry.ingest_credentials
+        store.put(_credential())
+        store._dir.chmod(0o300)
+        try:
+            with pytest.raises(PermissionError):
+                store.list()
+        finally:
+            store._dir.chmod(0o700)
+
+    def test_a_timeout_names_what_the_lock_guards(self, tmp_path):
+        path = tmp_path / ".lock"
+        holder = CredentialLock(path)
+        waiter = CredentialLock(path, timeout_seconds=0.1, guards="the API keys")
+
+        with holder, pytest.raises(CredentialLockError) as refused, waiter:
+            pass
+
+        assert refused.value.guards == "the API keys"
 
     def test_an_id_another_org_holds_is_refused(self, registry):
         registry.ingest_credentials.put(_credential())
@@ -304,6 +348,67 @@ class TestRelay:
         store.delete("south", admit=lambda: store.refuse_forwarded("south"))
         registry.delete("acme")
         assert store.get("north") is None
+
+    @pytest.mark.parametrize(
+        ("torn", "kept"),
+        [
+            pytest.param("a: [", True, id="does-not-parse"),
+            pytest.param("", True, id="empty"),
+            pytest.param("relay: {forwards: [north]}", True, id="forwards-to-it"),
+            pytest.param("relay: {forwards: [south]}", False, id="forwards-elsewhere"),
+            pytest.param("org: acme", True, id="no-relay"),
+            pytest.param("relay: {writes: []}", True, id="cut-before-forwards"),
+            pytest.param("relay: {forwads: [north]}", True, id="misspelt-forwards"),
+            pytest.param("orgs: [acme]", False, id="ordinary"),
+            pytest.param("wec: {names: [a]}", False, id="windows"),
+        ],
+    )
+    def test_a_site_is_kept_only_while_a_torn_file_could_forward_to_it(self, registry, torn, kept):
+        store = registry.ingest_credentials
+        store.put(_site("north", ("acme", ["dns"])))
+        (store._dir / "torn.yaml").write_text(torn, encoding="utf-8")
+
+        refused = pytest.raises(SiteForwardedError, match=r"ingest-credentials/torn\.yaml")
+        with refused if kept else nullcontext():
+            store.delete("north", admit=lambda: store.refuse_forwarded("north"))
+
+        assert (store.get("north") is not None) is kept
+
+    @pytest.mark.parametrize(
+        ("held", "forwards", "told"),
+        [
+            pytest.param([], ["east"], "", id="clear-of-it"),
+            pytest.param(["torn"], ["torn", "east"], "", id="keeps-a-forward-to-it"),
+            pytest.param(["via"], ["via"], "", id="keeps-a-forward-through-it"),
+            pytest.param([], ["torn"], "'torn' can't be checked", id="adds-one-to-it"),
+            pytest.param([], ["via"], "'via' can't be checked", id="adds-one-through-it"),
+        ],
+    )
+    def test_a_site_write_is_refused_only_for_a_forward_it_can_t_follow(
+        self, registry, held, forwards, told
+    ):
+        store = registry.ingest_credentials
+        for name in ("torn", "east"):
+            store.put(_site(name, ("acme", ["dns"])))
+        store.put(_site("via", forwards=["torn"]))
+        store.put(_site("north", ("acme", ["dns"]), forwards=held))
+        (store._dir / "torn.yaml").write_text("a: [", encoding="utf-8")
+
+        refused = pytest.raises(RelayForwardError, match=told or None)
+        with refused if told else nullcontext():
+            store.check_forwards(_site("north", forwards=forwards))
+
+    def test_a_torn_file_stops_an_org_delete_and_not_its_token_revoke(self, registry):
+        revoked: list[object] = []
+        registry.on_revoke(revoked.append)
+        (registry.ingest_credentials._dir / "torn.yaml").write_text("a: [", encoding="utf-8")
+
+        registry.update("beta", enabled=False)
+        with pytest.raises(OrgBoundError, match=r"ingest-credentials/torn\.yaml"):
+            registry.delete("beta")
+
+        assert revoked
+        assert registry.get("beta") is not None
 
     def test_the_whole_block_and_token_file(self, registry, secrets):
         sites = [

@@ -17,10 +17,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
 from dulwich import porcelain
 
+from dfe_engine.api.v1.packs import _records_on_main
+from dfe_engine.api.v1.sources import _still_deleted
 from dfe_engine.gitcrud import GitCrud
-from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.gitops.repo import GitopsRemoteError, GitopsRepo
+from dfe_engine.source.registry import SourceRegistry
 
 # A parked push never finishes on its own, so a reader that returns did not wait for it.
 _JOIN_SECONDS = 10.0
@@ -47,9 +51,10 @@ def _clone(tmp_path: Path, name: str, remote: str, branch: str) -> GitCrud:
 
 
 class _ParkedPush:
-    """Holds the first push on a clone until released, then lets every push through."""
+    """Holds the first push on a clone until released, then lets every push through, or none."""
 
-    def __init__(self, repo: GitopsRepo, monkeypatch) -> None:
+    def __init__(self, repo: GitopsRepo, monkeypatch, *, lands: bool = True) -> None:
+        self._lands = lands
         self.parked = threading.Event()
         self.release = threading.Event()
         self._first = True
@@ -61,6 +66,8 @@ class _ParkedPush:
             self._first = False
             self.parked.set()
             assert self.release.wait(timeout=_JOIN_SECONDS * 3)
+        if not self._lands:
+            raise GitopsRemoteError("the forge is down")
         self._real(refspec)
 
 
@@ -144,6 +151,64 @@ def test_a_read_that_must_take_another_replicas_commit_waits_for_the_push(
     # A's push lost the race, re-applied on B's head, and the read took both.
     assert listed == [["mine", "theirs"]]
     assert _clone(tmp_path, "check", remote, branch).list("sources") == ["mine", "theirs"]
+
+
+_PACK_RECORD = {
+    "name": "syslog",
+    "version": "1.0.0",
+    "orgs": ["acme"],
+    "objects": [{"kind": "sources", "id": "syslog", "hash": "h"}],
+}
+
+
+def _pack_is_removed(crud: GitCrud) -> bool:
+    records = _records_on_main(crud)
+    return records is not None and "syslog" not in {*records.good, *records.broken}
+
+
+def _source_is_deleted(crud: GitCrud) -> bool:
+    return _still_deleted(SourceRegistry(crud=crud), "syslog", crud)
+
+
+@pytest.mark.parametrize("lands", [True, False])
+@pytest.mark.parametrize(
+    ("kind", "doc", "gone"),
+    [
+        ("packs", _PACK_RECORD, _pack_is_removed),
+        ("sources", {"source": "syslog"}, _source_is_deleted),
+    ],
+)
+def test_a_removal_still_being_pushed_is_not_acted_on(
+    tmp_path: Path, monkeypatch, kind: str, doc: dict, gone, lands: bool
+) -> None:
+    remote, branch = _remote(tmp_path)
+    crud = _clone(tmp_path, "a", remote, branch)
+    crud.put(kind, "syslog", doc, actor="kaz")
+    push = _ParkedPush(crud.repo, monkeypatch, lands=lands)
+    failures: list[Exception] = []
+
+    def remove() -> None:
+        try:
+            crud.delete(kind, "syslog", actor="kaz")
+        except GitopsRemoteError as exc:
+            failures.append(exc)
+
+    answers: list[bool] = []
+    writer = threading.Thread(target=remove, daemon=True)
+    writer.start()
+    assert push.parked.wait(timeout=_JOIN_SECONDS)
+    reader = threading.Thread(target=lambda: answers.append(gone(crud)), daemon=True)
+    reader.start()
+    reader.join(timeout=_MUST_NOT_FINISH_SECONDS)
+    try:
+        assert answers == []
+    finally:
+        push.release.set()
+        writer.join(timeout=_JOIN_SECONDS)
+        reader.join(timeout=_JOIN_SECONDS)
+
+    assert answers == [lands]
+    assert bool(failures) is not lands
 
 
 def test_a_nested_read_does_not_wait_on_a_writer_waiting_on_it(tmp_path: Path) -> None:

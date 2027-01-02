@@ -1495,6 +1495,40 @@ class TestBulkAction:
         there = client.get("/api/v1/sources/bulk-one", headers=admin_headers).status_code
         assert there == (404 if granted and action == "delete" else 200)
 
+    @pytest.mark.parametrize("version", [None, "1.0.0"])
+    def test_an_unreadable_source_fails_alone_and_the_rest_deploy(
+        self, client: TestClient, app, admin_headers: dict, version: str | None
+    ):
+        for name in ("bulk-good", "bulk-broken", "bulk-later"):
+            made = {"source": name, "match": {"field": "tags.collector.type", "value": name}}
+            client.post("/api/v1/sources", json=made, headers=admin_headers)
+        stored = Path(app.state.settings.source.sources_dir) / "bulk-broken.yaml"
+        stored.write_text("source: bulk-broken\nstate: paused\n", encoding="utf-8")
+        _registries["source"]._require_store()._refresh_all()
+        names = ("bulk-good", "bulk-broken", "bulk-later")
+
+        resp = client.post(
+            "/api/v1/sources/bulk",
+            json={
+                "action": "deploy",
+                "dry_run": True,
+                "sources": [{"source": name, "version": version} for name in names],
+            },
+            headers=admin_headers,
+        )
+        enabled = client.post(
+            "/api/v1/sources/bulk",
+            json={"action": "enable", "sources": ["bulk-broken"]},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 202, resp.text
+        assert [d["source"] for d in resp.json()["deployments"]] == ["bulk-good", "bulk-later"]
+        for answer in (resp, enabled):
+            (failed,) = answer.json()["failed"]
+            assert (failed["source"], failed["code"]) == ("bulk-broken", "conflict")
+            assert "can't be read" in failed["error"]
+
     def test_bulk_delete(self, client: TestClient, admin_headers: dict):
         for name in ["bulk_a", "bulk_b", "bulk_c"]:
             client.post(
