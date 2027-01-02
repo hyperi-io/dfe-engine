@@ -33,7 +33,8 @@ the next deploy of that instance restores. A deleted source takes its parked cop
 with it.
 """
 
-from collections.abc import Callable
+import copy
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -41,15 +42,16 @@ from scalo.logger import logger
 
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
-from dfe_engine.gitcrud.engine import ResourceNotFoundError
+from dfe_engine.gitcrud.engine import ResourceNotFoundError, UnreadableResourceError, get_path
 from dfe_engine.gitops.repo import PublishResult
+from dfe_engine.ingest.models import IngestRules
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.source.models import Source
 from dfe_engine.source.reader import SourceReader, SourceSnapshot
 from dfe_engine.source.registry import SourceUnreadableError
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
-from . import appconfig, catalogue, files, instances, routing
+from . import appconfig, catalogue, contract, files, instances, routing
 from .instances import AppInstance
 
 DerivedAction = Literal["deploy", "sync", "remove", "forget"]
@@ -65,6 +67,29 @@ class StoredSources(SourceReader, Protocol):
     def stored_names(self) -> list[str]:
         """Return the name of every source main stores."""
         ...
+
+
+class _ReadySources(SourceSnapshot):
+    """The sources a plan compiles, and the ingest rules one read of the deploy repo gave.
+
+    Attributes:
+        unread_rules: What of those rules the sources need and can't be read.
+    """
+
+    def __init__(self, reader: SourceReader, *, without: Collection[str]) -> None:
+        super().__init__(reader, without=without)
+        try:
+            self._ingest = reader.ingest_rules()
+        except UnreadableResourceError as exc:
+            self._ingest = IngestRules()
+            self.unread_rules = [str(exc)]
+            return
+        bound = self._ingest.unread_bound(self.get_all_sources(states=("active",)))
+        self.unread_rules = [f"compatibility profile {name} can't be read" for name in bound]
+
+    def ingest_rules(self) -> IngestRules:
+        """Return the rules as read, empty where a settings file can't be."""
+        return self._ingest
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,8 +135,9 @@ def plan(
     """Every overlay write that brings the deploy repo into step with the sources and tenancy.
 
     A source that *has_table* says has none yet is added to no overlay. Where a source can't
-    be read, or its table can't be looked up, the overlays it could be in stay as they are.
-    So does an overlay that can't be read. Each is added to *problems*, which names the
+    be read, or its table can't be looked up, no route it may own is dropped. Where an
+    ingest rule document the sources need can't be read, the receiver keeps its rules. An
+    overlay that can't be read stays as it is. Each is added to *problems*, which names the
     unreadable credential and org files only where *names_credentials*.
     """
     problems = [] if problems is None else problems
@@ -135,16 +161,25 @@ def plan(
             problems.append(f"source {source.source}: its table can't be looked up")
         elif not made:
             unmade.add(source.source)
-    ready = SourceSnapshot(sources, without=unmade | unsure)
+    ready = _ReadySources(sources, without=unmade | unsure)
+    problems += ready.unread_rules
 
     deployed = instances.list_instances(gc)
     docs = _overlays(gc, {app: app.overlay_name for app in deployed}, problems)
     changes: list[DerivedChange] = []
     for app, doc in docs.items():
         desc = app.descriptor
-        if unsure or not desc.has_compiled_routing or desc.routing_is_per_instance:
+        if not desc.has_compiled_routing or desc.routing_is_per_instance:
             continue
-        if routing.sync(desc, doc, ready, settings, tenancy=tenancy):
+        compiled = routing.compile_for(desc, ready, settings, tenancy=tenancy)
+        keeps_rules = bool(ready.unread_rules) and "rules" in compiled
+        if unsure or keeps_rules:
+            # Bindings and listener auth come from the orgs, so they are still written.
+            compiled = routing.without_dropping(desc, doc, compiled)
+        rules = get_path(doc, desc.routing_paths["rules"], default=None) if keeps_rules else None
+        if rules is not None:
+            compiled["rules"] = copy.deepcopy(rules)
+        if routing.sync_compiled(desc, doc, compiled):
             changes.append(DerivedChange(app, "sync", doc))
 
     # An instance runs only for a source that is active AND deployed: before the
@@ -182,9 +217,13 @@ def plan(
             doc = instances.initial_overlay(app) if deploying else docs[app]
             routed = routing.sync_compiled(desc, doc, compiled)
             restored = app in parked and _unpark(desc, doc, parked[app])
+            # The parked copy is the only one of anything the restore left out.
+            whole = restored and files.authored_content(desc.files, doc) == parked[app]
+            if restored and not whole:
+                problems.append(f"{app.parked_name}: not all of it could be restored")
             if deploying or routed or restored:
                 action: DerivedAction = "deploy" if deploying else "sync"
-                changes.append(DerivedChange(app, action, doc, unpark=restored))
+                changes.append(DerivedChange(app, action, doc, unpark=whole))
             elif app in parked:
                 if files.authored_content(desc.files, doc) == parked[app]:
                     changes.append(DerivedChange(app, "forget", None, unpark=True))
@@ -196,6 +235,9 @@ def plan(
                 continue
             # A deleted source takes its authored files with it.
             authored = files.authored_content(desc.files, docs[app]) if name in stored else {}
+            # Parking over a copy that can't be read would lose what it holds.
+            if authored and app in parked_apps and app not in parked:
+                continue
             changes.append(
                 DerivedChange(app, "remove", None, park=authored or None, unpark=app in parked)
             )
@@ -226,7 +268,7 @@ def _unpark(desc: catalogue.AppDescriptor, doc: dict[str, Any], kept: dict[str, 
     if files.authored_content(desc.files, doc):
         return False
     files.restore_authored_content(desc.files, doc, kept)
-    return True
+    return bool(files.authored_content(desc.files, doc))
 
 
 def reconcile(
@@ -266,7 +308,7 @@ def reconcile(
                         message=message,
                         base_revision=head,
                     )
-            except appconfig.OverlayConflictError as exc:
+            except (appconfig.OverlayConflictError, contract.RefusedConfigError) as exc:
                 # The deploy repo kept the overlay, so the app runs as it did.
                 logger.warning("an app overlay was not written", app=name, reason=str(exc))
                 continue

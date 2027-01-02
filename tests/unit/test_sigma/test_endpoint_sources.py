@@ -14,7 +14,7 @@ import dfe_schemas
 import pytest
 from scalo.rules import CompileOptions, RuleSet
 from sigma.collection import SigmaCollection
-from sigma.rule import SigmaRule
+from sigma.rule import SigmaLogSource, SigmaRule
 
 import dfe_engine
 from dfe_engine.fieldmap.registry import FieldMapRegistry
@@ -73,7 +73,7 @@ def _source(path: Path) -> Source:
     )
 
 
-def _rule_fields(name: str) -> RuleFields:
+def _rule_fields(name: str, default_standard: str = "ecs") -> RuleFields:
     source = _source(SOURCES / f"{name}.yaml")
     builder = SchemaBuilderV2(schemas_base_dir=dfe_schemas.schemas_root())
     return rule_fields(
@@ -83,7 +83,7 @@ def _rule_fields(name: str) -> RuleFields:
             for column in builder.load_columns_for_source_version(source)
         },
         field_maps=FieldMapRegistry(""),
-        default_standard="ecs",
+        default_standard=default_standard,
     )
 
 
@@ -113,6 +113,49 @@ def test_no_core_rule_reads_the_json_column(name: str):
     assert not from_json, f"Core rules reading _json on {name}, by field: {from_json}"
 
 
+@pytest.mark.parametrize("default_standard", ["ocsf", "cim"])
+@pytest.mark.parametrize("name", sorted(CORE))
+def test_a_rule_reads_ecs_columns_whatever_the_deployment_maps_to(name: str, default_standard: str):
+    rule = {
+        "title": "t",
+        "logsource": {"category": "process_creation", "product": name},
+        "detection": {"s": {"Image|endswith": "/x"}, "condition": "s"},
+    }
+    (parsed,) = SigmaCollection.from_yaml(json.dumps(rule)).rules
+    assert isinstance(parsed, SigmaRule)
+    fields = _rule_fields(name, default_standard)
+    sql = write_condition(rule_condition(parsed, fields.renaming(parsed.logsource)), fields)
+    assert "process_executable" in sql
+
+
+# The Sigma fields a source keeps outside winlog.event_data.
+OTHER_COLUMNS = {
+    "type": "auditd_log_record_types",
+    "name": "auditd_log_names",
+    "ParentUser": "process_parent_user",
+    "CommandLine": "process_command_line",
+    "SourceIsIpv6": "source_is_ipv6",
+}
+
+
+@pytest.mark.parametrize("name", sorted(CORE))
+def test_each_mapped_field_has_its_own_column(name: str):
+    (view,) = yaml_load(SOURCES / f"{name}.yaml")["views"]
+    mapped = view.get("custom_mappings", {})
+    fields = _rule_fields(name)
+    assert mapped == {
+        field: OTHER_COLUMNS.get(field, f"winlog_event_data_{field}") for field in mapped
+    }
+    assert [column for column in mapped.values() if column not in fields] == []
+
+
+def test_an_auditd_rule_reads_the_audit_records_alone():
+    fields = _rule_fields("linux")
+    test, left_out = fields.log_source(SigmaLogSource(product="linux", service="auditd"))
+    only_audit = "ifNull(lower(`data_stream_dataset`) = 'auditd.log', 0)"
+    assert (write_condition(test, fields), left_out) == (only_audit, set())
+
+
 # The catalogue entries whose records land in one platform's table.
 ENTRIES = {
     "linux": ["linux-endpoint"],
@@ -122,6 +165,7 @@ ENTRIES = {
 # How hyperi-agent marks a Windows event. The catalogue entry leaves the agent out.
 AGENT_WINDOWS_TESTS = [
     {"field": "source.type", "operator": "equals", "value": "windows_event_log"},
+    {"field": "_tags.hyperi.dataset", "operator": "starts_with", "value": "windows."},
     {
         "all": [
             {"field": "appname", "operator": "equals", "value": "hyperi-agent"},
@@ -170,6 +214,53 @@ def _agent_tests_in_one_row(datasets: list[str]) -> list[dict]:
     ]
 
 
+AGENT_DATASETS = {
+    "_tags.hyperi.dataset",
+    "msgid",
+    "attributes.hyperi_dataset",
+    "LogAttributes.hyperi_dataset",
+}
+
+
+# Where hyperi-agent names the dataset of a record whose text is in each field.
+DATASET_FIELDS = {
+    "message": "msgid",
+    "body": "attributes.hyperi_dataset",
+    "Body": "LogAttributes.hyperi_dataset",
+    "event.message": "_tags.hyperi.dataset",
+}
+
+
+def test_each_linux_text_match_leaves_out_another_platforms_dataset():
+    """The text alone would take a record the agent names a Windows or macOS dataset for."""
+    missing = []
+    for test in yaml_load(SOURCES / "linux.yaml")["match"]["any"]:
+        parts = test.get("all", [test])
+        # A file's own path says which platform wrote it.
+        if any(part.get("field", "").endswith(".path") for part in parts):
+            continue
+        texts = {p["field"] for p in parts if p.get("operator") == "includes"}
+        for text in texts & DATASET_FIELDS.keys():
+            for platform in ("windows.", "macos."):
+                guard = {
+                    "field": DATASET_FIELDS[text],
+                    "operator": "starts_with",
+                    "value": platform,
+                    "negate": True,
+                }
+                if guard not in parts:
+                    missing.append((text, platform))
+    assert missing == []
+
+
+def _unguarded(test: dict) -> dict:
+    """A text test without the parts that leave out a record hyperi-agent names a dataset for."""
+    if "all" not in test or test.get("negate"):
+        return test
+    guards = [p for p in test["all"] if p.get("negate") and p.get("field") in AGENT_DATASETS]
+    return {"all": [part for part in test["all"] if part not in guards]}
+
+
 @pytest.mark.parametrize("name", sorted(ENTRIES))
 def test_the_match_is_the_catalogue_entries(name: str):
     """A field changed in the pack or in the catalogue alone sends records to the wrong table."""
@@ -186,7 +277,8 @@ def test_the_match_is_the_catalogue_entries(name: str):
             expected += AGENT_WINDOWS_TESTS
         expected += entry["match"]["any"]
     match = yaml_load(SOURCES / f"{name}.yaml")["match"]
-    assert sorted(match["any"], key=str) == sorted(expected, key=str)
+    shipped, wanted = ([_unguarded(test) for test in tests] for tests in (match["any"], expected))
+    assert sorted(shipped, key=str) == sorted(wanted, key=str)
 
 
 AUDIT = "type=SYSCALL msg=audit(1767323045.562:1006): arch=c000003e syscall=59 success=yes"
@@ -278,6 +370,26 @@ AGENT_RECORDS = [
     ("macos.log", "macos", {"message": AUDIT}, "macos"),
     ("macos.log", "macos", {"message": SYSMON}, "macos"),
     ("macos.log", "macos", {"message": WINDOWS_XML}, "macos"),
+    # A site can name the dataset of a file of its own.
+    ("macos.log", "file", {"message": AUDIT}, "macos"),
+    ("macos.log", "file", {"message": SYSMON}, "macos"),
+    ("windows.application", "file", {"message": AUDIT}, "windows"),
+    ("windows.application", "file", {"message": SYSMON}, "windows"),
+    ("windows.dns", "file", {"message": "query"}, "windows"),
+    *(
+        (dataset, kind, {"message": text}, source)
+        for dataset, kind, source in (
+            ("macos.log", "macos", "macos"),
+            ("windows.application", EVENT_LOG, "windows"),
+            ("linux.auth", "file", None),
+        )
+        for text in (
+            '{"channel":"HyperI-Compliance"}',
+            '{"Channel":"HyperI-Compliance"}',
+            "<Event ><Channel>HyperI-Compliance</Channel></Event>",
+            '{"record_id":7,"event_id":{"id":2},"channel":"email"}',
+        )
+    ),
 ]
 
 
@@ -518,6 +630,24 @@ COMPLIANCE_LINES = [
     pytest.param(
         _over_syslog(AGENT_CHANNEL) | {"msgid": "windows.other"},
         id="agent-reads-the-channel-syslog",
+    ),
+    *(
+        pytest.param(record, id=f"agent-reads-the-channel-{form}")
+        for form, record in {
+            "autoparsed": {
+                "appname": "hyperi-agent",
+                "msgid": "windows.hyperi_compliance",
+                "json": AGENT_CHANNEL,
+            },
+            "otlp": {
+                "Body": "A TLS check failed.",
+                "LogAttributes": {"hyperi_dataset": "windows.hyperi_compliance"},
+            },
+            "otlp-structured": {
+                "body": "A TLS check failed.",
+                "attributes": {"hyperi_dataset": "windows.hyperi_compliance"},
+            },
+        }.items()
     ),
     pytest.param({"System": COMPLIANCE_XML}, id="fluent-bit-xml"),
     pytest.param({"body": {"System": COMPLIANCE_XML}}, id="fluent-bit-xml-over-otlp"),

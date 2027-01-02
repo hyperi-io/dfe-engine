@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
 from scalo.secrets import SecretsError
 
 from dfe_engine.hunts.hunt_config_registry import (
+    HuntConfigNotFoundError,
     HuntConfigRegistry,
+    alert_destination_names_from_config,
 )
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
@@ -18,39 +20,50 @@ if TYPE_CHECKING:
 
 
 def add_destination_to_hunt(
-    registry: HuntConfigRegistry, hunt_name: str, destination_name: str
+    registry: HuntConfigRegistry, hunt_name: str, destination_name: str, *, created_by: str
 ) -> WriteOutcome | None:
     """Append ``destination_name`` to the hunt's ``alerts.destinations`` list (idempotent).
 
     Returns the hunt write's git routing outcome: in production+team the link sits
     on a review branch, so the hunt does not alert that destination until it merges.
+
+    Raises:
+        EditedMeanwhileError: The hunt changed since it was read here.
     """
-    config = registry.get(hunt_name)
+    text, config = _read_hunt(registry, hunt_name)
     alerts = config.get("alerts")
-    if not isinstance(alerts, dict):
-        alerts = {}
-    destinations_raw = alerts.get("destinations", [])
-    destinations = list(destinations_raw) if isinstance(destinations_raw, list) else []
+    alerts = dict(alerts) if isinstance(alerts, dict) else {}
+    destinations = alert_destination_names_from_config(config)
     if destination_name not in destinations:
         destinations.append(destination_name)
-    alerts["destinations"] = destinations
-    config["alerts"] = alerts
-    return registry.save(hunt_name, config)
+    config["alerts"] = alerts | {"destinations": destinations}
+    return registry.save(hunt_name, config, created_by=created_by, expected=text)
 
 
 def remove_destination_from_hunt(
-    registry: HuntConfigRegistry, hunt_name: str, destination_name: str
+    registry: HuntConfigRegistry, hunt_name: str, destination_name: str, *, created_by: str
 ) -> WriteOutcome | None:
     """Take ``destination_name`` out of the hunt's ``alerts.destinations`` list.
 
     Returns the hunt write's git routing outcome: in production+team the change sits
     on a review branch, so the hunt keeps alerting that destination until it merges.
+
+    Raises:
+        EditedMeanwhileError: The hunt changed since it was read here.
     """
-    config = registry.get(hunt_name)
-    config["alerts"]["destinations"] = [
-        name for name in config["alerts"]["destinations"] if name != destination_name
-    ]
-    return registry.save(hunt_name, config)
+    text, config = _read_hunt(registry, hunt_name)
+    named = alert_destination_names_from_config(config)
+    if destination_name not in named:
+        return None
+    config["alerts"]["destinations"] = [name for name in named if name != destination_name]
+    return registry.save(hunt_name, config, created_by=created_by, expected=text)
+
+
+def _read_hunt(registry: HuntConfigRegistry, hunt_name: str) -> tuple[str, dict[str, Any]]:
+    text, config = registry.read(hunt_name)
+    if config is None:
+        raise HuntConfigNotFoundError(f"Hunt not found: '{hunt_name}'")
+    return text, config
 
 
 def disown_destination(registry: AlertDestinationRegistry, hunt_name: str, name: str) -> None:

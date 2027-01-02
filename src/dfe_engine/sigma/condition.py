@@ -14,8 +14,10 @@ so passes one under ``not``. A test for absence or for an empty value is the exc
 which a missing field passes.
 """
 
+import re
 from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from typing import Any, ClassVar, Literal
 
 from sigma.collection import SigmaCollection
@@ -31,7 +33,7 @@ from sigma.conversion.state import ConversionState
 from sigma.correlations import SigmaCorrelationRule
 from sigma.exceptions import SigmaFeatureNotSupportedByBackendError, SigmaPlaceholderError
 from sigma.processing.pipeline import ProcessingPipeline
-from sigma.rule import SigmaRule
+from sigma.rule import SigmaDetection, SigmaDetections, SigmaRule
 from sigma.types import (
     CompareOperators,
     SigmaBool,
@@ -51,6 +53,7 @@ from sigma.types import (
     SpecialChars,
 )
 
+from dfe_engine.feeds.types import MAX_NODES
 from dfe_engine.sigma.nodes import (
     ANY,
     ONE,
@@ -210,6 +213,34 @@ class TreeBackend(TextQueryBackend):
         return query
 
 
+def _tests_in(detection: SigmaDetection) -> int:
+    """How many values a selection tests."""
+    count, pending = 0, list(detection.detection_items)
+    while pending:
+        item = pending.pop()
+        if isinstance(item, SigmaDetection):
+            pending.extend(item.detection_items)
+            continue
+        for value in item.value:
+            count += len(value.values) if isinstance(value, SigmaExpansion) else 1
+    return count
+
+
+def _refuse_repeated(detection: SigmaDetections) -> None:
+    """Refuse conditions that test too many values, each time one names a selection counted."""
+    sizes = {name: _tests_in(held) for name, held in detection.detections.items()}
+    total = 0
+    for word in re.findall(r"[^\s()|]+", " ".join(detection.condition)):
+        if word in sizes:
+            total += sizes[word]
+        elif word == "them" or "*" in word:
+            total += sum(
+                size for name, size in sizes.items() if word == "them" or fnmatchcase(name, word)
+            )
+        if total > MAX_NODES:
+            raise _unsupported(f"A condition of over {MAX_NODES} tests")
+
+
 def rule_condition(rule: SigmaRule, pipeline: ProcessingPipeline | None = None) -> Node:
     """Return what *rule* tests, its fields renamed by *pipeline*.
 
@@ -223,6 +254,8 @@ def rule_condition(rule: SigmaRule, pipeline: ProcessingPipeline | None = None) 
     Raises:
         SigmaError: If the rule holds something no hunt condition can say.
     """
+    # pySigma writes a selection out again for every time the condition names it.
+    _refuse_repeated(rule.detection)
     trees = TreeBackend(pipeline).convert(SigmaCollection([rule]))
     if not trees:
         raise _unsupported("A rule with no test")

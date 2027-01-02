@@ -246,6 +246,34 @@ def test_no_trial_days_turns_everything_on_at_once():
     assert world.counted == []
 
 
+@pytest.mark.parametrize(
+    ("wants", "newer"),
+    [
+        pytest.param("x", None, id="held_on_its_count"),
+        pytest.param("boom", None, id="held_uncounted"),
+        pytest.param("x", "y", id="newer_version_waiting"),
+        pytest.param("x", "boom", id="newer_version_uncounted"),
+    ],
+)
+def test_turning_trials_off_releases_what_a_trial_held(wants: str, newer: str | None):
+    world = World()
+    world.set_item(wants=wants)
+    world.matches = NOISY_BETA | {("y", "acme"): 500}
+    world.settle()
+    if newer:
+        world.set_item(wants=newer)
+        world.settle()
+
+    world.feeds["core"] = Feed(type="made-up", from_="git", location="x", trial={"days": 0})
+    change = world.settle()
+
+    assert world.runs() == ["acme", "beta"]
+    assert "held" not in world.entry()
+    assert "next" not in world.rule()
+    assert world.rule()["where_clause"] == f"a = '{newer or wants}'"
+    assert change.decisions == []
+
+
 def test_a_failed_count_is_tried_again_the_next_day():
     world = World()
     world.set_item(wants="boom")
@@ -282,6 +310,29 @@ def test_an_item_no_source_binds_makes_no_rule(item, state, says):
     assert (world.rules, world.hunts) == ({}, {})
     assert [(d.state, d.source) for d in change.decisions] == [(state, "")]
     assert says in change.decisions[0].detail
+
+
+@pytest.mark.parametrize(
+    ("body", "edit"),
+    [
+        pytest.param('reads: [a]\nwants: x\ntitle: "a\\x85b"\n', None, id="title"),
+        pytest.param('reads: [a]\nwants: "a\\x85b"\n', None, id="detection"),
+        pytest.param(None, 'reads: [a]\nwants: "a\\x85b"\n', id="edit"),
+    ],
+)
+def test_text_the_deploy_repo_cannot_keep_rejects_that_rule_alone(body, edit):
+    world = World()
+    if body is not None:
+        world.items["core"]["one"] = world.items["core"]["one"].model_copy(update={"body": body})
+    if edit is not None:
+        world.choose(edit=edit)
+    world.items["core"]["two"] = item("two")
+
+    change = world.settle()
+
+    assert [rule["origin"]["item"] for rule in world.rules.values()] == ["two"]
+    [rejected] = [d for d in change.decisions if d.state == "rejected"]
+    assert "can't keep" in rejected.detail
 
 
 def test_a_rule_keeps_the_time_it_was_made_and_names_the_fields_it_goes_without():
@@ -344,6 +395,24 @@ def test_an_edited_rule_is_counted_by_the_sql_the_runner_runs_for_it():
 
     assert sorted(world.counted) == ["a > 1", "y"]
     assert world.rule()["where_clause"] == "a = 'y'"
+
+
+@pytest.mark.parametrize("newer_text_waits", [False, True], ids=["same_text", "text_taken_back"])
+def test_a_rule_edited_by_hand_keeps_its_where_clause(newer_text_waits: bool):
+    world = World()
+    world.matches = {("y", "acme"): 500}
+    world.settle()
+    world.rule()["where_clause"] = "a > 1"
+    if newer_text_waits:
+        world.set_item(wants="y")
+        world.settle()
+        world.set_item(wants="x")
+
+    world.settle()
+
+    assert world.rule()["where_clause"] == "a > 1"
+    assert "next" not in world.rule()
+    assert world.counted == []
 
 
 @pytest.mark.parametrize(
@@ -777,6 +846,17 @@ def test_an_edit_that_does_not_parse_says_why_with_a_tuning_on_file():
     [decision] = world.settle().decisions
 
     assert (decision.state, decision.detail) == ("rejected", "it is cut short")
+
+
+@pytest.mark.parametrize("named", ["one", "Renamed"], ids=["upstream_title", "edit_title"])
+def test_a_tuning_names_an_edited_rule_by_either_title(named: str):
+    world = World()
+    world.choose(edit=item(title="Renamed").body)
+    world.tune("backup", "backup", [named])
+
+    world.settle()
+
+    assert world.rule()["origin"]["tunings"] == ["backup"]
 
 
 def test_a_tuning_that_names_no_rule_here_changes_nothing():

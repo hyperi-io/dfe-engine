@@ -144,7 +144,7 @@ class TokenListenerStore:
     def _confirm(self, wanted: frozenset[IngestListener]) -> None:
         """Ask the remote deploy repo for *wanted*.
 
-        A push that failed leaves its commit in this clone, where it reads as stored
+        This clone can hold a list the remote has since changed, which reads as stored
         while the remote cannot be reached.
 
         Raises:
@@ -157,7 +157,7 @@ class TokenListenerStore:
             doc = crud.get_remote(CLASS, NAME)
         except STORED_YAML_ERRORS as exc:
             raise UnreadableListenersError(
-                f"The remote's doc cannot be loaded: {exc}", fault=_NOT_YAML
+                f"The remote's doc cannot be loaded: {type(exc).__name__}", fault=_NOT_YAML
             ) from exc
         if not doc or not wanted <= _listeners(doc):
             raise ListenersNotStoredError("the remote deploy repo does not hold them")
@@ -194,19 +194,23 @@ class TokenListenerStore:
             raise UnreadableListenersError(
                 "The ingest-listeners doc is not a file", fault="it is not a file"
             ) from exc
-        except STORED_YAML_ERRORS as exc:
-            raise UnreadableListenersError(
-                f"The ingest-listeners doc cannot be loaded: {exc}", fault=_NOT_YAML
-            ) from exc
-        except OSError as exc:
-            # Not str(exc), which names the path and reaches the caller.
-            if isinstance(exc, PermissionError) or exc.errno in _LASTING_ERRNOS:
+        except (OSError, *STORED_YAML_ERRORS) as exc:
+            # The deploy repo's reader raises a ValueError over the disk's own error.
+            failed = exc if isinstance(exc, OSError) else exc.__cause__
+            if not isinstance(failed, OSError):
+                # The class alone: a parse error's text can quote the file.
                 raise UnreadableListenersError(
-                    f"The ingest-listeners doc cannot be opened: {exc.strerror}",
-                    fault=f"it cannot be opened ({exc.strerror})",
+                    f"The ingest-listeners doc cannot be loaded: {type(exc).__name__}",
+                    fault=_NOT_YAML,
+                ) from exc
+            # Not str(failed), which names the path and reaches the caller.
+            if isinstance(failed, PermissionError) or failed.errno in _LASTING_ERRNOS:
+                raise UnreadableListenersError(
+                    f"The ingest-listeners doc cannot be opened: {failed.strerror}",
+                    fault=f"it cannot be opened ({failed.strerror})",
                 ) from exc
             raise ListNotReadError(
-                f"The ingest-listeners doc was not read: {exc.strerror}"
+                f"The ingest-listeners doc was not read: {failed.strerror}"
             ) from exc
 
     def _write(
@@ -294,12 +298,12 @@ def _listeners(doc: object) -> frozenset[IngestListener]:
     """
     if not (isinstance(doc, dict)):
         raise UnreadableListenersError(
-            f"The ingest-listeners doc is {doc!r}, not a mapping", fault=_NOT_A_LIST
+            "The ingest-listeners doc is not a mapping", fault=_NOT_A_LIST
         )
     stored = doc.get(KEY)
     if not (isinstance(stored, list)) or any(name not in BEARER_LISTENERS for name in stored):
         raise UnreadableListenersError(
-            f"The ingest-listeners doc's {KEY} is {stored!r}, not listener names",
+            f"The ingest-listeners doc's {KEY} is not a list of listener names",
             fault=_NOT_A_LIST,
         )
     return frozenset(listener for listener in BEARER_LISTENERS if listener in stored)

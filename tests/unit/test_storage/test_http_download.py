@@ -15,8 +15,9 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from scalo.logger import logger
 
-from dfe_engine.storage.backends import HTTPStorageBackend, StorageError
+from dfe_engine.storage.backends import HTTPStorageBackend, StorageError, get_storage_backend
 
 
 @contextmanager
@@ -103,6 +104,20 @@ def test_url_credentials_are_sent_and_left_out_of_the_error(tmp_path, base, path
     told = "".join(traceback.format_exception(refused.value)) + str(refused.value.cause)
     assert "hunter2" not in told
     assert "hunter2" not in backend.base_url
+
+
+@pytest.mark.parametrize("scheme", ["https", "HTTPS"])
+def test_a_url_picks_the_http_backend_and_its_credentials_stay_out_of_the_log(scheme):
+    lines: list[str] = []
+    sink = logger.add(lines.append, level="DEBUG", format="{message} {extra}")
+    try:
+        backend = get_storage_backend(f"{scheme}://bob:hunter2@storage.example/repo")
+    finally:
+        logger.remove(sink)
+
+    assert isinstance(backend, HTTPStorageBackend)
+    assert lines
+    assert "hunter2" not in "".join(lines)
 
 
 @pytest.mark.parametrize("malformed", ["base_url", "remote_path"])

@@ -10,7 +10,9 @@
 import threading
 import time
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
+from typing import Self
 
 import pytest
 from dulwich.objects import Commit
@@ -19,11 +21,13 @@ from dulwich.repo import Repo
 
 from dfe_engine.api.v1 import packs as packs_module
 from dfe_engine.gitcrud.routing import pr_branch_name
+from dfe_engine.gitops.branch_history import TrackedHistory
 from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.source import models as source_models
 from dfe_engine.yaml_utils import yaml_dump_string, yaml_load_string
 from tests.support.deploy_remote import remote_blobs
 from tests.support.held_callers import caller_in_group
-from tests.unit.test_api.test_pack_routes.conftest import BAKERY, SETTINGS, TELCO, Bench
+from tests.unit.test_api.test_pack_routes.conftest import BAKERY, SETTINGS, TELCO, Bench, edit
 
 pytestmark = [pytest.mark.unit, pytest.mark.requires_schemas]
 
@@ -117,6 +121,28 @@ def test_a_held_change_shows_on_its_pack_until_it_is_merged(
     # The merged branch stays, and main moving past it doesn't open the review again.
     _commit_record(bench, yaml_dump_string({**yaml_load_string(held), "version": "9.0.0"}))
     assert _reviews(bench) == (none, None)
+
+
+class _Tomorrow(date):
+    @classmethod
+    def today(cls) -> Self:
+        return cls.fromordinal(date.today().toordinal() + 1)
+
+
+def test_a_held_source_change_sent_again_the_next_day_finds_its_review(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.install(BAKERY)
+    schema = {"meta_schema": "meta/syslog", "meta_schema_version": "1.0.0", "ttl_days": 7}
+    bench.ship(
+        BAKERY, "1.1.0", lambda folder: edit(folder / "sources" / "oven-temps.yaml", schema=schema)
+    )
+    bench.hold()
+    branch = _held(bench, "update")
+
+    monkeypatch.setattr(source_models, "date", _Tomorrow)
+
+    assert _held(bench, "update") == branch
 
 
 def test_the_newest_of_a_packs_reviews_is_the_one_shown(bench: Bench) -> None:
@@ -292,7 +318,27 @@ def test_a_damaged_git_object_leaves_packs_read_and_logs_once(
 
     shown = {p["name"]: (p["installed_version"] is not None, p["review"]) for p in listed}
     assert shown == {BAKERY: (False, None), TELCO: (True, None)}
-    assert logged == ["pack reviews unreadable"]
+    assert logged == ["Review branch left out: a git object of it is damaged"]
+
+
+def test_a_review_that_cant_be_read_is_left_out_alone(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench.hold()
+    _held(bench, "install", {"orgs": ["org_a"], "parameters": SETTINGS[BAKERY]})
+    _held(bench, "install", {"orgs": ["org_a"], "parameters": SETTINGS[TELCO]}, TELCO)
+    blob = TrackedHistory.blob
+
+    def torn(history: TrackedHistory, commit: bytes, path: str) -> bytes | None:
+        if path == RECORD:
+            raise KeyError("no such object")
+        return blob(history, commit, path)
+
+    monkeypatch.setattr(TrackedHistory, "blob", torn)
+    shown = _reviews(bench)[0]
+
+    assert shown[BAKERY] is None
+    assert shown[TELCO]["change"] == "install"
 
 
 def test_a_branch_whose_name_isnt_utf_8_is_passed_over(bench: Bench) -> None:

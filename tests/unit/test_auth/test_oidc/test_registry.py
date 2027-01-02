@@ -12,12 +12,13 @@ import typing
 
 import pytest
 from prometheus_client.parser import text_string_to_metric_families
-from pydantic import ValidationError
 from scalo.metrics import create_metrics
 
 from dfe_engine.auth.oidc.models import GroupResolutionConfig, OIDCProvider
 from dfe_engine.auth.oidc.registry import PROVIDERS_SKIPPED, OIDCProviderRegistry, ProviderMetrics
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.yaml_utils import yaml_load
+from tests.support.unreadable_yaml import UNREADABLE
 
 
 def _make_google_provider() -> OIDCProvider:
@@ -157,6 +158,7 @@ UNLOADABLE_PROVIDER_FILES = [
     pytest.param("invalid", b"- generic\n- google\n", id="a-list-at-the-top"),
     pytest.param("unreadable", b"type: [generic\nissuer: : :\n", id="yaml-that-does-not-parse"),
     pytest.param("unreadable", b"\xff\xfe type: generic\n", id="bytes-that-are-not-utf-8"),
+    *(pytest.param("unreadable", text.encode(), id=name) for name, text in UNREADABLE.items()),
 ]
 
 
@@ -192,13 +194,17 @@ class TestAProviderFileThatDoesNotLoad:
         names = [name for name, _ in registry.list()]
 
         assert names == ["alpha", "zulu"]
+        assert registry.damaged() == [tmp_path / "oidc" / "middle.yaml"]
         assert _skips(manager) == {reason: 1.0}
+        for read in (registry.get, registry.update):
+            with pytest.raises(UnreadableResourceError, match="'middle' does not load"):
+                read("middle")
 
-    def test_get_still_raises_for_the_file_named(self, tmp_path):
-        registry = OIDCProviderRegistry(tmp_path / "oidc")
-        (tmp_path / "oidc" / "middle.yaml").write_text("type: nope\n", encoding="utf-8")
+    def test_one_that_cannot_be_opened_is_not_called_invalid(self, tmp_path):
+        registry = OIDCProviderRegistry(tmp_path)
+        (tmp_path / "middle.yaml").mkdir()
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(UnreadableResourceError, match="'middle' can't be read: Is a directory"):
             registry.get("middle")
 
     def test_it_is_reported_once_until_it_loads_clean(self, tmp_path, audit_events):

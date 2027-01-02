@@ -123,11 +123,11 @@ def _without_provider(account: Account, *, provider: str) -> list[LinkedIdentity
 
 
 def unlink_provider(
-    *, org: str = "", provider: str, store: AccountStore, skip_unreadable: bool = False
+    *, org: str = "", provider: str, store: AccountStore, skip_unreadable: bool = True
 ) -> list[str]:
     """Unlink every sign-in through *provider*: each entry leaves its account, whose sessions end, and each link record is deleted. Returns the accounts changed.
 
-    With *org*, only that org's accounts and records are touched, as an org's provider reaches no other. With *skip_unreadable* an account file that does not load is passed over instead of raising.
+    With *org*, only that org's accounts and records are touched, as an org's provider reaches no other. An account file that does not load is passed over, or raises without *skip_unreadable*.
     """
     changed = []
     for account in list(store.scan(skip_unreadable=skip_unreadable)):

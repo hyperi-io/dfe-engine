@@ -28,7 +28,7 @@ import fcntl
 import hashlib
 import os
 import re
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Collection, Generator, Iterable
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,7 +55,7 @@ from dfe_engine.orgs.models import (
     Org,
 )
 from dfe_engine.orgs.tenant_scope import colliding_org, collision_refusal, org_tenant_ids
-from dfe_engine.orgs.token_listeners import TokenListenerStore
+from dfe_engine.orgs.token_listeners import ENGINE_ACTOR, TokenListenerStore
 from dfe_engine.yaml_utils import contained_yaml_file, yaml_dump, yaml_load_cached
 
 if TYPE_CHECKING:
@@ -137,6 +137,7 @@ class OrgRegistry:
             self._credential_listing,
             self._credential_unlisting,
             self._credential_revoking,
+            self.reopen_listeners,
             self.bearer_lock,
         )
         # The listeners that need a token. The app gives it the deploy repo.
@@ -237,6 +238,25 @@ class OrgRegistry:
         if credential.name == SYNTHETIC_DATA_CREDENTIAL or not added:
             return frozenset()
         return self.token_listeners.require(added)
+
+    def reopen_listeners(self, closed: frozenset[IngestListener]) -> frozenset[IngestListener]:
+        """Open the listeners a refused credential write *closed*. Never raises.
+
+        Returns:
+            Those still closed, because the list could not be written.
+        """
+        if not closed:
+            return closed
+        try:
+            self.token_listeners.release(closed, actor=ENGINE_ACTOR)
+        except Exception as exc:  # the write's own failure must reach the caller
+            logger.error(
+                "a refused credential write left listeners closed",
+                listeners=sorted(closed),
+                error=str(exc),
+            )
+            return closed
+        return frozenset()
 
     def _credential_unlisting(
         self,
@@ -370,11 +390,25 @@ class OrgRegistry:
 
     def _require_free_ids(self, name: str, org_ids: builtins.list[str]) -> None:
         """Raise ``ValueError`` where another org holds *name* or one of *org_ids*."""
-        # The ids are checked against every org's.
-        self.require_readable()
-        other = colliding_org(name, org_ids, self.list())
+        other = self.holder_of(name, org_ids)
         if other is not None:
             raise ValueError(collision_refusal(name=name, org_ids=org_ids, other=other)[0])
+
+    def holder_of(self, name: str, org_ids: builtins.list[str] | None) -> Org | None:
+        """The org other than *name* that holds *name* or one of *org_ids*, or None.
+
+        Raises:
+            UnreadableOrgError: An org file that does not load may hold one.
+        """
+        orgs, unreadable = self._read_all()
+        wanted = {name, *(org_ids or [])}
+        if may := [
+            other
+            for other in sorted(unreadable - {name})
+            if other in wanted or may_name(self._dir / f"{other}.yaml", wanted, _WRITTEN_FIELDS)
+        ]:
+            raise UnreadableOrgError(may)
+        return colliding_org(name, org_ids or [], orgs)
 
     def require_explained_ids(self, name: str, org_ids: builtins.list[str]) -> None:
         """Raise ``SavedObjectsLeftError`` where a mark can't be read and *name* takes a new id.
@@ -841,6 +875,28 @@ def refuse_bound_delete(name: str, credentials: IngestCredentialRegistry) -> Non
             f"Org '{name}' owns sites another org's site forwards to: {', '.join(sites)}. "
             "Take them out of its forwards first"
         )
+
+
+def may_name(path: Path, words: Iterable[str], fields: Collection[str] = ()) -> bool:
+    """Whether the damaged file at *path* may name one of *words*.
+
+    Args:
+        path: The file.
+        words: The names looked for.
+        fields: Those every whole file of its kind has, so one lacking any was cut short.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        return True  # what it names can't be told
+    # Nor can it from a file emptied, zeroed or cut short.
+    if not text.strip() or "\0" in text:
+        return True
+    missing = [field for field in fields if re.search(rf"(?m)^{field}:", text) is None]
+    if missing or (fields and not text.endswith("\n")):
+        return True
+    either = "|".join(re.escape(word) for word in sorted(words))
+    return re.search(rf"(?<![\w.-])(?:{either})(?![\w.-])", text) is not None
 
 
 def _digest(path: Path) -> bytes | None:

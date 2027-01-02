@@ -54,6 +54,7 @@ from dfe_engine.auth.membership import groups_held_by, linked_groups, linked_pro
 from dfe_engine.auth.models import AuthenticationError, Scope, ScopedGrant, platform_grants
 from dfe_engine.auth.protected_accounts import resolve_floor
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
+from dfe_engine.delete_marks import SavedObjectsLeftError
 from dfe_engine.http_errors import describe_http_error
 from dfe_engine.names import VALID_NAME, ascii_fold
 from dfe_engine.orgs.role_groups import org_role_groups_held
@@ -534,10 +535,18 @@ class JitProvisioner:
         """Finish the marked delete of an account that went by *user_id*, ahead of its sign-in and off the event loop.
 
         Raises:
-            SavedObjectsLeftError: Its saved objects are still stored.
+            SavedObjectsLeftError: Its saved objects are still stored, or the marks can't be
+                read and no account has the name.
         """
         markers = {user_id, self.sanitise_username(user_id)}
-        if self._accounts.deletes.claimed(markers):
+        try:
+            marked = self._accounts.deletes.claimed(markers)
+        except SavedObjectsLeftError:
+            # A name an account holds is not one a finished delete left.
+            if any(self._accounts.get(name) is not None for name in markers):
+                return
+            raise
+        if marked:
             await run_blocking(functools.partial(self._accounts.claim, markers))
 
     def complete_link(
@@ -735,16 +744,19 @@ class JitProvisioner:
             if name == self.sanitise_username(email) or ascii_fold(held.strip()) == wanted:
                 audit_jit_login_refused(user_id, source_provider, "account_emptied")
                 raise JitAccountUnavailableError(user_id, "account_emptied")
-        if damaged:
-            logger.error("A first sign-in needs these account files restored", accounts=[*damaged])
-            raise DamagedAccountError(f"{len(damaged)} account files do not load")
+        unknown = [name for name, held in damaged.items() if not held.strip()]
+        if unknown:
+            logger.error("A first sign-in needs these account files restored", accounts=unknown)
+            raise DamagedAccountError(f"{len(unknown)} account files hold no readable email")
 
     def _link_candidates(self, *, email: str, provider: str, user_id: str) -> list[Account]:
         """The accounts a sign-in through *provider* may link to by *email*, each one it reaches (:meth:`_reaches`). Only the provider ``scim`` is bound to links to SCIM accounts, and none while it is unbound."""
         self._refuse_damaged(email=email, source_provider=provider, user_id=user_id)
         scim_provider = self._bindings.get(SCIM_SOURCE_PROVIDER)
         candidates = link_candidates(
-            accounts=self._accounts.scan(), email=email, protected=self._protected
+            accounts=self._accounts.scan(skip_unreadable=True),
+            email=email,
+            protected=self._protected,
         )
         return [
             candidate
@@ -912,7 +924,9 @@ class JitProvisioner:
         holders = [
             holder
             for holder in email_holders(
-                accounts=self._accounts.scan(), email=email, protected=self._protected
+                accounts=self._accounts.scan(skip_unreadable=True),
+                email=email,
+                protected=self._protected,
             )
             if holder.source_provider or holder.email_verified is not False
         ]

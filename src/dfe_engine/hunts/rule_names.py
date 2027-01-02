@@ -52,8 +52,10 @@ def rule_file(directory: str | Path, name: str, suffix: str) -> Path:
 def feed_origin(doc: Any) -> dict[str, Any] | None:
     """What says the engine wrote a stored rule from a feed, or None where a person did."""
     origin = doc.get("origin") if isinstance(doc, dict) else None
-    if isinstance(origin, dict) and all(origin.get(key) for key in ("feed", "item", "source")):
-        return origin
+    keys = ("feed", "item", "source")
+    if isinstance(origin, dict) and all(origin.get(key) for key in keys):
+        # As text, since callers key on these and a hand-edited file may hold a list.
+        return origin | {key: str(origin[key]) for key in keys}
     return None
 
 

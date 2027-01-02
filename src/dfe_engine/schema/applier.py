@@ -1179,8 +1179,9 @@ class ManifestApplier(SchemaApplier):
         object like any other, so on a first boot it does not exist until this
         pass has created it.
         """
-        self._ledger = ledger
+        # Bound only once read, so an unread ledger never takes a new checksum over an old object.
         self._recorded = ledger.checksums()
+        self._ledger = ledger
 
     def flush(self) -> None:
         """Write every row this pass produced. Nothing applied writes nothing."""

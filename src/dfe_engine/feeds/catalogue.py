@@ -9,9 +9,16 @@
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 
 from dfe_engine.feeds.models import CatalogueItem, item_id_problem
-from dfe_engine.feeds.types import FeedType, Item, UnreadableFileError
+from dfe_engine.feeds.types import (
+    FeedType,
+    Item,
+    UnreadableFileError,
+    printable,
+    storable,
+)
 from dfe_engine.feeds.upstream import Deadline, Upstream, UpstreamError
 
 MAX_ITEMS = 20_000
@@ -25,13 +32,10 @@ class Parsed:
     Attributes:
         items: Each item with the path it came from, by path.
         unread: The files whose items aren't known, and why.
-        unread_text: The text of each of those that had one.
     """
 
     items: tuple[tuple[str, Item], ...]
     unread: dict[str, str]
-    unread_text: tuple[str, ...] = ()
-    textless: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +70,6 @@ def parse_tree(
     deadline = deadline or Deadline()
     items: list[tuple[str, Item]] = []
     unread = dict(tree.skipped)
-    texts: list[str] = []
     held = 0
     for file in tree.files:
         deadline.check()
@@ -74,13 +77,12 @@ def parse_tree(
             parsed = feed_type.parse(file.path, file.text)
         except UnreadableFileError as exc:
             unread[file.path] = str(exc)
-            texts.append(file.text.casefold())
             continue
         held += sum(len(item.body) for item in parsed)
         if max_text is not None and held > max_text:
             raise UpstreamError(f"its items hold over {max_text} characters")
         items.extend((file.path, item) for item in parsed)
-    return Parsed(tuple(items), unread, tuple(texts), textless=bool(tree.skipped))
+    return Parsed(tuple(items), unread)
 
 
 def _taken(parsed: Parsed) -> tuple[dict[str, tuple[str, Item]], set[str], list[str]]:
@@ -104,23 +106,6 @@ def _taken(parsed: Parsed) -> tuple[dict[str, tuple[str, Item]], set[str], list[
     return taken, left, problems
 
 
-def _kept_by_unread(
-    old: Mapping[str, CatalogueItem], parsed: Parsed
-) -> Callable[[CatalogueItem], bool]:
-    """Whether an item that upstream no longer shows stays because a file went unread."""
-    known = {item.path for item in old.values()}
-    # A file left out for its size or encoding has no text that would name a moved item.
-    if parsed.textless or any(path not in known for path in parsed.unread):
-        return lambda item: True
-
-    def held(item: CatalogueItem) -> bool:
-        # A file that doesn't parse may be where the item moved to.
-        named = item.id.casefold()
-        return item.path in parsed.unread or any(named in text for text in parsed.unread_text)
-
-    return held
-
-
 def catalogue_change(
     parsed: Parsed,
     old: Mapping[str, CatalogueItem],
@@ -133,8 +118,8 @@ def catalogue_change(
     """Work out the catalogue *parsed* gives, from the one there is.
 
     An item that a person edited stays though upstream drops it. A file that couldn't be
-    read keeps the items it gave, and one at a path the catalogue doesn't know holds back
-    every removal.
+    read keeps the items stored from its path or its file name. An item with text the
+    deploy repo can't hold stays as it was.
 
     Args:
         parsed: The items of the tree.
@@ -146,13 +131,14 @@ def catalogue_change(
     """
     taken, left, problems = _taken(parsed)
     problems += [f"{path}: {why}" for path, why in sorted(parsed.unread.items())]
-    held_back = _kept_by_unread(old, parsed)
+    # A moved file keeps its name.
+    unread = {PurePosixPath(path).name for path in parsed.unread}
 
     after: dict[str, CatalogueItem] = {}
     for item_id, (path, item) in taken.items():
         if item.retired:
             continue
-        after[item_id] = CatalogueItem(
+        found = CatalogueItem(
             id=item_id,
             title=item.title,
             level=item.level,
@@ -163,12 +149,20 @@ def catalogue_change(
             path=path,
             link=link(path),
         )
+        if old.get(item_id) != found and not storable(found.to_doc()):
+            problems.append(
+                f"{path}: item {item_id!r} holds a character the deploy repo can't keep"
+            )
+            left.add(item_id)
+            continue
+        after[item_id] = found
 
     for item_id, item in old.items():
         if item_id in after:
             continue
         retired = item_id in taken and taken[item_id][1].retired
-        if not moved and (item_id in left or (not retired and held_back(item))):
+        held = not retired and PurePosixPath(item.path).name in unread
+        if not moved and (item_id in left or held):
             after[item_id] = item
         elif item_id in edited:
             after[item_id] = item.model_copy(update={"dropped": True})
@@ -194,7 +188,7 @@ def catalogue_change(
 
     writes = {item_id: item for item_id, item in after.items() if old.get(item_id) != item}
     deletions = tuple(sorted((old.keys() - after.keys()) | gone_broken))
-    return CatalogueChange(after, writes, deletions, tuple(problems))
+    return CatalogueChange(after, writes, deletions, tuple(map(printable, problems)))
 
 
 def stopped_rules(

@@ -138,7 +138,8 @@ def test_a_review_the_forge_failed_to_open_is_opened_by_asking_again(
     forge = _FailingOnceForge(url="http://forge/pr/12")
     _wire_gitcrud_remote(app, tmp_path, forge)
 
-    assert _choose(client, admin_headers, "auto_level").status_code == 500
+    failed = _choose(client, admin_headers, "auto_level")
+    assert (failed.status_code, failed.json()["code"]) == (503, "change_unconfirmed")
     again = _choose(client, admin_headers, "auto_level")
 
     assert again.json()["pr_url"] == "http://forge/pr/12", again.text
@@ -261,8 +262,13 @@ def test_a_review_with_no_forge_is_held_on_a_branch(client, app, admin_headers, 
 @pytest.mark.parametrize("mode", ["simple", "auto_level"])
 @pytest.mark.parametrize(
     "content",
-    ["schedule_mode: [", "- auto_level\n", "schedule_mode: auto-level\nowner: ops\n"],
-    ids=["not_yaml", "not_a_mapping", "unknown_mode_beside_another_key"],
+    [
+        "schedule_mode: [",
+        "- auto_level\n",
+        "schedule_mode: auto-level\nowner: ops\n",
+        "schedule_mode: auto_level\nsince: 2026-13-45\n",
+    ],
+    ids=["not_yaml", "not_a_mapping", "unknown_mode_beside_another_key", "unbuildable_value"],
 )
 def test_a_bad_settings_file_reads_simple_says_so_and_a_put_rewrites_it(
     client, app, admin_headers, tmp_path, content, mode
@@ -303,6 +309,17 @@ def test_a_settings_file_that_cant_be_read_says_so_and_a_put_rewrites_it(
     assert seen["mode_error"] == "governance/settings/hunts.yaml can't be read: Input/output error"
     assert put.status_code == 200, put.text
     assert gc.get("gov_settings", "hunts") == {"schedule_mode": "simple"}
+
+
+def test_a_write_that_cant_be_stored_keeps_the_other_settings(client, app, admin_headers, tmp_path):
+    gc = _solo(app, tmp_path)
+    content = 'schedule_mode: simple\nowner: "\\x85"\n'
+    gc.repo.publish({"governance/settings/hunts.yaml": content}, "a hand edit")
+
+    put = _choose(client, admin_headers, "auto_level")
+
+    assert put.status_code == 500, put.text
+    assert gc.get("gov_settings", "hunts") == {"schedule_mode": "simple", "owner": "\x85"}
 
 
 def test_a_change_landing_between_the_read_and_the_write_is_not_written_over(

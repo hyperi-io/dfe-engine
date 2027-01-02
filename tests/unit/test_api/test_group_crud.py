@@ -18,9 +18,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
+from dfe_engine.governance.ch import ReconcileResult
 from dfe_engine.settings import DFESettings
 from tests.support.accounts import session_token
 from tests.support.case_twins import store_case_twin_group
+from tests.support.reconcile_trigger import swap_in_trigger
 from tests.unit.test_api.group_crud_cases import (
     ADMINS_SOURCE_ID,
     BAD_TIER_OR_ORGS_CASES,
@@ -1284,7 +1286,7 @@ class TestALinksProviderIsOneAnAssertionCarries:
         UNLOADABLE_PROVIDER_FILE_CASES,
         ids=[case["id"] for case in UNLOADABLE_PROVIDER_FILE_CASES],
     )
-    def test_a_provider_whose_file_does_not_load_is_logged_by_its_class(
+    def test_a_provider_whose_file_does_not_load_is_logged(
         self,
         admin_headers: dict[str, str],
         app: FastAPI,
@@ -1306,11 +1308,11 @@ class TestALinksProviderIsOneAnAssertionCarries:
         )
 
         logged = [
-            (event["provider"], event["error_type"])
+            (event["provider"], event["error"].split(": ")[0])
             for event in audit_events
             if event["event"] == "OIDC provider file did not load, so a group cannot link to it"
         ]
-        assert logged == [("broken-idp", case["expected_error_type"])]
+        assert logged == [("broken-idp", "OIDC provider 'broken-idp' does not load")]
 
     def test_a_provider_whose_file_does_not_load_is_refused_on_update(
         self, admin_headers: dict[str, str], app: FastAPI, client: TestClient
@@ -2174,6 +2176,88 @@ class TestDeleteGroup:
         assert app.state.group_store.get("busy-group") is None
         assert "busy-group" not in app.state.account_store.get("admin").groups
 
+    def test_a_deleted_group_leaves_every_api_key(self, app, client, admin_headers):
+        groups = "/api/v1/auth/groups"
+        for name in ("ops", "dev"):
+            made = client.post(groups, json={"name": name, "roles": []}, headers=admin_headers)
+            assert made.is_success, made.text
+        store = app.state.api_key_store
+        for name, held in (("both", ["ops", "dev"]), ("one", ["ops"]), ("other", ["dev"])):
+            store.create(name=name, groups=held)
+
+        resp = client.delete(f"{groups}/ops", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        assert {key.name: key.groups for key in store.list()} == {"both": ["dev"], "other": ["dev"]}
+
+    @pytest.mark.parametrize("route", ["/api/v1/auth/groups", "/api/v1/scim/v2/Groups"])
+    def test_a_delete_is_audited_and_goes_on_past_a_key_it_cannot_write(
+        self, app, client, admin_headers, audit_events, monkeypatch, route
+    ):
+        store = app.state.api_key_store
+        app.state.group_store.create("ops", roles=["data_viewer"])
+        for name in ("one", "two"):
+            store.create(name=name, groups=["ops"])
+        swap_in_trigger(app, ReconcileResult, settle_seconds=600.0)
+        remove = store.remove_groups
+
+        def refuse_one(name, groups):
+            if name == "one":
+                raise OSError("read-only file system")
+            return remove(name, groups)
+
+        monkeypatch.setattr(store, "remove_groups", refuse_one)
+
+        resp = client.delete(f"{route}/ops", headers=admin_headers)
+
+        assert resp.status_code == 204, resp.text
+        assert [key.name for key in store.list()] == ["one"]
+        assert app.state.group_store.get("ops") is None
+        assert [e["group_name"] for e in audit_events if e["event"] == "auth.group.deleted"] == [
+            "ops"
+        ]
+        assert not app.state.ch_rbac_reconcile.wait_idle(0)
+
+    def test_an_account_file_that_does_not_load_stops_no_change_of_a_group(
+        self, app, client, admin_headers
+    ):
+        groups = "/api/v1/auth/groups"
+        link = {"source_id": "soc", "source_provider": "oidc"}
+        for body in (
+            {"name": "ops", "members": ["bob", "erin"]},
+            {"name": "dev"},
+            {"name": "linked", **link},
+        ):
+            made = client.post(groups, json={"roles": [], **body}, headers=admin_headers)
+            assert made.is_success, made.text
+        (app.state.account_store._dir / "bob.yaml").write_text("{not: [yaml", encoding="utf-8")
+
+        answers = [
+            client.get(groups, headers=admin_headers),
+            client.get(f"{groups}/linked", headers=admin_headers),
+            client.put(f"{groups}/dev", json={"roles": ["data_viewer"]}, headers=admin_headers),
+            client.delete(f"{groups}/ops/members/bob", headers=admin_headers),
+            client.delete(f"{groups}/ops", headers=admin_headers),
+        ]
+
+        assert [resp.status_code for resp in answers] == [200, 200, 200, 200, 204]
+
+    def test_a_linked_group_takes_no_new_role_while_who_holds_it_is_unknown(
+        self, app, client, admin_headers
+    ):
+        groups = "/api/v1/auth/groups"
+        link = {"source_id": "soc", "source_provider": "oidc"}
+        body = {"name": "linked", "roles": [], **link}
+        assert client.post(groups, json=body, headers=admin_headers).is_success
+        (app.state.account_store._dir / "bob.yaml").write_text("{not: [yaml", encoding="utf-8")
+
+        resp = client.put(
+            f"{groups}/linked", json={"roles": ["data_viewer"]}, headers=admin_headers
+        )
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "file_unreadable"), resp.text
+        assert app.state.group_store.get("linked").roles == []
+
 
 def _undecodable_mark(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     marks = app.state.group_store._dir / ".deleting"
@@ -2238,6 +2322,7 @@ def test_a_rejected_delete_leaves_the_group_as_it_was(
     assert joined.is_success, joined.text
     attributes = app.state.group_sensitive_attributes._dir / "ops.yaml"
     attributes.write_bytes(b"key: [\n")
+    attributes.chmod(0)  # the engine can move the file and not read it
     unlisted = {**erin, "username": "gail", "name": "gail"}
     assert client.post("/api/v1/auth/accounts", json=unlisted, headers=admin_headers).is_success
     app.state.group_store.add_member("ops", "gail")
@@ -2251,6 +2336,7 @@ def test_a_rejected_delete_leaves_the_group_as_it_was(
     assert app.state.group_store.get("ops").members == members
     assert "ops" in app.state.account_store.get("erin").groups
     assert "ops" not in app.state.account_store.get("gail").groups
+    attributes.chmod(0o600)
     assert attributes.read_bytes() == b"key: [\n"
 
 

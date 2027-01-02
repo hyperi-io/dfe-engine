@@ -904,6 +904,11 @@ def _external_topic(source: Source, tenancy: Tenancy | None) -> LoaderExternalTo
     if pipeline.org is None:
         org_id = default_tenant_id(tenancy)
     elif tenancy is not None and pipeline.org in tenancy.unreadable:
+        logger.warning(
+            f"Source {source.source!r} names org {pipeline.org!r}, whose file "
+            f"orgs/{pipeline.org}.yaml can't be read - its external topic stays as the loader "
+            "already has it"
+        )
         org_id = ""
     else:
         try:

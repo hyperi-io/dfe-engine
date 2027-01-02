@@ -222,25 +222,33 @@ class OrgLifecycleManager:
         if self._stores is None:
             return FinishedDeletes(errors=[])
         stores = self._stores
-        unfinished = []
-        for name in self._registry.deletes.names():
-            try:
-                finish_org_delete(
-                    actor=ENGINE_ACTOR, org=name, removed_providers=removed, stores=stores
-                )
-            except Exception as exc:  # one mark that can't be finished must not stop the rest
-                unfinished.append(_unfinished(kind="org", name=name, exc=exc))
-        for name in stores.groups.deletes.names():
-            try:
-                stores.groups.finish_delete(name)
-            except Exception as exc:  # as above
-                unfinished.append(_unfinished(kind="group", name=name, exc=exc))
+
+        def finish_org(name: str) -> None:
+            finish_org_delete(
+                actor=ENGINE_ACTOR, org=name, removed_providers=removed, stores=stores
+            )
+
+        passes = [
+            ("org", self._registry.deletes, finish_org),
+            ("group", stores.groups.deletes, stores.groups.finish_delete),
+        ]
         if stores.accounts is not None:
-            for name in stores.accounts.deletes.names():
+            passes.append(("account", stores.accounts.deletes, stores.accounts.finish_delete))
+        unfinished = []
+        for kind, marks, finish in passes:
+            try:
+                names = marks.names()
+            except SavedObjectsLeftError as exc:
+                logger.warning("delete marks not read", kind=kind, error=str(exc.__cause__ or exc))
+                unfinished.append(
+                    f"the {kind} delete marks can't be read; the engine log has the reason"
+                )
+                continue
+            for name in names:
                 try:
-                    stores.accounts.finish_delete(name)
-                except Exception as exc:  # as above
-                    unfinished.append(_unfinished(kind="account", name=name, exc=exc))
+                    finish(name)
+                except Exception as exc:  # one mark that can't be finished must not stop the rest
+                    unfinished.append(_unfinished(kind=kind, name=name, exc=exc))
         return FinishedDeletes(errors=unfinished)
 
     # ------------------------------------------------------------------
@@ -259,8 +267,8 @@ class OrgLifecycleManager:
         with self._lock:
             absent = self._registry.get(name) is None
             if absent:
-                # Ahead of any write: the create checks every org's tenant ids.
-                self._registry.require_readable()
+                # Ahead of any write, since the create raises on the same files.
+                self._registry.holder_of(name, org_ids)
             if absent and self._stores is not None:
                 finish_claimed_deletes(
                     actor=actor,

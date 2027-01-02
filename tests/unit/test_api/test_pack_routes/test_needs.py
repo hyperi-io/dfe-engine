@@ -16,6 +16,9 @@ import pytest
 from fastapi import Request
 
 from dfe_engine.api.pack_apps import PackApps
+from dfe_engine.appmgmt import instances
+from dfe_engine.appmgmt.seed_instances import SEED_INSTANCE
+from dfe_engine.gitcrud.engine import set_path
 from dfe_engine.gitcrud.staged import StagedCrud
 from dfe_engine.orgs.ingest_credentials import IngestCredential
 from dfe_engine.packs.change import PackChangeError
@@ -657,3 +660,23 @@ def test_a_source_is_bound_to_an_org_that_exists(bench: Bench) -> None:
     codes = [(answer.status_code, answer.json()["code"]) for answer in (given, shipped)]
     assert codes == [(422, "invalid_pack"), (422, "pack_content_refused")]
     assert all("nobody" in answer.json()["detail"] for answer in (given, shipped))
+
+
+@pytest.mark.parametrize(
+    ("dead_letters", "edited"),
+    [
+        pytest.param({"file_durable": True}, False, id="the-engines-own"),
+        pytest.param({"file_durable": True, "file_max_bytes": 1024}, True, id="a-size-limit"),
+        pytest.param({"file_durable": False}, True, id="not-synced"),
+    ],
+)
+def test_an_apps_dead_letter_settings_are_the_operators(
+    bench: Bench, dead_letters: dict[str, Any], edited: bool
+) -> None:
+    instance = instances.instance_of("dfe-receiver", SEED_INSTANCE)
+    overlay = instances.initial_overlay(instance)
+    set_path(overlay, "config.routing.dlq", dead_letters)
+    bench.crud.put("helmvars", instance.overlay_name, overlay, "op")
+    apps = PackApps(None, bench.app.state.settings, StagedCrud(bench.crud))  # ty: ignore[invalid-argument-type]
+
+    assert apps.authored(instance.overlay_name) is edited

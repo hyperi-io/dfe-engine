@@ -16,8 +16,6 @@ import asyncio
 import contextlib
 import os
 import secrets
-import socket
-import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,22 +49,13 @@ from dfe_engine.source.registry import SourceNotFoundError
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.core_sources import write_landing_definition
 from tests.support.present import present
+from tests.support.threads import wait_until
 
-# How long TopicAdmin.list_topic_names, the ensure pass's broker call, waits for an answer.
-LIST_TOPICS_TIMEOUT_SECONDS = 10.0
 NAME = "syslog"
 ADMIN_PASSWORD = secrets.token_urlsafe(16)
 
 
-def _dead_broker() -> str:
-    """An address on this host that nothing listens on."""
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    return f"127.0.0.1:{port}"
-
-
-def _settings(tmp_path: Path, *, ensure_topics: bool | None) -> DFESettings:
+def _settings(tmp_path: Path, broker: str, *, ensure_topics: bool | None) -> DFESettings:
     """A bus deployment with a deploy repo, whose broker never answers."""
     for sub in ("sources", "services", "rules", "hunts", "auth", "schemas", "secrets", "orgs"):
         (tmp_path / sub).mkdir(exist_ok=True)
@@ -75,7 +64,7 @@ def _settings(tmp_path: Path, *, ensure_topics: bool | None) -> DFESettings:
         env="dev",
         config_dir=str(tmp_path),
         clickhouse=ClickHouseSettings(bootstrap_tables=False),
-        kafka=KafkaSettings(bootstrap_servers=_dead_broker(), ensure_topics=ensure_topics),
+        kafka=KafkaSettings(bootstrap_servers=broker, ensure_topics=ensure_topics),
         source=SourceSettings(sources_dir=str(tmp_path / "sources")),
         services=ServicesSettings(config_yaml_dir=str(tmp_path / "services")),
         schemas=SchemasSettings(schemas_dir=str(tmp_path / "schemas")),
@@ -155,23 +144,22 @@ def _fake_broker(monkeypatch, *, listed=set) -> None:
 
 
 def test_a_dead_broker_never_holds_startup_and_the_ensure_pass_still_runs(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, dead_broker, hold_topic_listing
 ) -> None:
-    settings = _settings(tmp_path, ensure_topics=True)
+    settings = _settings(tmp_path, dead_broker, ensure_topics=True)
     _carry_a_source(settings)
     # The real librdkafka client in place of the unit tier's guard, so a call waits as it would.
     monkeypatch.setattr("dfe_engine.kafka.topics.AdminClient", AdminClient)
+    held = hold_topic_listing()
     app = create_app(settings=settings)
     try:
-        began = time.monotonic()
         with TestClient(app, raise_server_exceptions=False) as client:
-            assert time.monotonic() - began < LIST_TOPICS_TIMEOUT_SECONDS / 2
             assert client.get("/livez").status_code == 200
             ensure = app.state.startup_topic_ensure
-            deadline = time.monotonic() + 6 * LIST_TOPICS_TIMEOUT_SECONDS
-            while not ensure.done():
-                assert time.monotonic() < deadline, "the startup ensure pass never finished"
-                time.sleep(0.2)
+            wait_until(held.reached.is_set)
+            assert (ensure.done(), held.gave_up) == (False, [])
+            held.release.set()
+            wait_until(ensure.done)
             result = ensure.result()
     finally:
         _registries.clear()
@@ -181,8 +169,8 @@ def test_a_dead_broker_never_holds_startup_and_the_ensure_pass_still_runs(
     assert f"{NAME}_land" in [name for name, _reason in result.failed]
 
 
-def test_left_unset_the_pass_is_never_started(tmp_path: Path) -> None:
-    settings = _settings(tmp_path, ensure_topics=None)
+def test_left_unset_the_pass_is_never_started(tmp_path: Path, dead_broker) -> None:
+    settings = _settings(tmp_path, dead_broker, ensure_topics=None)
     app = create_app(settings=settings)
     try:
         with TestClient(app, raise_server_exceptions=False):
@@ -191,8 +179,10 @@ def test_left_unset_the_pass_is_never_started(tmp_path: Path) -> None:
         _registries.clear()
 
 
-def test_left_unset_the_pass_still_runs_for_a_windows_credential(tmp_path: Path) -> None:
-    settings = _settings(tmp_path, ensure_topics=None)
+def test_left_unset_the_pass_still_runs_for_a_windows_credential(
+    tmp_path: Path, dead_broker
+) -> None:
+    settings = _settings(tmp_path, dead_broker, ensure_topics=None)
     row = IngestCredential.model_validate(
         {
             "name": "hosts",
@@ -255,19 +245,19 @@ def test_the_ensure_pass_reads_the_sources_once_a_write_has_finished(monkeypatch
 
     async def run() -> list[str]:
         write = asyncio.Lock()
+        asked = asyncio.Event()
+
+        def turn() -> asyncio.Lock:
+            asked.set()
+            return write
 
         async def ensured() -> list[str]:
-            done = await _ensure_startup_topics(
-                sources,
-                DFESettings(env="dev"),
-                [],
-                turn=lambda: write,
-            )
+            done = await _ensure_startup_topics(sources, DFESettings(env="dev"), [], turn=turn)
             return done.created
 
         async with write:
             task = asyncio.create_task(ensured())
-            await asyncio.sleep(0.2)
+            await asyncio.wait_for(asked.wait(), 60)
             sources.names = ()
         return await task
 
@@ -318,9 +308,9 @@ def test_a_broker_lost_on_the_way_ends_the_pass(monkeypatch) -> None:
 
 
 def test_credentials_that_cannot_be_listed_leave_the_sources_topics_ensured(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, dead_broker
 ) -> None:
-    settings = _settings(tmp_path, ensure_topics=True)
+    settings = _settings(tmp_path, dead_broker, ensure_topics=True)
     _carry_a_source(settings)
     _fake_broker(monkeypatch)
     app = create_app(settings=settings)

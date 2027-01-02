@@ -208,6 +208,90 @@ class TestSourceDeploymentStore:
 
         assert store.recorded_names() == ["built", "evt"]
 
+    @pytest.mark.parametrize("stored", ["", "- a", "source: other", "a: ["])
+    def test_a_damaged_build_or_plan_record_is_replaced_by_the_next_save(
+        self, tmp_path: Path, stored: str
+    ):
+        store = SourceDeploymentStore(
+            builds_dir=tmp_path / "builds",
+            plans_dir=tmp_path / "plans",
+            deploys_dir=tmp_path / "deploys",
+        )
+        source = Source.model_validate(
+            {
+                "source": "evt",
+                "current": "1.0.0",
+                "versions": {"1.0.0": {"date_time": "x", "match": {"field": "f", "value": "v"}}},
+            }
+        )
+        for root in (store.builds_dir, store.plans_dir):
+            (root / "evt.yaml").write_text(stored, encoding="utf-8")
+
+        assert store.load_build("evt", "1.0.0") is None
+        assert store.load_plan("evt", "1.0.0") is None
+        built = SchemaBuildResult(source_name="evt", columns=[], create_table_ddl="CREATE TABLE t")
+        store.save_build(artifact_from_build(built, version="1.0.0"), source)
+        store.save_plan(
+            SourcePlanArtifact(
+                source_name="evt",
+                version="1.0.0",
+                planned_at="2026-01-01T00:00:00+00:00",
+                statements=[],
+                ready=True,
+            ),
+            source,
+        )
+
+        assert store.load_build("evt", "1.0.0") is not None
+        assert store.load_plan("evt", "1.0.0") is not None
+
+    def test_a_view_marked_on_a_first_deploy_is_recorded_under_that_version(self, tmp_path: Path):
+        store = SourceDeploymentStore(
+            builds_dir=tmp_path / "builds",
+            plans_dir=tmp_path / "plans",
+            deploys_dir=tmp_path / "deploys",
+        )
+        source = Source.model_validate(
+            {
+                "source": "evt",
+                "current": "1.0.0",
+                "versions": {"1.0.0": {"date_time": "x", "match": {"field": "f", "value": "v"}}},
+            }
+        )
+        refused = SchemaDeployResult(
+            source_name="evt", version="1.0.0", dry_run=False, applied=False, create_table=""
+        )
+
+        store.mark_views_unfenced(source, ["sigma"])
+        store.save_deploy(refused, source, deployed=False)
+
+        document = store.load_deploy_document("evt")
+        assert document is not None
+        assert (document.views_version, document.live_views) == ("1.0.0", {"sigma": ""})
+        assert document.deployed_version is None
+
+    def test_a_held_deploy_leaves_marked_views_at_the_deployed_version(self, tmp_path: Path):
+        roots = [tmp_path / kind for kind in ("builds", "plans", "deploys")]
+        store = SourceDeploymentStore(builds_dir=roots[0], plans_dir=roots[1], deploys_dir=roots[2])
+        version = {"date_time": "x", "match": {"field": "f", "value": "v"}}
+        source = Source.model_validate(
+            {"source": "evt", "current": "2.0.0", "versions": {"1.0.0": version, "2.0.0": version}}
+        )
+        first, held = (
+            SchemaDeployResult(
+                source_name="evt", version=number, dry_run=False, applied=True, create_table=""
+            )
+            for number in ("1.0.0", "2.0.0")
+        )
+
+        store.save_deploy(first, source)
+        store.mark_views_unfenced(source, ["sigma"])
+        store.save_deploy(held, source, deployed=False)
+
+        document = store.load_deploy_document("evt")
+        assert document is not None
+        assert (document.views_version, document.deployed_version) == ("1.0.0", "1.0.0")
+
     def test_clearing_a_source_removes_its_records_and_no_other(self, tmp_path: Path):
         roots = [tmp_path / kind for kind in ("builds", "plans", "deploys")]
         store = SourceDeploymentStore(builds_dir=roots[0], plans_dir=roots[1], deploys_dir=roots[2])

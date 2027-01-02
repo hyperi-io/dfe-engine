@@ -7,7 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """An install record names its orgs, so a later org of the same name would be given its packs."""
 
-from collections.abc import Mapping
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -141,14 +141,18 @@ def _objects_without(
     return found
 
 
-def _names_org(cls_name: str, doc: Mapping[str, Any], org: str) -> bool:
-    """Whether a pack's record, a rule group or a choice is for *org*."""
+def _names_org(cls_name: str, text: str, org: str) -> bool:
+    """Whether a pack's record, a rule group or a choice is for *org*, or may be."""
+    doc = read_mapping(text)
+    if not doc:
+        # It doesn't read, so its words tell.
+        return re.search(rf"(?<![\w.-]){re.escape(org)}(?![\w.-])", text) is not None
     if cls_name != CHOICES:
-        return org in (doc.get("orgs") or [])
+        orgs = doc.get("orgs") or []
+        return not isinstance(orgs, list) or org in orgs
     try:
         choice = RuleChoice.model_validate(doc)
     except ValidationError:
-        # The caller has seen the name in its text.
         return True
     return choice.without_org(org) != choice
 
@@ -170,6 +174,6 @@ def reviews_naming(crud: GitCrud, org: str) -> list[str]:
                 holds=lambda _branch, _file, read: org in read(),
                 nested=cls_name == CHOICES,
             )
-            if _names_org(cls_name, read_mapping(file.content), org)
+            if _names_org(cls_name, file.content, org)
         }
     )

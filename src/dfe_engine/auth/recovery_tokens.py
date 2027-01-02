@@ -66,7 +66,7 @@ from dfe_engine.gitcrud.engine import (
     ResourceNotFoundError,
 )
 from dfe_engine.gitops.repo import GitopsUnavailableError, PublishResult
-from dfe_engine.yaml_utils import yaml_keeps, yaml_load_string
+from dfe_engine.yaml_utils import yaml_keeps, yaml_load_scoped, yaml_load_string
 
 KEY = "recovery_tokens"
 USE_NAME = "recovery_token_use"
@@ -193,6 +193,8 @@ def _read_use(crud: GitCrud) -> dict:
         AuthSettingsError: The file doesn't load or can't be written back.
     """
     use = _read(crud, USE_NAME)
+    if not use:
+        _refuse_damaged_use(crud)
     # A token id YAML reads as a number matches no token, so its use would be lost.
     if not all(isinstance(key, str) for key in use) or not yaml_keeps(use):
         cls = crud.resource_class(CLASS)
@@ -201,6 +203,25 @@ def _read_use(crud: GitCrud) -> dict:
             "quote each token id, or fix the entry that can't be written back"
         )
     return use
+
+
+def _refuse_damaged_use(crud: GitCrud) -> None:
+    """Refuse a use file that reads as empty and isn't an empty mapping, since every token would look unused.
+
+    Raises:
+        AuthSettingsError: The file is there and holds no mapping.
+    """
+    cls = crud.resource_class(CLASS)
+    rel = f"{cls.directory}/{USE_NAME}{cls.suffix}"
+    try:
+        with crud.reading():
+            use = yaml_load_scoped(crud.repo_path / rel)
+    except FileNotFoundError:
+        return
+    except OSError:
+        use = None
+    if not isinstance(use, dict):
+        raise AuthSettingsError(f"{rel} in the deploy repo does not load")
 
 
 def _message(summary: str, actor: str) -> str:

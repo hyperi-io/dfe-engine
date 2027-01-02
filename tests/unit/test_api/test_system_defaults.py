@@ -14,7 +14,6 @@ No source here is deployed, so apply and drift never need a table. What they do
 to a deployed one is proven in tests/integration/test_system_defaults_apply_ch.py.
 """
 
-import time
 from pathlib import Path
 
 import pytest
@@ -200,6 +199,29 @@ class TestPatchDefaults:
         assert resp.status_code == 422, resp.text
         assert gc.head_revision() is None
 
+    @pytest.mark.parametrize(
+        ("damaged", "body", "status"),
+        [
+            ("defaults", {"engine": "ReplacingMergeTree"}, 409),
+            ("defaults", {"ttl_days": 14}, 200),
+            ("retention", {"ttl_days": 14}, 409),
+            ("retention", {"engine": "ReplacingMergeTree"}, 200),
+        ],
+    )
+    def test_a_patch_never_writes_over_a_file_that_cant_be_read(
+        self, unreachable_clickhouse, admin_headers, app, client, tmp_path, damaged, body, status
+    ):
+        gc = _wire(app, tmp_path)
+        rel = f"governance/settings/{damaged}.yaml"
+        gc.repo.publish({rel: "common_header_type: minimal\nowner: [\n"}, "a hand edit")
+        before = (gc.repo.path / rel).read_text(encoding="utf-8")
+
+        resp = client.patch(URL, headers=admin_headers, json=body)
+
+        assert resp.status_code == status, resp.text
+        assert resp.json().get("code") == ("file_unreadable" if status == 409 else None)
+        assert (gc.repo.path / rel).read_text(encoding="utf-8") == before
+
     def test_without_gitops_there_is_nowhere_to_store_them(self, admin_headers, client):
         resp = client.patch(URL, headers=admin_headers, json={"engine": "ReplacingMergeTree"})
 
@@ -253,6 +275,21 @@ class TestApplyDefaults:
         assert beta.get("header") is None
         assert beta["schema"]["ttl_days"] is None
         assert beta["schema"]["engine"] != "ReplacingMergeTree"
+
+    @pytest.mark.parametrize("damaged", ["retention", "defaults"])
+    def test_unreadable_table_defaults_pin_nothing(
+        self, admin_headers, app, client, tmp_path, damaged
+    ):
+        gc = _wire(app, tmp_path)
+        _create_source(client, admin_headers, "alpha")
+        gc.repo.publish({f"governance/settings/{damaged}.yaml": "[\n"}, "a hand edit")
+        head = gc.head_revision()
+
+        resp = client.post(APPLY, headers=admin_headers, json={"sources": ["alpha"]})
+
+        assert resp.status_code == 409, resp.text
+        assert resp.json()["code"] == "file_unreadable"
+        assert gc.head_revision() == head
 
     def test_a_source_already_on_the_defaults_is_unchanged(
         self, admin_headers, app, client, tmp_path
@@ -410,19 +447,26 @@ class TestDefaultDrift:
         assert "alpha" not in {item["source"] for item in resp.json()["items"]}
 
     def test_a_down_clickhouse_answers_503_within_the_interactive_budget(
-        self, refusing_clickhouse, admin_headers, app, client, tmp_path
+        self, refusing_clickhouse, admin_headers, app, client, tmp_path, monkeypatch
     ):
         _wire(app, tmp_path)
         _create_source(client, admin_headers, "alpha")
         _registries["source"].set_deployed_version("alpha", "1.0.0")
 
-        started = time.monotonic()
+        budgets: list[float] = []
+        bounded = ClickHouseManager.get_bounded_client
+
+        def recorded(manager, budget_seconds):
+            budgets.append(budget_seconds)
+            return bounded(manager, budget_seconds)
+
+        monkeypatch.setattr(ClickHouseManager, "get_bounded_client", recorded)
         resp = client.get(DRIFT, headers=admin_headers)
-        elapsed = time.monotonic() - started
 
         assert resp.status_code == 503, resp.text
         assert resp.json()["code"] == "clickhouse_unavailable"
-        assert elapsed < 15, f"drift took {elapsed:.1f}s against a refused connection"
+        # The interactive budget, not the data plane's 60 s.
+        assert budgets == [1.0]
 
     def test_search_and_page_the_drifted_sources(self, admin_headers, app, client, tmp_path):
         _wire(app, tmp_path)

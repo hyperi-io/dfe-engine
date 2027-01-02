@@ -348,3 +348,22 @@ def test_a_nested_name_is_read_where_its_class_nests(
     resp = client.get(f"{CLASSES}/{cls}/resources/core/one/vars", headers=admin_headers)
 
     assert (resp.status_code, resp.json().get("code")) == (status, code), resp.text
+
+
+@pytest.mark.parametrize("scoped", [True, False], ids=["org_bound", "every_org"])
+@pytest.mark.parametrize(
+    ("name", "text", "status"),
+    [("torn", "org: [\n", 404), ("torn", "org: [acme]\n", 404), ("torn off", "org: acme\n", 400)],
+    ids=["not_yaml", "org_a_list", "invalid_name"],
+)
+def test_an_account_file_that_cant_be_read_is_left_out_of_the_listing(
+    deploy, caller, name, text, status, scoped
+):
+    deploy.repo.publish({f"governance/rbac/accounts/{name}.yaml": text}, "a hand edit")
+    reader = caller(scoped=scoped)
+
+    shown = _names(reader.get(f"{CLASSES}/accounts/resources"))
+
+    assert "ours" in shown
+    assert name not in shown
+    assert reader.get(f"{CLASSES}/accounts/resources/{name}/vars").status_code == status

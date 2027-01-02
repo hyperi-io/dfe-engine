@@ -276,6 +276,7 @@ READ_SCOPE = {
     "the customers": ("customers", ["org_a"]),
     "the tenant ids": ("customer_tenant_ids", {"org_a": ["tenant-a1"]}),
     "one org's tenant ids": ("customer_tenant_ids.org_a", ["tenant-a1"]),
+    "the org lists": ("org_lists.only_a", ["org_a", "org_b"]),
 }
 
 
@@ -293,6 +294,162 @@ def test_an_action_may_not_change_the_orgs_a_hunt_reads(store, crud, hunt, path,
             store.invoke("tune", actor="bob", dry_run=dry_run)
 
     assert crud.get("hunts", "windows_hunt") == HUNT
+
+
+LISTED = {
+    **HUNT,
+    "customers": ["org_a", "org_b"],
+    "org_lists": {"both": ["org_a", "org_b"], "only_a": ["org_a"]},
+    "rules": [{"rule_name": "certutil", "orgs": "only_a", "held": {"org_b": "x"}}],
+}
+GENERATED = "feeds_windows"
+SECOND = {**RULE, "rule_id": "second"}
+
+
+def _entry(**keys) -> list[dict]:
+    return [{"rule_name": "certutil", **keys}]
+
+
+# What the hunts API's own write cannot do to the hunt stored under the name.
+NOT_AN_EDIT = {
+    "a rule moved to a wider org list": (
+        "windows_hunt",
+        LISTED,
+        ("rules", _entry(orgs="both", held={"org_b": "x"})),
+        "may not change which orgs",
+    ),
+    "a held org let back in": (
+        "windows_hunt",
+        LISTED,
+        ("rules", _entry(orgs="only_a")),
+        "may not change which orgs",
+    ),
+    "a rule with no file added": (
+        "windows_hunt",
+        HUNT,
+        ("rules", [*_entry(), {"rule_name": "nowhere"}]),
+        "Not a stored rule: 'nowhere'",
+    ),
+    "a generated hunt's buffer": (GENERATED, LISTED, ("log_buffer", 5), "only its cron"),
+    "a generated hunt's rules": (GENERATED, LISTED, ("rules", []), "only its cron"),
+    "no cron expression": ("windows_hunt", HUNT, ("cron", []), "Invalid 'cron'"),
+    "the cron removed": ("windows_hunt", HUNT, ("cron", {"$unset": True}), "Invalid 'cron'"),
+    "a generated hunt left with no cron": (GENERATED, LISTED, ("cron", []), "Invalid 'cron'"),
+}
+
+
+@pytest.mark.parametrize(
+    ("name", "stored", "change", "message"), NOT_AN_EDIT.values(), ids=list(NOT_AN_EDIT)
+)
+def test_an_action_writes_a_hunt_only_as_the_hunts_api_could(
+    store, crud, name, stored, change, message
+):
+    crud.put("hunts", name, dict(stored), actor="admin")
+    action = _action(("hunts", name, *change))
+    store.save(action, actor="admin")
+
+    _, errors = store.preview(action)
+    assert any(message in error for error in errors), errors
+    for dry_run in (True, False):
+        with pytest.raises(ValueError, match=message):
+            store.invoke("tune", actor="bob", dry_run=dry_run)
+    assert crud.get("hunts", name) == stored
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [("cron", "*/15 * * * *"), ("enabled", False)],
+)
+def test_an_action_may_retime_or_stop_a_generated_hunt(store, crud, path, value):
+    crud.put("hunts", GENERATED, dict(LISTED), actor="admin")
+    store.save(_action(("hunts", GENERATED, path, value)), actor="admin")
+
+    assert store.invoke("tune", actor="bob").changed is True
+    assert crud.get("hunts", GENERATED) == {**LISTED, path: value}
+
+
+def test_an_action_may_add_a_rule_it_creates(store, crud):
+    created = [("rules", "second", key, value) for key, value in SECOND.items()]
+    rules = [*_entry(), {"rule_name": "second"}]
+    store.save(_action(*created, ("hunts", "windows_hunt", "rules", rules)), actor="admin")
+
+    assert store.invoke("tune", actor="bob").changed is True
+    assert crud.get("hunts", "windows_hunt")["rules"] == rules
+
+
+SQL = "SELECT * FROM dfe.main WHERE process_name = 'certutil.exe'"
+
+
+@pytest.mark.parametrize(
+    ("stored", "change", "message"),
+    [
+        ({}, ("where_clause", {"$unset": True}), "no detection condition"),
+        ({}, ("where_clause", "  "), "no detection condition"),
+        (
+            {"original_sql": f"SELECT * FROM dfe.main WHERE host IN {EXFIL}"},
+            ("where_clause", {"$unset": True}),
+            "may not",
+        ),
+    ],
+    ids=["removed", "blanked", "falls back to SQL that calls out"],
+)
+def test_an_action_leaving_a_rule_the_runner_cannot_run_is_refused(
+    store, crud, stored, change, message
+):
+    crud.put("rules", "certutil", {**RULE, **stored}, actor="admin")
+    store.save(_action(("rules", "certutil", *change)), actor="admin")
+
+    with pytest.raises(ValueError, match=message):
+        store.invoke("tune", actor="bob")
+    assert crud.get("rules", "certutil") == {**RULE, **stored}
+
+
+def test_an_action_may_leave_a_rule_to_its_stored_sql(store, crud):
+    crud.put("rules", "certutil", {**RULE, "original_sql": SQL}, actor="admin")
+    store.save(_action(("rules", "certutil", "where_clause", {"$unset": True})), actor="admin")
+
+    assert store.invoke("tune", actor="bob").changed is True
+
+
+@pytest.mark.parametrize(
+    ("cls", "name", "text"),
+    [
+        ("hunts", "windows_hunt", "cron: a\ncron: b\n"),
+        ("hunts", "windows_hunt", "rules: [\n"),
+        ("rules", "certutil", "- certutil\n"),
+    ],
+    ids=["a key twice", "half written", "not a mapping"],
+)
+def test_a_damaged_target_leaves_its_action_readable(store, crud, cls, name, text):
+    action = _action((cls, name, "severity" if cls == "rules" else "cron", "*/15 * * * *"))
+    store.save(action, actor="admin")
+    (crud.repo_path / crud.resource_class(cls).directory / f"{name}.yaml").write_text(text)
+
+    assert store.get_shown("tune").changes[0].name == name
+    store.refuse_credentials(action)
+    _, errors = store.preview(action)
+    assert [error for error in errors if error.startswith(f"{cls}/{name}")], errors
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["x", {"$param": "n"}],
+    ids=["a literal", "a param"],
+)
+def test_an_unknown_class_is_reported_and_refused(store, value):
+    action = ActionDef(
+        name="tune",
+        description="x",
+        required_action="action:invoke:tune",
+        params={"n": {"type": "int", "min": 1, "max": 2, "default": 1}},
+        changes=[VarChange(cls="helmvar", name="x", path="a", value=value)],
+    )
+
+    _, errors = store.preview(action)
+    assert errors == ["helmvar/x:a: unknown resource class 'helmvar'"]
+    store.save(action, actor="admin")
+    with pytest.raises(ActionForbiddenError, match="unknown resource class"):
+        store.invoke("tune", actor="bob")
 
 
 def test_a_hunt_holding_a_query_still_takes_other_changes(store, crud):

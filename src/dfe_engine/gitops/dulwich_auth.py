@@ -107,6 +107,12 @@ class RedactingErrStream(io.RawIOBase):
             logger.debug(line)
 
 
+def lower_scheme(url: str) -> str:
+    """Return *url* with its scheme in lower case, which every transport check matches on."""
+    scheme, separator, rest = url.partition("://")
+    return f"{scheme.lower()}{separator}{rest}" if separator else url
+
+
 def authed_https_url(
     url: str, username: str | None, token: str | None, *, default_username: str = "x-access-token"
 ) -> str:

@@ -12,7 +12,14 @@ from typing import Any
 import pytest
 
 from dfe_engine.feeds import catalogue
-from dfe_engine.feeds.catalogue import catalogue_change, large_removal, parse_tree, stopped_rules
+from dfe_engine.feeds.catalogue import (
+    Parsed,
+    catalogue_change,
+    large_removal,
+    parse_tree,
+    stopped_rules,
+)
+from dfe_engine.feeds.types import Item
 from dfe_engine.feeds.upstream import Upstream, UpstreamFile
 from tests.support.feed_types import MadeUpType, item_file
 
@@ -128,28 +135,28 @@ def test_a_tree_changes_the_catalogue(before, after, edited, holds, written, gon
             {"a.yaml": [ONE], "b.yaml": [TWO]},
             {"b.yaml": []},
             {"a.yaml": "it is too large"},
-            "one two",
-            "",
+            "one",
+            "two",
             "too large",
-            id="a_file_left_out_whole_holds_every_removal",
+            id="a_file_left_out_whole_keeps_its_paths_items",
         ),
         pytest.param(
             {"a.yaml": [ONE], "b.yaml": [TWO]},
             {"b.yaml": [], "c.yaml": "nonsense"},
             None,
-            "one two",
             "",
+            "one two",
             "c.yaml:",
-            id="unreadable_at_an_unknown_path_holds_every_removal",
+            id="unreadable_at_another_name_holds_no_removal",
         ),
         pytest.param(
-            {"a.yaml": [ONE], "b.yaml": [TWO]},
-            {"a.yaml": [], "b.yaml": "id: ONE\nnot: [made up"},
+            {"old/a.yaml": [ONE], "b.yaml": [TWO]},
+            {"b.yaml": [], "new/a.yaml": "nonsense"},
             None,
-            "one two",
-            "",
-            "b.yaml:",
-            id="unreadable_file_naming_a_removed_item_keeps_it",
+            "one",
+            "two",
+            "new/a.yaml:",
+            id="a_moved_unreadable_file_keeps_its_items",
         ),
         pytest.param(
             {},
@@ -218,6 +225,23 @@ def test_items_past_the_most_a_feed_holds_are_left_out(
     assert sorted(found.catalogue) == holds.split()
     assert found.deletions == ()
     assert f"'{left_out}' is past 1 items" in " ".join(found.problems)
+
+
+@pytest.mark.parametrize(
+    "before",
+    [pytest.param({}, id="new"), pytest.param({"a.yaml": [ONE]}, id="stored")],
+)
+def test_an_item_the_deploy_repo_cannot_keep_stays_as_it_was(before):
+    old = change({}, before).catalogue
+    items = (Item("one", "body", title="a\x85b"), Item("two", "body"))
+    parsed = Parsed(tuple(("a.yaml", item) for item in items), {})
+
+    found = catalogue_change(parsed, old, edited=())
+
+    assert sorted(found.writes) == ["two"]
+    assert found.deletions == ()
+    assert {key: item for key, item in found.catalogue.items() if key == "one"} == old
+    assert "'one' holds a character" in " ".join(found.problems)
 
 
 def test_nothing_of_another_upstream_is_kept_as_unread():

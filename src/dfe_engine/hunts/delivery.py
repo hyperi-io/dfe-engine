@@ -21,7 +21,7 @@ name, so the run row holds what is left without holding a URL.
 import hashlib
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -217,7 +217,7 @@ class MatchNotifier:
                 urls.add(destination.url)
                 names.append(name)
         for kind, channels in (
-            (_HUNT_CHANNEL, spec.alerts.get("channels") or []),
+            (_HUNT_CHANNEL, spec.alerts.get("channels")),
             (_GLOBAL_CHANNEL, self._global_channels),
         ):
             for place, url in _text_channels(channels):
@@ -232,7 +232,7 @@ class MatchNotifier:
             if name.startswith(_GLOBAL_CHANNEL):
                 channels = self._global_channels
             elif alerts is not None:
-                channels = alerts.get("channels") or []
+                channels = alerts.get("channels")
             else:
                 return "", Miss(Reason.UNREAD)
             # Matched on the digest, so a channel that moved in its list is still the same one.
@@ -265,11 +265,18 @@ class MatchNotifier:
 
 
 def _names(alerts: Mapping[str, Any]) -> list[str]:
-    return [str(name) for name in alerts.get("destinations") or []]
+    names = alerts.get("destinations")
+    if not isinstance(names, list):
+        names = [names] if names else []
+    return [str(name) for name in names]
 
 
-def _text_channels(channels: Sequence[object]) -> list[tuple[int, str]]:
+def _text_channels(channels: object) -> list[tuple[int, str]]:
     """Each channel that is text, with its place in the list."""
+    if not isinstance(channels, list):
+        if channels:
+            logger.warning("alert channels are not a list", found=type(channels).__name__)
+        return []
     return [(place, url) for place, url in enumerate(channels, 1) if isinstance(url, str)]
 
 

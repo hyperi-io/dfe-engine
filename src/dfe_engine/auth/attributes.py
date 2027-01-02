@@ -30,9 +30,9 @@ Usage::
 
 import os
 import tempfile
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
-
-from loguru import logger
 
 from dfe_engine.names import VALID_NAME
 from dfe_engine.yaml_utils import yaml_dump, yaml_load
@@ -120,28 +120,33 @@ class AttributeStore:
         if path.exists():
             path.unlink()
 
-    def stored_bytes(self, entity_id: str) -> bytes | None:
-        """Return the file of *entity_id* unparsed for :meth:`put_back`, or None without a readable one."""
-        try:
-            return self._path(entity_id).read_bytes()
-        except FileNotFoundError:
-            return None
-        except PermissionError as exc:
-            logger.warning("sensitive attributes can't be kept", entity=entity_id, error=str(exc))
-            return None
+    @contextmanager
+    def removing(
+        self, entity_id: str, *, held: Callable[[], bool] | None = None
+    ) -> Generator[None]:
+        """Remove the attributes of *entity_id* for the block, and for good unless it fails.
 
-    def put_back(self, entity_id: str, stored: bytes | None) -> None:
-        """Store again what :meth:`stored_bytes` returned for *entity_id*."""
+        They stay removed when the record they belong to is gone, which *held* answers. Without
+        it, a KeyError says so. The file is moved, so one the engine can't read comes back too.
+        """
         path = self._path(entity_id)
-        if stored is None or path.exists():
+        if not path.exists():
+            yield
             return
-        fd, staged = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+        os.close(fd)
+        aside = Path(name)
         try:
-            with os.fdopen(fd, "wb") as file:
-                file.write(stored)
-            os.replace(staged, path)
+            os.replace(path, aside)
+            try:
+                yield
+            except Exception as exc:
+                kept = held() if held else not isinstance(exc, KeyError)
+                if kept and not path.exists():
+                    os.replace(aside, path)
+                raise
         finally:
-            Path(staged).unlink(missing_ok=True)
+            aside.unlink(missing_ok=True)
 
     def _path(self, entity_id: str) -> Path:
         # The id is an account or group name, so it follows their rule.

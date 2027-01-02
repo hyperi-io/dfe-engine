@@ -66,8 +66,19 @@ def is_retired(crud: GitCrud | None) -> bool:
 
 
 def sign_in_held(crud: GitCrud | None) -> bool:
-    """Whether the local admin waits for a deploy repo that isn't cloned, as only the repo has its retirement."""
-    return crud is not None and not crud.repo.attached
+    """Whether the local admin waits for the deploy repo, as only the repo has its retirement.
+
+    It waits while the repo isn't cloned, and while no version of the auth settings loads.
+    """
+    if crud is None:
+        return False
+    if not crud.repo.attached:
+        return True
+    try:
+        auth_settings.read(crud)
+    except AuthSettingsError:
+        return True
+    return False
 
 
 def set_retired(crud: GitCrud, actor: str) -> PublishResult:
@@ -180,7 +191,7 @@ def other_usable_admin_exists(
     """
     if account_store is None or group_store is None:
         return False
-    accounts = account_store.scan(skip_unreadable=True)
+    accounts = account_store.scan()
     return _admin_remains(accounts, group_store.list(), bindings=bindings, excluding=excluding)
 
 

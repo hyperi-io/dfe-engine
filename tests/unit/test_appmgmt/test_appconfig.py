@@ -17,6 +17,7 @@ import errno
 import os
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -1310,6 +1311,9 @@ class TestWhatTakingTheChangeCosts:
             ("config.otlp.auth.mode", "bearer", True),
             ("config.grpc.auth.bearer.refresh_interval_secs", 5, False),
             ("config.health.enabled", False, True),
+            ("config.one_way_udp.enabled", True, True),
+            ("config.kafka_in.topics", ["events"], True),
+            ("config.relay.path", "/var/spool/relay", True),
         ],
     )
     def test_a_listener_setting_restarts_the_receiver_only_where_it_binds_it(
@@ -1387,7 +1391,7 @@ class TestWhatTakingTheChangeCosts:
             real(path, content)
 
         monkeypatch.setattr(appconfig, "_atomic_write", stop_at_the_config)
-        with pytest.raises(OSError, match="stopped"):
+        with pytest.raises(appconfig.AppConfigError, match="dfe-receiver"):
             appconfig.render(crud, settings)
 
         assert "grpc" in appconfig.listener_restarts(settings)
@@ -1576,3 +1580,199 @@ class TestWhatTakingTheChangeCosts:
         rendered = {r.service: r for r in appconfig.render(crud, settings)}
 
         assert rendered[service].restart_required
+
+
+def _damage(crud, app) -> None:
+    """Commit *app*'s overlay as a file that does not load."""
+    crud.repo.publish({instances.overlay_file(crud, app): "config: {\n"}, "test: damage")
+
+
+class TestAFileThatDoesNotLoad:
+    @pytest.mark.parametrize(
+        "body", [b"a: \xff\n", b"a: 2020-99-99\n", b"[not a mapping]\n"], ids=repr
+    )
+    def test_a_base_config_costs_only_its_own_app_the_render(self, crud, tmp_path, body):
+        settings = _settings(tmp_path)
+        (Path(settings.deployment.app_config_base_dir) / f"{LOADER}.yaml").write_bytes(body)
+        _deploy(crud, RECEIVER)
+        _deploy(crud, LOADER)
+        written: list[appconfig.RenderedApp] = []
+
+        with pytest.raises(appconfig.AppConfigError, match=f"for {LOADER}$"):
+            appconfig.render(crud, settings, into=written)
+
+        assert RECEIVER in [r.service for r in written]
+        assert (_app_dir(settings, RECEIVER) / descriptor(RECEIVER).config_file).is_file()
+
+    def test_an_overlay_costs_only_its_own_instance_the_render(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        _damage(crud, _deploy(crud, VRL, "accprune"))
+        _deploy(crud, VRL, "edge")
+
+        with pytest.raises(appconfig.AppConfigError, match=VRL):
+            appconfig.render(crud, settings)
+
+        assert (_app_dir(settings, VRL, "edge") / descriptor(VRL).config_file).is_file()
+        assert _index(settings, VRL).read_text(encoding="utf-8") == "accprune\nedge\n"
+
+    @pytest.mark.parametrize("body", [b"a: \xff\n", b"a: 2020-99-99\n"], ids=repr)
+    def test_a_damaged_previous_render_is_replaced(self, crud, tmp_path, body):
+        settings = _settings(tmp_path)
+        _deploy(crud, RECEIVER, config__grpc__auth__mode="bearer")
+        appconfig.render(crud, settings)
+        target = _app_dir(settings, RECEIVER) / descriptor(RECEIVER).config_file
+        target.write_bytes(body)
+
+        appconfig.render(crud, settings)
+
+        assert _rendered(settings, RECEIVER)["grpc"]["auth"]["mode"] == "bearer"
+
+    def test_an_overlay_costs_no_other_source_of_the_shared_container(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        damaged = _fetch(crud, "github-releases")
+        gone = _fetch(crud, "crates")
+        appconfig.render(crud, settings)
+        _damage(crud, damaged)
+        crud.delete(instances.HELMVARS_CLASS, gone.overlay_name, ACTOR, message="test: rm")
+        _fetch(crud, "wikipedia")
+
+        with pytest.raises(appconfig.AppConfigError, match=FETCHER):
+            appconfig.render(crud, settings)
+
+        assert _rendered(settings, FETCHER)["sources"]["rest"] == {
+            name: {"topic": name} for name in ("github-releases", "wikipedia")
+        }
+
+    @pytest.mark.parametrize(
+        "newcomer",
+        [{"config__sources__okta__topic": "okta-b"}, {"config__org_id": "globex"}],
+        ids=["the-same-flat-family", "other-shared-settings"],
+    )
+    def test_a_newcomer_never_replaces_what_a_damaged_overlay_runs(self, crud, tmp_path, newcomer):
+        settings = _settings(tmp_path)
+        damaged = _deploy(crud, FETCHER, "okta-a", config__sources__okta__topic="okta-a")
+        appconfig.render(crud, settings)
+        before = _rendered(settings, FETCHER)
+        _damage(crud, damaged)
+        _deploy(crud, FETCHER, "okta-b", **newcomer)
+
+        with pytest.raises(appconfig.AppConfigError, match=FETCHER):
+            appconfig.render(crud, settings)
+
+        assert _rendered(settings, FETCHER) == before
+
+    def test_a_damaged_rendered_file_is_written_again(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        app = _deploy(crud, VRL, "edge", extraEnv__KEY="1")
+        doc = instances.read_overlay(crud, app)
+        files.upsert_file(doc, file_set(VRL, "transforms"), "a.vrl", ".a = 1\n")
+        _put(crud, app, doc)
+        appconfig.render(crud, settings)
+        rendered = [
+            _env_file(settings, f"{VRL}-edge"),
+            _app_dir(settings, VRL, "edge") / "transforms" / "a.vrl",
+            _index(settings, VRL),
+        ]
+        whole = [path.read_bytes() for path in rendered]
+        for path in rendered:
+            path.write_bytes(b"\xff\n")
+
+        appconfig.render(crud, settings)
+
+        assert [path.read_bytes() for path in rendered] == whole
+
+    def test_another_instances_overlay_does_not_stop_a_fit_check(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        _damage(crud, _fetch(crud, "github-releases"))
+        app = _fetch(crud, "wikipedia")
+        doc = instances.read_overlay(crud, app)
+
+        refusal = appconfig.shared_refusal(crud, descriptor(FETCHER), "wikipedia", doc, settings)
+
+        assert refusal == ""
+
+
+class TestARenderThatMayNotPrune:
+    def test_it_keeps_the_file_of_an_app_this_clone_has_no_overlay_for(self, crud, tmp_path):
+        settings = _settings(tmp_path)
+        target = _app_dir(settings, RECEIVER) / descriptor(RECEIVER).config_file
+        target.parent.mkdir(parents=True)
+        target.write_text("kept: true\n", encoding="utf-8")
+
+        appconfig.render(crud, settings, prune=False)
+
+        assert _rendered(settings, RECEIVER) == {"kept": True}
+
+    @pytest.mark.parametrize(
+        ("ran", "ours"),
+        [
+            ({"config__org_id": "acme"}, {"config__org_id": "globex"}),
+            ({}, {"extraEnv__KEY": "1"}),
+        ],
+        ids=["another-org", "an-added-variable"],
+    )
+    def test_it_keeps_the_shared_file_rather_than_move_a_source_to_other_settings(
+        self, crud, tmp_path, ran, ours
+    ):
+        settings = _settings(tmp_path)
+        unseen = _fetch(crud, "github-releases", **ran)
+        appconfig.render(crud, settings)
+        before = _rendered(settings, FETCHER)
+        crud.delete(instances.HELMVARS_CLASS, unseen.overlay_name, ACTOR, message="test: drop")
+        _fetch(crud, "wikipedia", **ours)
+
+        with pytest.raises(appconfig.AppConfigError, match=FETCHER):
+            appconfig.render(crud, settings, prune=False)
+
+        assert _rendered(settings, FETCHER) == before
+
+
+def test_a_restart_is_dated_from_when_the_config_is_out(crud, tmp_path, monkeypatch):
+    settings = _settings(tmp_path)
+    app = _deploy(crud, RECEIVER, config__grpc__auth__mode="none")
+    appconfig.render(crud, settings)
+    doc = instances.read_overlay(crud, app)
+    set_path(doc, "config.grpc.auth.mode", "bearer")
+    _put(crud, app, doc)
+    real = appconfig._atomic_write
+    published: list[float] = []
+
+    def write(path, content):
+        real(path, content)
+        if path.name == descriptor(RECEIVER).config_file:
+            published.append(time.time())
+
+    monkeypatch.setattr(appconfig, "_atomic_write", write)
+
+    appconfig.render(crud, settings)
+
+    assert appconfig.listener_restarts(settings)["grpc"].since >= published[0]
+
+
+@pytest.mark.parametrize("overrides", [{"server": {"port": 1}}, "text"], ids=repr)
+def test_compose_reads_no_config_overrides(crud, tmp_path, overrides):
+    settings = _settings(tmp_path)
+    app = _deploy(crud, RECEIVER, configOverrides=overrides, config__server__port=8080)
+    appconfig.render(crud, settings)
+
+    held = appconfig.delivered_configs(crud, settings, app)
+
+    assert [config["config"]["server"]["port"] for config in held] == [8080, 8080]
+
+
+def test_a_ca_file_is_named_where_the_render_puts_it(crud, tmp_path):
+    settings = _settings(tmp_path)
+    app = instances.instance_of(RECEIVER, "default")
+    doc = instances.initial_overlay(app)
+    wec = file_set(RECEIVER, "wec")
+    files.upsert_file(doc, wec, "site.pem", "pem\n")
+    own = [f"{wec.mount_path}/by-hand.pem", "/etc/tls/other.pem"]
+    identity = {"credential": "north", "ca_files": [f"{wec.mount_path}/site.pem", *own]}
+    set_path(doc, "config.wec.listeners", [{"identities": [identity]}])
+    _put(crud, app, doc)
+
+    appconfig.render(crud, settings)
+
+    [listener] = _rendered(settings, RECEIVER)["wec"]["listeners"]
+    assert listener["identities"][0]["ca_files"] == [f"{MOUNT}/{RECEIVER}/wec/site.pem", *own]
+    assert (_app_dir(settings, RECEIVER) / "wec" / "site.pem").read_text() == "pem\n"

@@ -57,9 +57,12 @@ def test_an_unversioned_class_is_refused(crud):
         list_versions(crud, "helmvars", "receiver")
 
 
-def test_a_self_managed_envelope_is_refused(crud):
+@pytest.mark.parametrize(
+    "versions", [{"1.0.0": {"spec": {}}}, [1, 2], "12"], ids=["semver", "list", "string"]
+)
+def test_a_self_managed_envelope_is_refused(crud, versions):
     """A semver-keyed envelope belongs to its own model, not the integer lifecycle."""
-    crud.put("rules", "r", {"versions": {"1.0.0": {"spec": {}}}}, "kaz")
+    crud.put("rules", "r", {"versions": versions}, "kaz")
 
     with pytest.raises(ValueError, match="self-managed"):
         list_versions(crud, "rules", "r")

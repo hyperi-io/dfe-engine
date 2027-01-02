@@ -10,7 +10,13 @@
 from collections.abc import Collection, Iterator
 from typing import Any
 
+from dfe_engine.gitcrud.engine import UnreadableResourceError
+from dfe_engine.orgs.ingest_credentials import unread_files
+from dfe_engine.orgs.registry import may_name
 from dfe_engine.source.models import Source
+
+# What the engine writes in every credential file, so one lacking any was cut short.
+_CREDENTIAL_FIELDS = ("org", "orgs", "default_org")
 
 
 class SourceBoundError(Exception):
@@ -83,8 +89,26 @@ def _writers(tenancy: Any, name: str) -> Iterator[tuple[str, str]]:
                 yield credential.name, entry.org
 
 
+def refuse_unread_sites(name: str, tenancy: Any) -> None:
+    """Raises: UnreadableResourceError: A credential file that doesn't load may name *name*."""
+    files = {path.stem: path for path in tenancy.unread_files}
+    held = [
+        site
+        for site in tenancy.unreadable_credentials
+        if site not in files or may_name(files[site], {name}, _CREDENTIAL_FIELDS)
+    ]
+    if held:
+        raise UnreadableResourceError(f"{unread_files(held)} may name source '{name}'")
+
+
 def refuse_bound_delete(name: str, tenancy: Any) -> None:
-    """Raises: SourceBoundError: A site writes *name*."""
+    """Refuse deleting a source a site writes.
+
+    Raises:
+        SourceBoundError: A site writes *name*.
+        UnreadableResourceError: As :func:`refuse_unread_sites`.
+    """
+    refuse_unread_sites(name, tenancy)
     if sites := [site for site, _ in _writers(tenancy, name)]:
         raise SourceBoundError(name, sites)
 
@@ -98,7 +122,11 @@ def refuse_added_trouble(
 
     Raises:
         SourceBoundError: A site that may write *before* may not write *after*.
+        UnreadableResourceError: The two are not written alike, and as
+            :func:`refuse_unread_sites`.
     """
+    if before is not None and (after is None or not reads_alike(before, after)):
+        refuse_unread_sites(name, tenancy)
     sites = [
         site
         for site, org in _writers(tenancy, name)

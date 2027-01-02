@@ -20,13 +20,14 @@ Every password is generated at import: a literal here would be a credential to
 whoever copies the fixture next.
 """
 
+import asyncio
 import contextlib
 import errno
+import os
 import re
 import secrets
 import subprocess
 import threading
-import time
 from collections.abc import Generator
 from pathlib import Path
 from typing import Literal
@@ -45,10 +46,17 @@ from scalo.logger import logger
 from dfe_engine.api.app import create_app
 from dfe_engine.api.deps import _registries, requires_session
 from dfe_engine.api.v1 import recovery
-from dfe_engine.auth import account_durability, admin_retirement, breakglass, recovery_tokens
-from dfe_engine.auth.accounts import hash_password, matches_digest
+from dfe_engine.auth import (
+    account_durability,
+    admin_retirement,
+    auth_settings,
+    breakglass,
+    recovery_tokens,
+)
+from dfe_engine.auth.accounts import AccountStore, hash_password, matches_digest
 from dfe_engine.auth.auth_settings import AuthSettingsError
 from dfe_engine.auth.reauth import REAUTH_HEADER
+from dfe_engine.gitcrud import engine
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.forge import ForgeError, PullRequest
 from dfe_engine.gitops.repo import (
@@ -70,6 +78,7 @@ from dfe_engine.settings import (
     LoginThrottleSettings,
     SchemasSettings,
     SecretsSettings,
+    SeedAccount,
     ServicesSettings,
     SourceSettings,
 )
@@ -80,6 +89,8 @@ from tests.support.merge_commits import make_head_a_merge
 from tests.support.orgs import name_your_org
 from tests.support.present import present
 from tests.support.reauth import waive_reauth
+from tests.support.threads import join_or_fail, queued_for_turn, wait_until
+from tests.support.throttle_clock import freeze_throttle_clock
 
 MINTED_ADMIN = secrets.token_urlsafe(16)
 MINTED_BREAKGLASS = secrets.token_urlsafe(16)
@@ -220,8 +231,9 @@ class TestBreakglassSwitchAtLogin:
         ],
     )
     def test_the_switch_is_told_only_to_the_right_password(
-        self, tmp_path, enabled: bool, right: bool, status: int, counted: bool
+        self, tmp_path, monkeypatch, enabled: bool, right: bool, status: int, counted: bool
     ):
+        freeze_throttle_clock(monkeypatch)
         settings = _settings(tmp_path, gitops=True)
         # One failure is enough to make the next sign-in for the name wait.
         settings.auth.login_throttle = LoginThrottleSettings(username_failures=1)
@@ -537,7 +549,7 @@ class TestAReviewDeploymentRestarts:
         [
             (_BAD_DATE, "the value of a is not valid"),
             ("a: 1\nb: [x\n", "line 3 is not valid"),
-            ("- a\n", "it is not a mapping"),
+            ("- a\n", "it is not a YAML mapping"),
             ("breakglass: off\n", "the value of breakglass is not a mapping"),
             ('note: "a\\x85b"\n', "the entry 'note' can't be written back"),
             ('ok: 1\n"a\\x85b": 1\n', "the entry 'a\\x85b' can't be written back"),
@@ -563,6 +575,18 @@ class TestAReviewDeploymentRestarts:
             assert app.state.account_store.get("breakglass") == before
             assert (app.state.gitcrud.repo_path / file).read_text(encoding="utf-8") == content
 
+    def test_settings_that_link_out_of_the_repo_are_refused_unread(self, tmp_path):
+        settings = _settings(tmp_path, gitops=True)
+        outside = tmp_path / "outside.yaml"
+        outside.write_text("a: 1\nkey: [x\n", encoding="utf-8")
+        with _booted(settings) as (app, _):
+            crud = app.state.gitcrud
+            file = crud.repo_path / self._file("breakglass")
+            file.unlink(missing_ok=True)
+            file.symlink_to(outside)
+            with pytest.raises(AuthSettingsError, match="it is a link out of the deploy repo"):
+                auth_settings.check_writable(crud)
+
     @pytest.mark.parametrize(
         ("error", "why"),
         [
@@ -579,14 +603,14 @@ class TestAReviewDeploymentRestarts:
         with _booted(settings) as (app, client):
             before = app.state.account_store.get("breakglass")
             headers = _alice(app, settings)
-            read = GitCrud._read_doc
+            read = engine.yaml_load_scoped
 
-            def fail(crud, cls, name):
-                if name == "auth":
+            def fail(file):
+                if file.name == "auth.yaml":
                     raise error
-                return read(crud, cls, name)
+                return read(file)
 
-            monkeypatch.setattr(GitCrud, "_read_doc", fail)
+            monkeypatch.setattr(engine, "yaml_load_scoped", fail)
             resp = client.post(
                 f"{_ACCOUNTS}/breakglass/reset-password",
                 json={"new_password": _FIRST},
@@ -612,18 +636,92 @@ class TestAReviewDeploymentRestarts:
             f"{self._file('breakglass')} in the deploy repo could not be read."
         )
 
-    def test_a_start_stops_when_no_version_of_the_settings_loads(self, tmp_path):
+    @pytest.mark.parametrize("kept", [False, True], ids=["empty-store", "admin-in-store"])
+    def test_the_admin_is_held_while_no_version_of_the_settings_loads(self, tmp_path, kept):
+        if kept:
+            with _booted(_settings(tmp_path, gitops=False, env=PROD)):
+                pass
         settings = _settings(tmp_path, gitops=True, env=PROD)
         file = self._file("breakglass")
         repo = GitopsRepo(local_path=settings.gitops.local_path, push=False)
         repo.ensure()
         for number in range(2):
             repo.publish({file: f"{_BAD_DATE}b: {number}\n"}, "edit")
+        durable = AccountStore(tmp_path / "durable")
+        durable.create("admin", MINTED_ADMIN, groups=["dfe-admins"], allow_protected=True)
+        durable.create("carol", MINTED_USER, groups=["dfe-viewers"])
+        folder = GitCrud(repo).resource_class("accounts").directory
+        copies = {
+            f"{folder}/{name}.yaml": (tmp_path / "durable" / f"{name}.yaml").read_text("utf-8")
+            for name in ("admin", "carol")
+        }
+        repo.publish(copies, "accounts")
 
-        with pytest.raises(AuthSettingsError, match=file), _booted(settings):
+        with _booted(settings) as (app, client):
+            stored = app.state.account_store.get("admin")
+            held = _login(client, "admin", MINTED_ADMIN)
+            restored = _logs_in(client, "carol", MINTED_USER)
+            _alice(app, settings)
+            others = _logs_in(client, "alice", MINTED_USER)
+            app.state.gitcrud.repo.publish({file: "{}\n"}, "edit")
+            repaired = _logs_in(client, "admin", MINTED_ADMIN)
+        with _booted(settings) as (_, client):
+            restarted = _logs_in(client, "admin", MINTED_ADMIN)
+
+        assert (stored is not None) is kept
+        assert held.status_code == 503, held.text
+        assert int(held.headers["Retry-After"]) > 0
+        assert (restored, others, repaired, restarted) == (True, True, kept, True)
+
+    @pytest.mark.parametrize("gitops", [False, True], ids=["store", "gitops"])
+    @pytest.mark.parametrize(
+        ("file", "content"),
+        [
+            ("auth/accounts/admin.yaml", "enabled: [no\n"),
+            ("auth/accounts/breakglass.yaml", "enabled: [no\n"),
+            ("auth/accounts/shared.yaml", "password_hash: {}\n"),
+            ("auth/groups/dfe-admins.yaml", ""),
+            ("auth/groups/dfe-admins.yaml", "last_sync_at: 2026-13-45\n"),
+            ("auth/groups/dfe-viewers.yaml", _BAD_DATE),
+            ("rbac/roles.yaml", "roles: [\n"),
+            ("rbac/roles.yaml", ""),
+        ],
+    )
+    def test_a_start_leaves_a_damaged_file_as_it_is(self, tmp_path, gitops, file, content):
+        settings = _settings(tmp_path, gitops=gitops, env=PROD)
+        settings.auth.local.seed_accounts = [
+            SeedAccount(username=name, password=MINTED_USER, groups=["dfe-viewers"])
+            for name in ("shared", "other")
+        ]
+        with _booted(settings):
             pass
+        damaged = tmp_path / file
+        damaged.write_text(content, encoding="utf-8")
 
-        assert not any((tmp_path / "auth").iterdir())
+        with _booted(settings) as (app, client):
+            others = _logs_in(client, "other", MINTED_USER)
+            admin = _logs_in(client, "admin", MINTED_ADMIN)
+            groups = app.state.account_store.snapshot()
+
+        assert others
+        assert admin is (damaged.stem != "admin")
+        assert damaged.read_text(encoding="utf-8") == content
+        held = {account.username: account.groups for account in groups}
+        assert held["other"] == ["dfe-viewers"]
+        assert held.get("admin") == (None if damaged.stem == "admin" else ["dfe-admins"])
+
+    def test_a_first_start_passes_over_default_groups_that_do_not_load(self, tmp_path):
+        settings = _settings(tmp_path, gitops=False, env=PROD)
+        groups = tmp_path / "auth" / "groups"
+        groups.mkdir()
+        (groups / "dfe-admins.yaml").write_text("", encoding="utf-8")
+        (groups / "dfe-viewers.yaml").write_text(_BAD_DATE, encoding="utf-8")
+
+        with _booted(settings) as (app, client):
+            names = [group.name for group in app.state.group_store.list()]
+            assert _logs_in(client, "admin", MINTED_ADMIN)
+
+        assert names == ["dfe-admins", "dfe-analysts", "dfe-infra", "dfe-ingest"]
 
     @pytest.mark.parametrize("username", ["admin", "breakglass"])
     def test_turning_gitops_on_over_a_store_in_use(self, tmp_path, username):
@@ -663,6 +761,18 @@ class TestAReviewDeploymentRestarts:
         def unreadable(*args, **kwargs):
             raise GitopsRemoteError("no route to the forge")
 
+        begun: list[None] = []
+        ended: list[int] = []
+        settle = account_durability.settle_kept_passwords
+
+        def counted_pass(*args):
+            begun.append(None)
+            number = len(begun)
+            settle(*args)
+            ended.append(number)
+
+        monkeypatch.setattr(account_durability, "settle_kept_passwords", counted_pass)
+
         with monkeypatch.context() as away:
             away.setattr(GitopsRepo, "review_branch_files", unreadable)
             with _booted(settings) as (app, client):
@@ -673,14 +783,13 @@ class TestAReviewDeploymentRestarts:
                     self._close(app)
                 if "change" in steps:
                     _reset(client, _alice(app, settings), username, _SECOND)
-                time.sleep(0.5)
+                after = len(begun)
+                wait_until(lambda: ended and ended[-1] > after)
                 (warned,) = [e for e in audit_events if e.get("error") == "no route to the forge"]
                 assert (warned["account"], list(store.unsettled)) == (username, [username])
 
                 away.undo()
-                deadline = time.monotonic() + 20
-                while store.unsettled and time.monotonic() < deadline:
-                    time.sleep(0.05)
+                wait_until(lambda: not store.unsettled)
 
                 shipped = MINTED_ADMIN if username == "admin" else MINTED_BREAKGLASS
                 works = [
@@ -1138,7 +1247,10 @@ class TestRecoveryTokens:
             pytest.param({"username_failures": 1}, 200, id="another-token-is-not-locked"),
         ],
     )
-    def test_a_refused_token_is_counted_against_the_address(self, tmp_path, throttle, status):
+    def test_a_refused_token_is_counted_against_the_address(
+        self, tmp_path, monkeypatch, throttle, status
+    ):
+        freeze_throttle_clock(monkeypatch)
         settings = _settings(tmp_path, gitops=True)
         settings.auth.login_throttle = LoginThrottleSettings(**throttle)
         with _booted(settings) as (app, client):
@@ -1400,6 +1512,9 @@ class TestTokensBesideSettingsThatDoNotLoad:
             pytest.param(_AUTH_YAML, "- a\n", id="settings-list"),
             pytest.param(_USE_YAML, _BAD_DATE, id="use-bad-date"),
             pytest.param(_USE_YAML, "- a\n", id="use-list"),
+            pytest.param(_USE_YAML, "[]\n", id="use-empty-list"),
+            pytest.param(_USE_YAML, "", id="use-emptied"),
+            pytest.param(f"{_USE_YAML}/a.yaml", "a: 1\n", id="use-folder"),
             pytest.param(_USE_YAML, 'note: "a\\x85b"\n', id="use-not-writable"),
             pytest.param(_USE_YAML, "12345678:\n  used_at: x\n", id="use-number-id"),
         ],
@@ -1410,6 +1525,8 @@ class TestTokensBesideSettingsThatDoNotLoad:
             headers = _alice(app, settings)
             tokens = _issue(client, headers, count=2)
             session = _token_session(client, tokens[0])
+            replaced = [_USE_YAML] if file.startswith(f"{_USE_YAML}/") else None
+            app.state.gitcrud.repo.publish({}, "edit", deletions=replaced)
             app.state.gitcrud.repo.publish({file: content}, "edit")
 
             redeemed = _redeem(client, tokens[1])
@@ -1452,8 +1569,11 @@ def _refuse_push(refspec: bytes) -> None:
 def _merge(clone: Path, branch: str) -> subprocess.CompletedProcess[str]:
     """``git merge`` of the review *branch* into the clone's main, as the operator runs it."""
     identity = ["-c", "user.name=op", "-c", "user.email=op@example.com"]
+    # The host's git config can ask for a signed commit, or run hooks.
+    alone = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     return subprocess.run(
         ["git", "-C", str(clone), *identity, "merge", "--no-ff", "-m", "review", branch],
+        env=alone,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -1808,13 +1928,15 @@ class TestARecoveryThatFailsPartWay:
             leaving = threading.Thread(target=_sign_out)
 
             def _write_while_signing_out(*args):
+                queued = queued_for_turn(app)
                 leaving.start()
-                finished_early.append(signed_out.wait(1.0))
+                wait_until(lambda: queued_for_turn(app) > queued or signed_out.is_set())
+                finished_early.append(signed_out.is_set())
                 return write(*args)
 
             monkeypatch.setattr(recovery, "_write_admin", _write_while_signing_out)
             made = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
-            leaving.join(30)
+            join_or_fail(leaving, seconds=60)
 
         assert finished_early == [False]
         assert made.status_code == 200, made.text
@@ -1964,7 +2086,7 @@ class TestADamagedAccountFile:
                     _make_admin(client, recovering, "ops", secrets.token_urlsafe(16)),
                 ]
 
-        assert [resp.status_code for resp in answered] == [500, 500, 500, 409]
+        assert [resp.status_code for resp in answered] == [401, 409, 200, 409]
         assert any("ops.yaml" in line for line in lines)
         assert [line for line in lines if digest in line] == []
 
@@ -2101,3 +2223,78 @@ class TestTheDeployRepoFailingARecovery:
             resp = _make_admin(client, headers, "ops", secrets.token_urlsafe(16))
 
         assert (resp.status_code, resp.json()["code"]) == (401, "session_ended")
+
+
+@pytest.mark.parametrize("username", ["admin", "breakglass"])
+def test_a_reset_the_remote_refused_is_finished_by_the_same_request(
+    tmp_path, monkeypatch, username
+):
+    settings = _settings(tmp_path, gitops=True)
+    _pushing(tmp_path, settings)
+    reset = f"{_ACCOUNTS}/{username}/reset-password"
+    with _booted(settings) as (app, client):
+        headers = _alice(app, settings)
+        with monkeypatch.context() as patched:
+            patched.setattr(app.state.gitcrud.repo, "_push_refspec", _refuse_push)
+            refused = client.post(reset, json={"new_password": _FIRST}, headers=headers)
+        again = client.post(reset, json={"new_password": _FIRST}, headers=headers)
+        reused = client.post(reset, json={"new_password": _FIRST}, headers=headers)
+        live = app.state.account_store.get(username).password_hash
+        published = not account_durability.is_unpublished(app.state.gitcrud, username, live)
+
+    assert refused.status_code == 503, refused.text
+    assert again.status_code == 200, again.text
+    assert (reused.status_code, reused.json()["code"]) == (400, "password_reused")
+    assert published
+
+
+@pytest.mark.parametrize("kept", [True, False], ids=["admin-in-store", "empty-store"])
+def test_an_admin_whose_file_is_repaired_has_the_password_a_start_would_give_it(tmp_path, kept):
+    settings = _settings(tmp_path, gitops=True)
+    with _booted(settings) as (app, _):
+        crud = app.state.gitcrud
+        rel = f"{crud.resource_class('accounts').directory}/admin.yaml"
+        stored = (crud.repo_path / rel).read_text(encoding="utf-8")
+        crud.repo.publish({rel: _BAD_DATE}, "damage")
+    settings.auth.local.admin_password = _FIRST
+    if not kept:
+        settings.auth.auth_dir = str(tmp_path / "rebuilt")
+    with _booted(settings) as (app, client):
+        crud, store = app.state.gitcrud, app.state.account_store
+        given = store.get("admin").password_hash
+        account_durability.settle_kept_passwords(crud, store)
+        waiting = (dict(store.unpublished), dict(store.unsettled))
+        crud.repo.publish({rel: stored}, "repair")
+        account_durability.settle_kept_passwords(crud, store)
+
+        assert store.verify_password("admin", _FIRST if kept else MINTED_ADMIN)
+        on_main = crud.get("accounts", "admin")["password_hash"]
+        assert on_main == store.get("admin").password_hash
+        assert (on_main == given) is kept
+
+    assert waiting == (({"admin": given}, {}) if kept else ({}, {"admin": given}))
+    assert (store.unpublished, store.unsettled) == ({}, {})
+
+
+def test_the_break_glass_switch_is_read_off_the_loop_when_an_admin_is_made(tmp_path, monkeypatch):
+    settings = _settings(tmp_path, gitops=True)
+    on_loop = []
+    read = breakglass.is_enabled
+
+    def is_enabled(crud):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+        return read(crud)
+
+    with _booted(settings) as (_, client):
+        session = _breakglass_session(client)
+        monkeypatch.setattr(breakglass, "is_enabled", is_enabled)
+        made = _make_admin(client, session, "ops", MINTED_USER)
+
+    assert made.status_code == 200, made.text
+    assert on_loop
+    assert not any(on_loop)

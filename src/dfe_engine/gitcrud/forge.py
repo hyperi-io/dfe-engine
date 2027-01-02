@@ -29,7 +29,7 @@ import httpx2
 from scalo.http import AsyncHttpClient, HttpClient
 from scalo.logger import logger
 
-from dfe_engine.gitops.dulwich_auth import redact_credentials
+from dfe_engine.gitops.dulwich_auth import lower_scheme, redact_credentials
 from dfe_engine.outbound_tls import OutboundTls
 
 if TYPE_CHECKING:
@@ -115,7 +115,7 @@ def _split_repo_url(repo_url: str) -> _RepoCoords:
     Handles ``https://host/owner/repo(.git)`` and the two SSH shapes
     ``git@host:owner/repo(.git)`` and ``ssh://git@host/owner/repo(.git)``.
     """
-    url = repo_url.strip()
+    url = lower_scheme(repo_url.strip())
     if url.startswith(("http://", "https://", "ssh://")):
         parts = urlsplit(url)
         is_ssh = parts.scheme == "ssh"
@@ -222,6 +222,8 @@ class _RestForge:
             )
         except TimeoutError as exc:
             raise ForgeError(f"{self.provider} PR lookup timed out") from exc
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ForgeError(f"{self.provider} PR lookup answered an unexpected shape") from exc
         finally:
             loop.close()
 
@@ -246,6 +248,18 @@ class _RestForge:
     def _post(self, url: str, *, json: dict, headers: dict[str, str]) -> Any:
         client = self._client or HttpClient(timeout=15.0, **self._tls.http_kwargs(self._base))
         return self._send(client, lambda: client.post(url, json=json, headers=headers))
+
+    def _opened(self, data: Any, branch: str, number: str, *links: str) -> PullRequest:
+        """The PR the reply *data* says was opened from *branch*.
+
+        Raises:
+            ForgeError: The reply isn't a PR.
+        """
+        try:
+            link = next(filter(None, map(data.get, links)), None)
+            return PullRequest(number=int(data[number]), url=self._link(link), branch=branch)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ForgeError(f"{self.provider} PR answered an unexpected shape") from exc
 
     async def _get(
         self,
@@ -366,11 +380,7 @@ class ForgejoForge(_RestForge):
         data = self._post(
             url, json={"head": head, "base": base, "title": title, "body": body}, headers=headers
         )
-        return PullRequest(
-            number=int(data.get("number", 0)),
-            url=self._link(data.get("html_url") or data.get("url")),
-            branch=head,
-        )
+        return self._opened(data, head, "number", "html_url", "url")
 
 
 class GitHubForge(_RestForge):
@@ -416,11 +426,7 @@ class GitHubForge(_RestForge):
             json={"head": head, "base": base, "title": title, "body": body},
             headers=self._headers(),
         )
-        return PullRequest(
-            number=int(data.get("number", 0)),
-            url=self._link(data.get("html_url")),
-            branch=head,
-        )
+        return self._opened(data, head, "number", "html_url")
 
 
 def _not_forked(merge_requests: list[dict]) -> list[dict]:
@@ -479,11 +485,7 @@ class GitLabForge(_RestForge):
             },
             headers=self._auth(),
         )
-        return PullRequest(
-            number=int(data.get("iid", 0)),
-            url=self._link(data.get("web_url")),
-            branch=head,
-        )
+        return self._opened(data, head, "iid", "web_url")
 
 
 _FORGES: dict[str, type[_RestForge]] = {

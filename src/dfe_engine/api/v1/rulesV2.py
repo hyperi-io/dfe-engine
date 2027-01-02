@@ -73,6 +73,7 @@ from dfe_engine.api.v1.rule_creates import (
     SqlValidationError,
     SqlValidationRequest,
     SqlValidationResponse,
+    hunts_naming,
     map_sql_errors,
     preview_tenant_ids,
     refuse_matches_everything,
@@ -85,6 +86,7 @@ from dfe_engine.api.v1.rule_creates import (
     save_new_rule,
     save_search_rule,
 )
+from dfe_engine.api.v1.sources import require_source_readable
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth import AuthorizationError
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
@@ -799,11 +801,15 @@ def preview_rule(
         name=rule_id,
         source=body.source,
         condition=body.condition,
+        # A v2 rule names no source, so its match is compiled without one's columns.
+        source_columns=False,
         cel_filter=body.cel_filter,
         hunt_name=hunt_name,
         cost_window_minutes=body.cost_window_minutes,
     )
-    fence = preview_tenant_ids(request, user, hunts, body.name or "", hunt_name)
+    fence = preview_tenant_ids(
+        request, user, hunts, body.name or "", hunt_name, action=scopes_dict["rule_validate"]
+    )
     result = _rule_service(settings).create_rule(svc_request, rule_id, tenant_ids=fence)
     return RulePreviewResponse(
         user_sql=result.rule.original_sql,
@@ -866,11 +872,16 @@ def run_rule_draft(
     200 and the reason in ``sql_errors``.
 
     The run returns source rows, so it also needs ``schema:read``, as sample-rows
-    does, and reads only the orgs both grants reach. 403 without it.
+    does, and reads only the orgs both grants reach. 403 without it, and 403
+    ``org_not_granted`` for a source bound to an org the caller does not hold.
     """
+    tenant_ids = _row_read_tenant_ids(request, user)
+    require_source_readable(
+        request, user, sources, body.source, action=scopes_dict["rule_validate"]
+    )
     return _run_rule_request(
         body=body,
-        tenant_ids=_row_read_tenant_ids(request, user),
+        tenant_ids=tenant_ids,
         settings=settings,
         registry=registry,
         sources=sources,
@@ -913,7 +924,7 @@ def list_rule_executions(
         logger.warning("stored rule unreadable", rule=name, error=str(exc))
 
     shown = not settings.auth.enabled or reads_every_org(request, user, scopes_dict["hunt_read"])
-    hunt_ids = sorted(hunts.hunt_names_referencing_rule(name)) if shown else []
+    hunt_ids = sorted(hunts_naming(hunts, name)[0]) if shown else []
     if not hunt_ids:
         return Page[RuleExecution](items=[], next_page_token=None, total_size=0)
 
@@ -974,9 +985,9 @@ def update_rule(
 ):
     """Replace a detection rule's label, description, severity, and detection.
 
-    The replacement is one detection form, as on create. It does not record a
-    source or a hunt. A replacement the hunt runner would refuse is 422 and the
-    stored rule is left as it was.
+    The replacement is one detection form, as on create. The source, table and hunt
+    the stored rule records are kept. A replacement the hunt runner would refuse is
+    422 and the stored rule is left as it was.
 
     A production+team write is routed to a review branch instead of the branch the
     runner git-syncs, and the ``X-DFE-Review-Required`` header says so.
@@ -998,7 +1009,11 @@ def update_rule(
         tenant_ids=held_tenant_ids(request, user, scopes_dict["rule_write"]),
     )
     _refuse_detection(rule, sql_errors)
-    updated = rule.edit_of(existing)
+    # A v1 rule records where its hunt reads, which this request can't say.
+    kept = ("source", "source_db", "source_table", "hunt_name")
+    updated = rule.edit_of(existing).model_copy(
+        update={field: getattr(existing, field) for field in kept}
+    )
     save_edited_rule(registry, updated, stored, user=user, response=response)
     return _build_create_response(updated, sql_errors, hunts=hunts)
 
@@ -1346,22 +1361,21 @@ def _match_sql(match_rule, source_name: str) -> str:
     """The landing-table filter for a source match, empty when the source owns its table.
 
     Raises:
-        ProblemError: 422 when the match is a group or a negation no one-field filter holds.
+        ProblemError: 422 when the match is a negation, or a group other than an any
+            group of plain tests.
     """
     from dfe_engine.api.v1.schemas import _match_query_kwargs
     from dfe_engine.clickhouse.quoting import quote_literal
-    from dfe_engine.services.schema.json_promotion_service import match_condition
+    from dfe_engine.services.schema import json_promotion_service
 
     match = _match_query_kwargs(match_rule, source_name)
-    sql, params = match_condition(
-        match["match_field"],
-        match["match_value"],
-        match_operator=match["match_operator"],
+    sql, params = json_promotion_service._match_sql(**match)
+    # One pass, so a quoted value is never read again as a placeholder.
+    return re.sub(
+        r"\{(match_value(?:_\d+)?):String\}",
+        lambda found: quote_literal(str(params[found[1]])),
+        sql,
     )
-    value = params.get("match_value")
-    if value is not None:
-        sql = sql.replace("{match_value:String}", quote_literal(str(value)))
-    return sql
 
 
 def _source_read(source_name, sources, schemas, settings, client):

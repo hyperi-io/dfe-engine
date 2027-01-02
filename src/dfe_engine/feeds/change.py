@@ -26,7 +26,16 @@ from dfe_engine.feeds.models import (
     RuleTuning,
 )
 from dfe_engine.feeds.trial import Condition
-from dfe_engine.feeds.types import Bound, FeedType, Item, Rejected, SourceView, Tuning, Waiting
+from dfe_engine.feeds.types import (
+    Bound,
+    FeedType,
+    Item,
+    Rejected,
+    SourceView,
+    Tuning,
+    Waiting,
+    storable,
+)
 from dfe_engine.gitcrud.commit_policy import NAME_MAX
 from dfe_engine.hunts.customers import ORG_LISTS
 from dfe_engine.hunts.rule_model import SEVERITIES
@@ -34,6 +43,7 @@ from dfe_engine.hunts.rule_names import feed_origin
 
 _DEFAULT_SEVERITY = "medium"
 _RULE_NAME_MAX = min(NAME_MAX, 128)
+_UNSTORABLE = "it holds a character the deploy repo can't keep"
 
 type ResultKey = tuple[str, str, int, str]
 """A count's source, rule version, trial days and tenant id."""
@@ -215,7 +225,14 @@ def is_version_whole(waiting: Any) -> TypeGuard[dict[str, Any]]:
 
 
 def _is_condition(block: Any) -> bool:
-    return isinstance(block, dict) and bool(block)
+    if not isinstance(block, dict) or not block:
+        return False
+    try:
+        # version_of sorts the keys, which a mapping with a number and a word can't be.
+        json.dumps(block, sort_keys=True, default=str)
+    except TypeError, ValueError:
+        return False
+    return True
 
 
 def version_of(block: Mapping[str, Any]) -> str:
@@ -313,6 +330,8 @@ class Limits:
     choice: RuleChoice | None
     source: str
     usual: int
+    trials: bool = True
+    """False where the feed turns every rule on untried."""
 
     def of(self, org: str) -> int:
         """The most matches a day that *org* lets the rule have."""
@@ -331,7 +350,7 @@ class Limits:
 
     def from_count(self, matches: int, org: str) -> _Org:
         """An org held or run on its count."""
-        if matches > self.of(org):
+        if self.trials and matches > self.of(org):
             return _Org(held={"matches": matches})
         return self.running(matches, org)
 
@@ -364,7 +383,9 @@ def _apply_limits(
             continue
         if state is None:
             continue
-        if state.held is None:
+        if not limits.trials and state.held and "unmeasured" in state.held:
+            tried[org] = _Org()
+        elif state.held is None:
             if state.over is not None:
                 tried[org] = limits.from_count(state.over, org)
         elif "matches" in state.held:
@@ -422,10 +443,13 @@ def touching(
     """The tunings that apply to *item* where it runs as *text*."""
     if not tunings:
         return ()
-    # An edit may change the log source, but the item keeps the id a tuning names.
-    labels = item.labels if text == item.body else feed_type.describe(text).labels
-    held = Item(id=item.id, body=text, title=item.title, labels=labels)
-    return tuple(tuning for tuning in tunings if feed_type.touches(tuning, held))
+    # An edit may change the log source and the title, and a tuning may name either title.
+    labels, titles = item.labels, [item.title]
+    if text != item.body:
+        said = feed_type.describe(text)
+        labels, titles = said.labels, [item.title, said.title]
+    held = [Item(id=item.id, body=text, title=title, labels=labels) for title in titles]
+    return tuple(t for t in tunings if any(feed_type.touches(t, one) for one in held))
 
 
 def tuning_refusals(
@@ -527,6 +551,12 @@ class _Work:
             if org in self.inputs.orgs
         }
 
+    def is_edited(self, feed: str, doc: Mapping[str, Any]) -> bool:
+        """Whether a person changed what the rule *doc* of *feed* tests."""
+        condition = _condition(doc)
+        feed_type = self.types[self.inputs.feeds[feed].type]
+        return feed_type.is_edited(condition.block, condition.where_clause)
+
     def moved(self, feed: str) -> bool:
         """Whether *feed* points somewhere its catalogue didn't come from."""
         record = self.inputs.fetched.get(feed)
@@ -554,9 +584,14 @@ class _Work:
         if feed_type is None:
             return Waiting(f"this engine reads no feed type {self.inputs.feeds[feed].type!r}")
         try:
-            return feed_type.bind(text, tunings, source.view)
+            found = feed_type.bind(text, tunings, source.view)
         except Exception as exc:  # one item's text never stops the others
             return Rejected(f"the feed type can't read it: {type(exc).__name__}")
+        if isinstance(found, Bound):
+            held = [found.block, found.where_clause, found.missing, sorted(found.columns)]
+            if not storable(held):
+                return Rejected(_UNSTORABLE)
+        return found
 
     def fit(
         self, feed: str, item: CatalogueItem, text: str, source: SourceIn
@@ -568,8 +603,12 @@ class _Work:
         try:
             feed_type = self.types[self.inputs.feeds[feed].type]
             tunings = touching(feed_type, self.tunings, item, text)
+            said = feed_type.describe(text)
         except Exception as exc:  # one item's text never stops the others
             return Rejected(f"the feed type can't read it: {type(exc).__name__}")
+        about = [item.id, item.title, item.link, said.title, said.author, said.tags]
+        if not storable([text, *about]):
+            return Rejected(_UNSTORABLE)
         binding, applied, left_out = alone, tunings, {}
         whole = self.bind(feed, text, tunings, source) if tunings else alone
         if isinstance(whole, Bound):
@@ -587,8 +626,9 @@ class _Work:
 
     def limits(self, source: str, feed: str, item: CatalogueItem) -> Limits:
         """What *item* may match on *source*."""
-        usual = self.inputs.feeds[feed].trial.max_a_day
-        return Limits(self.inputs.choices.get((feed, item.id)), source, usual)
+        trial = self.inputs.feeds[feed].trial
+        choice = self.inputs.choices.get((feed, item.id))
+        return Limits(choice, source, trial.max_a_day, trials=trial.days > 0)
 
     def standing(
         self, name: str, source: str, feed: str, item: CatalogueItem, doc: dict[str, Any]
@@ -645,7 +685,10 @@ class _Work:
                 doc.pop("next", None)
                 self.decide("waiting", feed, item.id, source=source.view.name, detail=fit.reason)
             elif version_of(fit.binding.block) == version_of(doc["bound_condition"]):
-                doc = self.document(name, source, feed, item, fit)
+                if self.is_edited(feed, doc):
+                    doc.pop("next", None)
+                else:
+                    doc = self.document(name, source, feed, item, fit)
             else:
                 doc, tried = self.newer(name, source, feed, item, fit, doc, tried, limits)
 
@@ -726,7 +769,7 @@ class _Work:
 
         if not running:
             return replaced({})
-        if waiting is not None:
+        if waiting is not None and limits.trials:
             if "uncounted" in waiting and waiting["tried"] == self.inputs.today:
                 return doc, tried
             counts = waiting.get("counts", {})
@@ -871,12 +914,10 @@ def hunt_without_org(hunt: Mapping[str, Any], org: str) -> dict[str, Any] | None
     left["rules"] = entries
     left[ORG_LISTS] = {name: members for name, members in lists.items() if name in used}
     for key in ("customers", "customer_tenant_ids"):
-        if key not in left:
-            continue
-        if isinstance(left[key], dict):
-            left[key] = {name: ids for name, ids in left[key].items() if name != org}
-        else:
-            left[key] = [name for name in left[key] if name != org]
+        if isinstance(held := left.get(key), dict):
+            left[key] = {name: ids for name, ids in held.items() if name != org}
+        elif isinstance(held, list):
+            left[key] = [name for name in held if name != org]
     return left
 
 

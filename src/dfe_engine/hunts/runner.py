@@ -31,8 +31,8 @@ backlog gauge, the claim outcome, and a counter plus a duration per fire - so a
 runner that stops firing is visible in telemetry rather than only as an absence of
 detection rows.
 
-A hunt that fell behind runs one interval a fire until it catches up, so an outage of
-hours isn't one read.
+A hunt that fell behind reads at most :data:`CATCH_UP_SECONDS` or two intervals a fire,
+whichever is longer, so an outage of hours isn't one read.
 
 A fire that fails leaves its watermark where it was, so the same fire is due on
 the very next poll. :class:`HuntFailures` holds such a hunt back for a doubling,
@@ -102,6 +102,9 @@ NO_CUSTOMERS_REASON = "no_customers"
 UNKNOWN_CUSTOMERS_REASON = "unknown_customers"
 """The failure reason for a rules hunt holding a customer with no stored tenant ids."""
 
+CATCH_UP_SECONDS = 3600
+"""The most one fire of a hunt that is behind reads, or two intervals where that is longer."""
+
 
 def failure_reason(exc: BaseException) -> str:
     """A bounded label for why a fire failed: a ClickHouse category or a hunt's own refusal."""
@@ -169,6 +172,8 @@ class HuntFailures:
         self._reminder = reminder_seconds
         self._jitter = jitter
         self._failing: dict[str, _Failing] = {}
+        # Fires each hunt has completed in a row, no more than the catch-up's exponent needs.
+        self.completed: dict[str, int] = {}
         self._autodisable_failures = autodisable_failures
         self._autodisable_window = autodisable_window
         # Resource-limit failure times per hunt, inside the window.
@@ -222,6 +227,8 @@ class HuntFailures:
         """Forget every hunt *specs* lacks and each rule its hunt dropped, unread hunts apart."""
         unread = unread_of(specs)
         keep = set(specs) | unread
+        for hunt_id in self.completed.keys() - keep:
+            del self.completed[hunt_id]
         for hunt_id in [h for h in self._failing if h not in keep]:
             del self._failing[hunt_id]
         for hunt_id in [h for h in self._limit_hits if h not in keep]:
@@ -414,9 +421,11 @@ class HuntRunner:
         a fire the API wrote down. Both go through the same claim, so a requested
         run cannot double-run one already in flight.
 
-        It is no more than one interval past the hunt's last position, so an outage never
-        leaves a window too long for one statement. A hunt with no watermark has its first
-        fire pinned here, before anything can hold it.
+        A hunt that is behind takes one interval, then twice as many after each fire that
+        completes, up to :data:`CATCH_UP_SECONDS` or two intervals where that is longer. A
+        fire that fails takes it back to one, so an outage never leaves a window too long for
+        one statement. A hunt with no watermark has its first fire pinned here, before
+        anything can hold it.
         """
         fire = latest_fire(
             spec.hunt_id,
@@ -430,7 +439,9 @@ class HuntRunner:
             position = self._coord.pin_first_fire(spec.hunt_id, fire) - spec.interval_seconds
         if position >= fire:
             return requested.get(spec.hunt_id)
-        return min(fire, position + spec.interval_seconds)
+        most = max(2, CATCH_UP_SECONDS // spec.interval_seconds)
+        intervals = min(most, 2 ** self._failures.completed.get(spec.hunt_id, 0))
+        return min(fire, position + intervals * spec.interval_seconds)
 
     def _learned_offsets(self, smoother: PhaseSmoother | None) -> dict[str, int]:
         """The offsets ``hunt_schedule`` holds for these specs, or none on the simple schedule.
@@ -632,6 +643,7 @@ class HuntRunner:
                 self._worker.run(spec, fire)
             except Exception as raised:
                 exc = raised
+                self._failures.completed.pop(hunt_id, None)
                 try:
                     self._coord.check_lease(hunt_id)
                 except LeaseLostError as lost:
@@ -651,6 +663,8 @@ class HuntRunner:
                 return False
         self._metrics.run_completed(hunt_id, duration_seconds=time.monotonic() - began)
         self._failures.succeeded(hunt_id, fire, now)
+        completed = self._failures.completed
+        completed[hunt_id] = min(completed.get(hunt_id, 0) + 1, 16)
         return True
 
     def tick(self, now: int) -> int:

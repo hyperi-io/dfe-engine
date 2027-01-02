@@ -99,9 +99,9 @@ class InstallRecord(BaseModel):
     needs: tuple[str, ...] = ()
     apps: tuple[AppNeed, ...] = ()
     objects: tuple[OwnedObject, ...]
-    console: tuple[ConsoleObject, ...] = ()
+    # Required, as both follow the objects: a file cut off among those has neither.
+    console: tuple[ConsoleObject, ...]
     lost_sources: tuple[str, ...] = Field(
-        default=(),
         description="Sources read by console items of the pack left out for want of one",
     )
 
@@ -181,7 +181,11 @@ class StoredRecords:
 
 
 def scan_records(crud: GitCrud) -> StoredRecords:
-    """Read every install record from one revision."""
+    """Read every install record from one revision.
+
+    Raises:
+        UnreadableResourceError: The directory of them is there and can't be listed.
+    """
     good: dict[str, InstallRecord] = {}
     broken: dict[str, UnreadableRecordError] = {}
     with crud.reading():

@@ -451,20 +451,31 @@ def versions(env: dict) -> list[ArtifactVersion]:
 
 
 def summarise(name: str, env: dict) -> ArtifactSummary:
-    """An artefact's metadata and pointers, without any content."""
-    cur = current_version(env)
-    return ArtifactSummary(
-        name=name,
-        kind=str(env.get(_KIND_FIELD, "")),
-        state=state_of(env),
-        current=None if cur is None else cur.version,
-        versions=tuple(version_numbers(env)),
-        tags=tags_of(env),
-        group=str(env.get(_GROUP_FIELD, "")),
-        description=str(env.get(_DESCRIPTION_FIELD, "")),
-        labels=dict(env.get(_LABELS_FIELD) or {}),
-        digest="" if cur is None else cur.digest,
-    )
+    """An artefact's metadata and pointers, without any content.
+
+    Raises:
+        InvalidArtifactError: A field of the manifest has the wrong type, or ``current``
+            names a version it doesn't hold.
+    """
+    try:
+        cur = current_version(env)
+        labels = dict(env.get(_LABELS_FIELD) or {})
+        if not all(isinstance(text, str) for text in (*labels, *labels.values())):
+            raise InvalidArtifactError("a label is not text")
+        return ArtifactSummary(
+            name=name,
+            kind=str(env.get(_KIND_FIELD, "")),
+            state=state_of(env),
+            current=None if cur is None else cur.version,
+            versions=tuple(version_numbers(env)),
+            tags=tags_of(env),
+            group=str(env.get(_GROUP_FIELD, "")),
+            description=str(env.get(_DESCRIPTION_FIELD, "")),
+            labels=labels,
+            digest="" if cur is None else cur.digest,
+        )
+    except (AttributeError, LookupError, OverflowError, TypeError) as exc:
+        raise InvalidArtifactError(f"the manifest doesn't load: {exc!r}") from exc
 
 
 def publish(

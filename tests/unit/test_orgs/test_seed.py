@@ -121,6 +121,21 @@ class TestSeedOrgs:
         assert created == ["acme"]
         assert damaged.read_text(encoding="utf-8") == "members: ["
 
+    def test_only_a_seed_a_damaged_org_file_may_name_is_skipped(
+        self, groups, keys, registry, tmp_path
+    ):
+        registry.create(name="beta", org_ids=["beta", "gamma-eu"])
+        file = tmp_path / "orgs" / "beta.yaml"
+        file.write_text(f"bad: [line\n{file.read_text(encoding='utf-8')}", encoding="utf-8")
+
+        created = seed_orgs(
+            stores=OrgStores(groups=groups, keys=keys),
+            registry=registry,
+            seeds=[SeedOrg(name="beta"), SeedOrg(name="gamma-eu"), SeedOrg(name="gamma")],
+        )
+
+        assert created == ["gamma"]
+
     def test_a_seed_differing_only_in_case_from_a_stored_org_is_skipped(
         self, groups, keys, registry
     ):

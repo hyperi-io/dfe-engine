@@ -137,6 +137,18 @@ class TestStreamCredential:
         path.write_text(case["doc"], encoding="utf-8")
         assert stream_credential(registry=registry, secrets=secrets) is None
 
+    @pytest.mark.parametrize("doc", ["", "- a list\n", "org: [", "org: 1\n"])
+    def test_none_while_the_credentials_file_does_not_load(
+        self, registry: OrgRegistry, secrets: DfeSecrets, doc: str
+    ):
+        _name_primary(registry=registry)
+        stored = make_ingest_credential(name=SYNTHETIC_DATA_CREDENTIAL, org="acme")
+        _hold(credential=stored, registry=registry, secrets=secrets, token="held-token")
+        path = registry.ingest_credentials._dir / f"{SYNTHETIC_DATA_CREDENTIAL}.yaml"
+        path.write_text(doc, encoding="utf-8")
+        assert stream_credential(registry=registry, secrets=secrets) is None
+        assert path.read_text(encoding="utf-8") == doc
+
     def test_another_orgs_credential_stays_while_its_token_cannot_be_taken_off(
         self, registry: OrgRegistry, secrets: DfeSecrets, monkeypatch: pytest.MonkeyPatch
     ):

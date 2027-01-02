@@ -78,11 +78,16 @@ from dfe_engine.auth.groups import (
     identifier_holder,
     source_id_holder,
 )
-from dfe_engine.auth.membership import delete_group_with_members, groups_held_by
+from dfe_engine.auth.membership import (
+    delete_group_with_members,
+    drop_group_from_keys,
+    groups_held_by,
+)
 from dfe_engine.auth.models import ORG_ADMIN_ROLE, ungrantable_roles
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.auth.reauth import grant_target
 from dfe_engine.auth.scim_mapping import SCIM_SOURCE_PROVIDER
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.governance.ch import request_ch_rbac_reconcile
 from dfe_engine.governance.ch.models import default_tiers
 from dfe_engine.names import StoreName
@@ -90,7 +95,6 @@ from dfe_engine.orgs.models import TenantId
 from dfe_engine.orgs.registry import UnreadableOrgError
 from dfe_engine.orgs.role_groups import is_org_role_group, org_role_breach
 from dfe_engine.orgs.tenant_scope import resolve_orgs
-from dfe_engine.yaml_utils import YAMLError
 
 router = APIRouter(prefix="/groups", tags=["Groups"])
 
@@ -391,11 +395,10 @@ def _is_known_source_provider(*, name: str, request: Request) -> bool:
     # A provider file that does not load answers for no login, so it names no known provider.
     try:
         return registry.get(name) is not None
-    except (OSError, UnicodeDecodeError, YAMLError, RecursionError, ValueError) as exc:
-        # The class alone: a parse error's text can quote the file.
+    except UnreadableResourceError as exc:
         logger.warning(
             "OIDC provider file did not load, so a group cannot link to it",
-            error_type=type(exc).__name__,
+            error=str(exc),
             provider=name,
         )
         return False
@@ -601,14 +604,16 @@ def _org_role_message(*, account_org: str, group: str, username: str) -> str:
     )
 
 
-def _link_holders(*, groups: Iterable[Group], request: Request) -> dict[str, list[str]]:
+def _link_holders(
+    *, groups: Iterable[Group], request: Request, skip_unreadable: bool = True
+) -> dict[str, list[str]]:
     """The accounts holding each linked group in *groups* through an IdP sign-in its link matches, by group name, read in one pass over the accounts."""
     unlisted = [group.model_copy(update={"members": []}) for group in groups if group.source_id]
     if not (unlisted):
         return {}
     bindings = provider_bindings(request)
     holders = {group.name: [] for group in unlisted}
-    for account in request.app.state.account_store.scan():
+    for account in request.app.state.account_store.scan(skip_unreadable=skip_unreadable):
         if (account.is_link_record) or (account.is_soft_deleted):
             continue
         held = groups_held_by(
@@ -625,8 +630,13 @@ def _link_holders(*, groups: Iterable[Group], request: Request) -> dict[str, lis
 
 
 def org_link_holders(*, group: Group, request: Request) -> list[str]:
-    """The accounts that would hold *group*, as it would be stored, through an IdP sign-in its link matches."""
-    return _link_holders(groups=[group], request=request).get(group.name, [])
+    """The accounts that would hold *group*, as it would be stored, through an IdP sign-in its link matches.
+
+    Raises:
+        AccountFileError: An account file doesn't load, so whether it holds the group is unknown.
+    """
+    holders = _link_holders(groups=[group], request=request, skip_unreadable=False)
+    return holders.get(group.name, [])
 
 
 def org_role_refusal(*, group: Group, members: Iterable[str], request: Request) -> str | None:
@@ -1229,6 +1239,15 @@ async def delete_group(
             "source_provider": existing.source_provider,
         },
         group_name=name,
+    )
+    # Last, so a key that can't be written leaves the delete audited and its access taken away.
+    await run_blocking(
+        functools.partial(
+            drop_group_from_keys,
+            actor=user.user_id,
+            group=existing,
+            key_store=request.app.state.api_key_store,
+        )
     )
 
 

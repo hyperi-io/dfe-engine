@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 from scalo.logger import logger
 
 from dfe_engine.backoff import jittered
+from dfe_engine.gitops.dulwich_auth import redact_credentials
 from dfe_engine.gitops.repo import GitopsRepo
 
 
@@ -38,7 +39,8 @@ async def until_done(
         except Exception as exc:  # the next try may get through, whatever this one met
             wait = min(wait * 2, repo.attach_retry_max_seconds)
             repo.next_attach_seconds = wait
-            cause = " ".join([*getattr(exc, "__notes__", []), str(exc)])
+            # A parse error of the clone's config quotes the line, which may hold a URL.
+            cause = redact_credentials(" ".join([*getattr(exc, "__notes__", []), str(exc)]))
             if cause != reported:
                 logger.warning("Deploy repo still not attached", error=cause)
             reported = cause

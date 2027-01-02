@@ -1,5 +1,6 @@
 """Tests for the services router."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 from dfe_engine.appmgmt import contract
 from dfe_engine.settings import DFESettings, ServicesSettings
 from dfe_engine.yaml_utils import yaml_load_string
+from tests.support.producer_contract import in_ci
 
 
 @pytest.fixture
@@ -61,6 +63,20 @@ class TestServiceConfigNotFound:
         resp = client.get("/api/v1/services/receiver/production", headers=admin_headers)
         assert resp.status_code == 404
         assert resp.json()["code"] == "not_found"
+
+    def test_a_file_the_engine_may_not_open_answers_file_unreadable(
+        self, client, admin_headers, api_settings
+    ):
+        if os.geteuid() == 0:
+            stop = pytest.fail if in_ci() else pytest.skip
+            stop("root opens a file of any mode")
+        file = Path(api_settings.services.config_yaml_dir) / "receiver-sealed.yaml"
+        file.write_text("a: 1\n", encoding="utf-8")
+        file.chmod(0o000)
+
+        resp = client.get("/api/v1/services/receiver/sealed", headers=admin_headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "file_unreadable")
 
 
 SECRETS = ("sasl-pw-8810", "hdr-8812", "tok-8813")
@@ -218,6 +234,22 @@ class TestASectionThePutLeavesOutIsKept:
         "cache": {"host": "cache-1", "token": "cache-tok-8841"},
         "log_level": "info",
     }
+
+    @pytest.mark.parametrize("content", ["db: [\n", "- db\n"], ids=["not_yaml", "not_a_mapping"])
+    def test_a_put_over_a_file_that_does_not_load_writes_nothing(
+        self, client, admin_headers, api_settings, content
+    ):
+        path = Path(api_settings.services.config_yaml_dir) / f"{self.TABLE}.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+        put = client.put(self.URL, json={"log_level": "debug"}, headers=admin_headers)
+
+        assert put.status_code == 409, put.text
+        assert put.json()["code"] == "file_unreadable"
+        assert path.read_text(encoding="utf-8") == content
+        assert client.delete(self.URL, headers=admin_headers).status_code == 204
+        assert not path.exists()
 
     def test_a_put_of_one_section_keeps_the_others(self, client, admin_headers, api_settings):
         assert client.put(self.URL, json=self.STORED, headers=admin_headers).status_code == 200

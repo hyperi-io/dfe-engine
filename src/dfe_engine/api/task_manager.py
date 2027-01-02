@@ -26,6 +26,7 @@ Usage::
 
 import asyncio
 import builtins
+import math
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -59,6 +60,22 @@ class TaskStatus(StrEnum):
     def is_terminal(self) -> bool:
         """True once the task can no longer change state (settled)."""
         return self in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED)
+
+
+def _wire_safe(value: Any) -> Any:
+    """Return *value* with whatever has no UTF-8 or JSON form replaced."""
+    match value:
+        case str():
+            return value.encode("utf-8", "backslashreplace").decode("utf-8")
+        case bytes():
+            return value.decode("utf-8", "replace")
+        case float() if not math.isfinite(value):
+            return str(value)
+        case dict():
+            return {_wire_safe(key): _wire_safe(item) for key, item in value.items()}
+        case list() | tuple():
+            return [_wire_safe(item) for item in value]
+    return value
 
 
 class TaskInfo(BaseModel):
@@ -132,7 +149,8 @@ class _Task:
             completed_at=self.completed_at,
             progress=max(0, min(100, int(self.progress))),
             message=self.message,
-            result=to_jsonable_python(self.result, fallback=str),
+            # Twice, for a key pydantic refuses and for what a model in the result holds.
+            result=_wire_safe(to_jsonable_python(_wire_safe(self.result), fallback=str)),
             error=self.error,
         )
 

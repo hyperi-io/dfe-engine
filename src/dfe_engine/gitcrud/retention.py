@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from scalo.logger import logger
 
-from dfe_engine.gitops.repo import GitopsUnavailableError
+from dfe_engine.gitops.repo import GitopsRemoteError
 from dfe_engine.settings import DFESettings
 
 from .commit_policy import CommitContext, build_message
@@ -65,29 +65,30 @@ def deployment_days(settings: Any) -> int:
 
 
 class RetentionUnreadable(Exception):
-    """The committed override cannot be read as a TTL, so the desired value is not known."""
+    """A stored table default can't be read, so the desired value is not known."""
 
 
 def read_stored_days(crud: GitCrud, *, authoritative: bool = False) -> int | None:
     """The committed override, or None when the deploy repo holds none.
 
     A read takes the remote's head first, and serves this clone as it stands when
-    the remote cannot be reached. With *authoritative* a repo that has a remote is
-    read from the remote itself, so an unreachable one is an error here instead of
-    a stale answer.
+    the remote cannot be reached. With *authoritative* a repo that pushes is read
+    from the remote itself, so an unreachable one is an error here instead of a
+    stale answer.
 
     Raises:
-        RetentionUnreadable: The file or the repo could not be read, or the file is
-            not a mapping or holds anything but a non-negative int.
+        GitopsRemoteError: The remote could not be read.
+        RetentionUnreadable: The file could not be read, is not a mapping, or holds
+            anything but a non-negative int.
     """
     try:
-        if authoritative and crud.repo.has_remote:
+        if authoritative and crud.repo.pushes():
             value = crud.get_remote(CLASS, NAME).get(KEY)
         else:
             value = crud.get(CLASS, NAME).get(KEY)
     except ResourceNotFoundError:
         return None
-    except GitopsUnavailableError:
+    except GitopsRemoteError:
         raise
     except Exception as exc:
         raise RetentionUnreadable(f"retention override file is unreadable: {exc}") from exc
@@ -123,8 +124,8 @@ def desired_days(crud: GitCrud | None, settings: Any) -> int:
     deleted.
 
     Raises:
-        RetentionUnreadable: A committed override cannot be read as a TTL, or the
-            deploy repo's remote cannot be reached.
+        GitopsRemoteError: The deploy repo's remote cannot be reached.
+        RetentionUnreadable: A committed override cannot be read as a TTL.
     """
     stored = read_stored_days(crud, authoritative=True) if crud is not None else None
     return deployment_days(settings) if stored is None else stored

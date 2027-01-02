@@ -12,22 +12,29 @@ secret the engine writes for it until an operator opens it. The blocks are asser
 backend, because a wrong one either leaves the listener open or refuses every sender.
 """
 
+import errno
 import json
 from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
+from scalo.secrets import SecretsError
 
 from dfe_engine.appmgmt import appconfig, catalogue, instances, routing
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
-from dfe_engine.orgs.ingest_credentials import SYNTHETIC_DATA_CREDENTIAL, IngestCredential
+from dfe_engine.orgs.ingest_credentials import (
+    SYNTHETIC_DATA_CREDENTIAL,
+    CredentialChangedError,
+    IngestCredential,
+)
 from dfe_engine.orgs.ingest_tokens import store_token, sync_bearer_tokens
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.registry import OrgRegistry
 from dfe_engine.orgs.tenancy import Tenancy
 from dfe_engine.orgs.token_listeners import (
     PLAIN_FILE,
+    ListNotReadError,
     TokenListenerStore,
     UnreadableListenersError,
 )
@@ -35,7 +42,7 @@ from dfe_engine.secrets import build_secrets
 from dfe_engine.services.registry import default_configs
 from dfe_engine.settings import DFESettings, SecretsSettings
 from dfe_engine.source.models import Source
-from dfe_engine.yaml_utils import yaml_dump_string, yaml_load, yaml_load_string
+from dfe_engine.yaml_utils import yaml_dump, yaml_dump_string, yaml_load, yaml_load_string
 from tests.support.config_schema import definitions, type_mismatches, unread_keys
 from tests.support.present import present
 from tests.support.producer_contract import DFE_RECEIVER, producer_file
@@ -336,18 +343,56 @@ class TestAClosedListener:
         registry = _stored_orgs(tmp_path)
 
         def died():
-            raise RuntimeError("the replica died mid-write")
+            raise SystemExit("the replica died mid-write")
 
         @contextmanager
         def dies_placing_it(*_args, **_kwargs):
             yield died
 
         monkeypatch.setattr("dfe_engine.orgs.ingest_credentials.yaml_staged", dies_placing_it)
-        with pytest.raises(RuntimeError):
+        with pytest.raises(SystemExit):
             registry.ingest_credentials.put(AGENTS)
 
         assert registry.ingest_credentials.get(AGENTS.name) is None
         assert _modes(settings, registry) == CLOSED
+
+    @pytest.mark.parametrize("fault", ["moved", "revoke", "disk"])
+    def test_a_refused_write_leaves_each_listener_as_it_was(
+        self, tmp_path, settings, monkeypatch, fault
+    ):
+        registry = _stored_orgs(tmp_path)
+        registry.token_listeners.require(["otlp"])
+        before = _modes(settings, registry)
+        real = registry.token_listeners.require
+
+        def refuse() -> None:
+            raise SecretsError("refused")
+
+        def require(listeners):
+            done = real(listeners)
+            if fault == "moved":  # by an editor, which takes no lock
+                path = tmp_path / "orgs" / "ingest-credentials" / f"{AGENTS.name}.yaml"
+                yaml_dump(AGENTS.model_dump(mode="json", exclude={"name"}), path)
+            return done
+
+        @contextmanager
+        def full(*_args, **_kwargs):
+            def place():
+                raise OSError(errno.ENOSPC, "full")
+
+            yield place
+
+        monkeypatch.setattr(registry.token_listeners, "require", require)
+        if fault == "disk":
+            monkeypatch.setattr("dfe_engine.orgs.ingest_credentials.yaml_staged", full)
+        raised = {"moved": CredentialChangedError, "revoke": SecretsError, "disk": OSError}
+
+        with pytest.raises(raised[fault]):
+            registry.ingest_credentials.put(AGENTS, revoke=refuse if fault == "revoke" else None)
+
+        assert registry.token_listeners.get() == {"otlp"}
+        if fault != "moved":
+            assert _modes(settings, registry) == before
 
     def test_an_org_enabled_again_closes_what_was_opened_while_it_was_off(self, tmp_path, settings):
         registry = _stored_orgs(tmp_path)
@@ -390,9 +435,25 @@ class TestAClosedListener:
         doc.write_text(content, encoding="utf-8")
 
         assert _modes(settings, registry) == dict.fromkeys(CLOSED, "bearer")
-        with pytest.raises(UnreadableListenersError, match="ingest-listeners doc"):
+        with pytest.raises(UnreadableListenersError, match="ingest-listeners doc") as refused:
             registry.token_listeners.release(["http"], actor="op")
+        assert not [line for line in content.splitlines() if line in str(refused.value)]
         assert doc.read_text(encoding="utf-8") == content
+
+    def test_a_disk_error_under_the_deploy_repo_is_one_to_send_again(self, tmp_path, monkeypatch):
+        crud = GitCrud(
+            GitopsRepo(local_path=str(tmp_path / "deploy"), push=False), default_registry()
+        )
+        store = TokenListenerStore(config_dir=tmp_path, crud=crud)
+        store.require(["http"])
+
+        def failing(_path):
+            raise OSError(errno.EIO, "Input/output error")
+
+        monkeypatch.setattr("dfe_engine.gitcrud.engine.yaml_load_scoped", failing)
+
+        with pytest.raises(ListNotReadError, match="Input/output error"):
+            store.get()
 
     @pytest.mark.parametrize("gitops", [False, True], ids=["config-dir", "deploy-repo"])
     @pytest.mark.parametrize("broken", ["link-loop", "file-for-a-directory"])

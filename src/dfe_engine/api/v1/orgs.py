@@ -85,6 +85,7 @@ from dfe_engine.orgs.bound_records import (
     damaged_files,
     damaged_files_naming,
     key_identifiers,
+    refuse_protected_accounts,
     revoke_org_keys,
 )
 from dfe_engine.orgs.credential_lock import CredentialLock
@@ -121,13 +122,11 @@ if TYPE_CHECKING:
     from dfe_engine.api.v1.sources import AppsSync
 
 # What a cascade has changed by the time a listener added part way through stops it.
-_NOT_DELETED = (
-    "The org was not deleted, but its accounts, keys, providers and hunts were already changed."
-)
+_NOT_DELETED = "The org was not deleted, but its accounts, keys and providers were already changed."
 _DELETE_AGAIN = "Send the delete again."
-_NOT_DISABLED = "The org was not disabled, but any hunt naming it was already updated."
+_NOT_DISABLED = "The org was not disabled."
 _DISABLE_AGAIN = "Send the request again."
-_NOT_CHANGED = "The org was not changed, but any hunt naming it was already updated."
+_NOT_CHANGED = "The org was not changed."
 
 # Writes take turns with the hunt routes, whose hunts an org write rewrites.
 router = APIRouter(prefix="/orgs", tags=["Organisations"], dependencies=[WRITE_TURN])
@@ -251,21 +250,31 @@ async def create_org(
         )
     )
 
+    try:
+        org = await _create_org(body, user, request)
+    except Exception:
+        await run_blocking(
+            functools.partial(_hunts_as_stored, registry, hunts, body.name, user.user_id)
+        )
+        raise
+    apply_review_headers(response, outcome)
+    return _org_response(org)
+
+
+async def _create_org(body: CreateOrgRequest, user: Any, request: Request) -> Org:
+    registry: OrgRegistry = request.app.state.org_registry
     lifecycle: OrgLifecycleManager = request.app.state.org_lifecycle
     try:
-        org = await lifecycle.create_org(
+        return await lifecycle.create_org(
             body.name,
             org_ids=body.org_ids,
             display_name=body.display_name,
             admin_id=user.user_id,
         )
     except DamagedRecordFileError as exc:
-        raise _not_created(exc, f"{exc}. Any hunt naming the org was already updated.") from exc
+        raise _not_created(exc, f"{exc}.") from exc
     except OrgRecordsLeftError as exc:
-        told = (
-            "what an earlier org of this name left could not be removed. Any hunt naming it "
-            "was already updated."
-        )
+        told = "what an earlier org of this name left could not be removed."
         raise _not_created(exc.__cause__ or exc, told) from exc
     # Another engine wrote the name or one of the ids since the checks above.
     except OrgExistsError as exc:
@@ -275,8 +284,25 @@ async def create_org(
         if other is None:
             raise
         raise _collision(name=body.name, org_ids=body.org_ids, other=other) from exc
-    apply_review_headers(response, outcome)
-    return _org_response(org)
+
+
+def _hunts_as_stored(registry: OrgRegistry, hunts: Any, name: str, actor: str) -> None:
+    """Store in the hunts the tenant ids the org holds now, after a change to it that failed.
+
+    A failure here is logged, so the caller is told why the change itself failed.
+    """
+    try:
+        org = registry.get(name)
+        if org is None and name in registry.unreadable():
+            return
+        tenant_ids = None if org is None else org_tenant_ids(org)
+        store_hunt_tenant_ids(hunts, name, tenant_ids, actor)
+    except Exception as exc:
+        logger.error(
+            "hunts may hold other tenant ids than their org, save the org again",
+            org=name,
+            error=str(exc),
+        )
 
 
 def _collision(*, name: str, org_ids: list[str], other: Any) -> ProblemError:
@@ -311,6 +337,7 @@ def _org_stores(request: Request) -> OrgStores:
         keys=state.api_key_store,
         accounts=state.account_store,
         providers=state.oidc_provider_registry,
+        registry=state.org_registry,
         deploy_repo=getattr(state, "gitcrud", None),
     )
 
@@ -329,9 +356,7 @@ def _create_hunts_first(
     """
     if registry.get(body.name) is not None:
         raise ProblemError(409, f"Org '{body.name}' already exists", code="conflict")
-    # Ahead of every write: the new org's tenant ids are checked against every org's.
-    registry.require_readable()
-    other = colliding_org(body.name, body.org_ids, registry.list())
+    other = registry.holder_of(body.name, body.org_ids)
     if other is not None:
         raise _collision(name=body.name, org_ids=body.org_ids, other=other)
     registry.require_explained_ids(body.name, body.org_ids or [])
@@ -595,6 +620,10 @@ def _update_in_turn(
         known = registry.get(name) is not None
         try:
             return _update_org(registry, hunts, name, body, actor)
+        except Exception:
+            if known:
+                _hunts_as_stored(registry, hunts, name, actor)
+            raise
         finally:
             # A delete takes the ids out of the hunts once, perhaps before this put them in.
             if known and (registry.being_deleted(name) or registry.get(name) is None):
@@ -625,8 +654,7 @@ def _update_org(
     except HomeOrgError as exc:
         raise ProblemError(409, str(exc), code="home_org") from exc
     if body.org_ids is not None:
-        registry.require_readable()
-        other = colliding_org(name, body.org_ids, registry.list())
+        other = registry.holder_of(name, body.org_ids)
         if other is not None:
             raise _collision(name=name, org_ids=body.org_ids, other=other)
         registry.require_explained_ids(name, body.org_ids)
@@ -710,6 +738,8 @@ async def delete_org(
     An API key, account, sign-in provider or pack record file, or a file of the org's
     admin or viewer group, that does not load answers 503, changing nothing.
 
+    An org a recovery account is bound to answers 403 ``protected_account``, changing nothing.
+
     Your org cannot be deleted, nor can an org another org's ingest credential binds or
     writes to, one owning a site another org's site forwards to, or one a fetched source
     names: each answers 409. So does any org while an ingest credential file does not
@@ -730,6 +760,20 @@ async def delete_org(
     The org's admin and viewer groups go last. When they cannot be removed the delete
     answers 500, saying the org is gone and the groups are left.
     """
+    registry: OrgRegistry = request.app.state.org_registry
+    try:
+        await _delete_org(name, user, request, response, hunts)
+    except Exception:
+        if registry.get(name) is not None:
+            await run_blocking(
+                functools.partial(_hunts_as_stored, registry, hunts, name, user.user_id)
+            )
+        raise
+
+
+async def _delete_org(
+    name: str, user: Any, request: Request, response: Response, hunts: Any
+) -> None:
     registry: OrgRegistry = request.app.state.org_registry
     groups = request.app.state.group_store
     keys = request.app.state.api_key_store
@@ -838,6 +882,7 @@ def _delete_hunts_first(
             event="org delete over a record file that does not load",
             route="/api/v1/orgs",
         )
+    refuse_protected_accounts(stores, name)
     held = registry.hold_listeners(name)
     # Holding a listener writes the deploy repo, long enough for another org's site to be made.
     refuse_bound_delete(name, registry.ingest_credentials)

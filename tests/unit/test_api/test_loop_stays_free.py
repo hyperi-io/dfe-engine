@@ -70,8 +70,9 @@ from .test_e2e_server import (
 )
 
 _PROBE = "/api/e2e/status"
-_WAIT_SECONDS = 10.0
-_PROBE_SECONDS = 5.0
+_WAIT_SECONDS = 30.0
+# A hang guard, not a time limit, and it must end before the park releases itself.
+_PROBE_SECONDS = 60.0
 # A write that ran beside the parked one would touch the repo well inside this.
 _MUST_NOT_HAPPEN_SECONDS = 0.5
 # The app's shutdown waits for every request in flight, so one that never ends fails here.
@@ -139,13 +140,10 @@ class _Park:
 def seeded(tmp_path):
     """An e2e-server process over a Kubernetes-shaped deploy repo, with every seed applied."""
     _stood_up_as_on_kubernetes(tmp_path / "deploy")
-    app = waive_reauth(
-        create_app(
-            settings=_settings(
-                tmp_path, e2e_server=True, gitops=True, deployment_target="kubernetes"
-            )
-        )
-    )
+    settings = _settings(tmp_path, e2e_server=True, gitops=True, deployment_target="kubernetes")
+    # With no ClickHouse a rules check spends this whole budget before it answers.
+    settings.clickhouse.interactive_budget_seconds = 1.0
+    app = waive_reauth(create_app(settings=settings))
     app_running = ExitStack()
     try:
         client = app_running.enter_context(TestClient(app, raise_server_exceptions=False))
@@ -331,6 +329,23 @@ def test_the_loop_answers_while_a_password_is_checked(seeded, monkeypatch, metho
     status = _assert_the_loop_answers(client, park, method, path, body, headers)
 
     assert status in (401, 403), status
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        ("/api/v1/auth/login", {"username": "admin", "password": _ADMIN_OWN_PASSWORD}),
+        ("/api/v1/auth/refresh", None),
+    ],
+    ids=["login", "refresh"],
+)
+def test_the_loop_answers_while_the_default_password_is_checked(seeded, monkeypatch, path, body):
+    client, headers = seeded
+    park = _Park.on_function(auth, "admin_on_default_password", monkeypatch)
+
+    status = _assert_the_loop_answers(client, park, "POST", path, body, headers)
+
+    assert status == 200
 
 
 def test_the_loop_answers_while_the_break_glass_switch_is_read(seeded, monkeypatch):

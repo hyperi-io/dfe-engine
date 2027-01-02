@@ -39,6 +39,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from dfe_engine.auth.store_names import store_key
@@ -291,8 +292,11 @@ class APIKeyStore:
         return [key for _path, key in found if key is not None]
 
     def readable(self) -> builtins.list[APIKey]:
-        """Every key whose file loads, sorted by name."""
-        return [key for _path, key in self._scan() if key is not None]
+        """Every key whose file loads, sorted by name. The others are logged."""
+        found = list(self._scan())
+        if damaged := [path.name for path, key in found if key is None]:
+            logger.warning("Left out API key files that do not load", files=damaged)
+        return [key for _path, key in found if key is not None]
 
     def damaged(self) -> builtins.list[Path]:
         """The key files that do not load."""

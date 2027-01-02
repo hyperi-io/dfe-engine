@@ -66,7 +66,7 @@
             }
           },
           "503": {
-            "description": "The local admin can't sign in until the deploy repo is cloned; Retry-After gives the seconds to wait",
+            "description": "The local admin can't sign in until the deploy repo is cloned and its auth settings load; Retry-After gives the seconds to wait",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -7270,7 +7270,7 @@
           "Organisations"
         ],
         "summary": "Delete Org",
-        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account, sign-in provider or pack record file, or a file of the org's\nadmin or viewer group, that does not load answers 503, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds or\nwrites to, one owning a site another org's site forwards to, or one a fetched source\nnames: each answers 409. So does any org while an ingest credential file does not\nload, because it may name the org. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nWhile it runs, an ingest credential write that depends on the org answers 409.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
+        "description": "Delete an organisation (admin only), and the ingest credentials it owns.\n\nEvery hunt naming the org loses its stored tenant ids first and keeps the name,\nso it fails as ``unknown_customers`` and holds its watermark until it is edited,\nrather than reading the rows the org left behind. A production+team posture\nroutes that hunt change to review, and the ``X-DFE-Review-Required`` header says so.\n\nAn API key, account, sign-in provider or pack record file, or a file of the org's\nadmin or viewer group, that does not load answers 503, changing nothing.\n\nAn org a recovery account is bound to answers 403 ``protected_account``, changing nothing.\n\nYour org cannot be deleted, nor can an org another org's ingest credential binds or\nwrites to, one owning a site another org's site forwards to, or one a fetched source\nnames: each answers 409. So does any org while an ingest credential file does not\nload, because it may name the org. The listeners its ingest credentials\nlist are closed first, and the delete answers 503, changing nothing, when the closed\nlist cannot record them. A listener another write adds after that check is confirmed\nlast, so a 503 there says what was already changed.\n\nThe org's tokens come off the receiver before anything is deleted, and a delete that\ncannot do that answers 503 with the org kept. Send it again to finish.\n\nWhile it runs, an ingest credential write that depends on the org answers 409.\n\nIts accounts, sign-in providers and API keys go with it, and its admin and viewer\ngroups, by name and by provider id, come off every other key. A key that named no\nother group is revoked too.\n\nThe org's admin and viewer groups go last. When they cannot be removed the delete\nanswers 500, saying the org is gone and the groups are left.",
         "operationId": "orgs.delete",
         "parameters": [
           {
@@ -10963,8 +10963,7 @@
             "hidden": false,
             "aliases": [],
             "positional": []
-          },
-          "action": "source:write"
+          }
         }
       }
     },
@@ -11452,7 +11451,7 @@
             }
           },
           "409": {
-            "description": "The list names other blocks than the field has now, because a source or a binding changed since it was read (code order_conflict, the current list in blocks)",
+            "description": "The list names other blocks than the field has now, because a source or a binding changed since it was read (code order_conflict, the current list in blocks), or the file of a bound compatibility profile doesn't load (code file_unreadable)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -11937,6 +11936,16 @@
           },
           "404": {
             "description": "No such profile is stored",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Its stored file doesn't load (code file_unreadable)",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -15969,7 +15978,7 @@
           "Rules V2"
         ],
         "summary": "Run Rule Draft",
-        "description": "Run a stored rule, or a detection that has not been saved, writing nothing.\n\nGive ``rule.name`` to run a stored rule, or one of ``rule.where_clause``,\n``rule.cel_filter``, ``rule.user_sql``, or ``rule.match`` to run that detection\nwithout creating a rule.\nThe source is read the way a sample of it is read: its own table when that\nversion is deployed, otherwise the landing table filtered to the source's\nmatch. The volume estimate and the SELECT of matching rows share the lookback\nwindow, and both are held to the orgs the caller may read. A detection the\nhunt runner would refuse, or a SELECT ClickHouse rejects, comes back with\n200 and the reason in ``sql_errors``.\n\nThe run returns source rows, so it also needs ``schema:read``, as sample-rows\ndoes, and reads only the orgs both grants reach. 403 without it.",
+        "description": "Run a stored rule, or a detection that has not been saved, writing nothing.\n\nGive ``rule.name`` to run a stored rule, or one of ``rule.where_clause``,\n``rule.cel_filter``, ``rule.user_sql``, or ``rule.match`` to run that detection\nwithout creating a rule.\nThe source is read the way a sample of it is read: its own table when that\nversion is deployed, otherwise the landing table filtered to the source's\nmatch. The volume estimate and the SELECT of matching rows share the lookback\nwindow, and both are held to the orgs the caller may read. A detection the\nhunt runner would refuse, or a SELECT ClickHouse rejects, comes back with\n200 and the reason in ``sql_errors``.\n\nThe run returns source rows, so it also needs ``schema:read``, as sample-rows\ndoes, and reads only the orgs both grants reach. 403 without it, and 403\n``org_not_granted`` for a source bound to an org the caller does not hold.",
         "operationId": "rules-v2.run",
         "requestBody": {
           "content": {
@@ -16299,7 +16308,7 @@
           "Rules V2"
         ],
         "summary": "Update Rule",
-        "description": "Replace a detection rule's label, description, severity, and detection.\n\nThe replacement is one detection form, as on create. It does not record a\nsource or a hunt. A replacement the hunt runner would refuse is 422 and the\nstored rule is left as it was.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
+        "description": "Replace a detection rule's label, description, severity, and detection.\n\nThe replacement is one detection form, as on create. The source, table and hunt\nthe stored rule records are kept. A replacement the hunt runner would refuse is\n422 and the stored rule is left as it was.\n\nA production+team write is routed to a review branch instead of the branch the\nrunner git-syncs, and the ``X-DFE-Review-Required`` header says so.",
         "operationId": "rules-v2.apply",
         "parameters": [
           {
@@ -18047,6 +18056,16 @@
               }
             }
           },
+          "409": {
+            "description": "file_unreadable: the file a named value goes in can't be read",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "422": {
             "description": "validation_error: a named value cannot be stored",
             "content": {
@@ -18161,7 +18180,7 @@
             }
           },
           "409": {
-            "description": "conflict: a named source is engine-owned and cannot be edited, or shares a match or an alias with another source",
+            "description": "conflict: a named source is engine-owned and cannot be edited, or shares a match or an alias with another source. file_unreadable: the stored table defaults can't be read, so no source was changed",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -43171,7 +43190,7 @@
           "dry_run": {
             "type": "boolean",
             "title": "Dry Run",
-            "description": "Deploy only: plan/validate DDL without applying it. Ignored otherwise.",
+            "description": "Deploy only: plan/validate DDL without applying it. True with any other action is refused with 422.",
             "default": false
           }
         },
@@ -44988,6 +45007,18 @@
             "title": "Restart Required",
             "description": "One command per app whose running process cannot take this change where it stands. Empty where the write was hot, or where a GitOps controller rolls the pod itself."
           },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why a committed change has not reached the running containers."
+          },
           "custom_env": {
             "type": "string",
             "title": "Custom Env",
@@ -45090,6 +45121,18 @@
             "type": "array",
             "title": "Restart Required",
             "description": "One command per app whose running process cannot take this change where it stands. Empty where the write was hot, or where a GitOps controller rolls the pod itself."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why a committed change has not reached the running containers."
           },
           "copied": {
             "items": {
@@ -51012,6 +51055,18 @@
             "type": "array",
             "title": "Restart Required",
             "description": "One command per app whose running process cannot take this change where it stands. Empty where the write was hot, or where a GitOps controller rolls the pod itself."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why a committed change has not reached the running containers."
           },
           "link": {
             "anyOf": [
@@ -57301,6 +57356,18 @@
             "type": "array",
             "title": "Restart Required",
             "description": "One command per app whose running process cannot take this change where it stands. Empty where the write was hot, or where a GitOps controller rolls the pod itself."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why a committed change has not reached the running containers."
           },
           "relinked": {
             "items": {
@@ -64402,7 +64469,7 @@
             "additionalProperties": true,
             "type": "object",
             "title": "Conf",
-            "description": "Settings the transform's program reads for this source, written as the integration documents them (dfe-transform-elastic sets them as _conf on each event: tz_offset, tz_map and the like). A plain map of at most 16 KiB, with no key named secret, password, token, api_key or client_secret at any depth. Only an app whose manifest declares a conf_path takes it."
+            "description": "Settings the transform's program reads for this source, written as the integration documents them (dfe-transform-elastic sets them as _conf on each event: tz_offset, tz_map and the like). A plain map of at most 16 KiB. A key named secret, password, token, api_key or client_secret is taken only at the top level, holding a reference, file:PATH or env:NAME. Only an app whose manifest declares a conf_path takes it."
           },
           "config_file": {
             "anyOf": [
@@ -66276,7 +66343,7 @@
               "stop"
             ],
             "title": "Unmatched",
-            "description": "What happens to an event nothing matches. passthrough emits it with no transform and no per-source label, so the loader lands it in the table the sink topic names. fallback runs the fallback source's transform on it. stop halts the service on it with the block unreleased.",
+            "description": "What happens to an event nothing matches. passthrough emits it with no transform and no per-source label, so the loader lands it in the table the sink topic names. fallback runs the fallback source's transform on it. stop sends it to the dead-letter topic and carries on with the others.",
             "default": "passthrough"
           },
           "fallback": {
@@ -68401,6 +68468,18 @@
             "type": "array",
             "title": "Restart Required",
             "description": "One command per app whose running process cannot take this change where it stands. Empty where the write was hot, or where a GitOps controller rolls the pod itself."
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error",
+            "description": "Why a committed change has not reached the running containers."
           }
         },
         "type": "object",

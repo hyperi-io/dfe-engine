@@ -24,7 +24,7 @@
           "events"
         ],
         "group_id": "dfe-transform-vrl",
-        "max_buffer_bytes": 67108864,
+        "max_buffer_bytes": 16777216,
         "sasl": {
           "enabled": false,
           "mechanism": "scram_sha_512",
@@ -108,7 +108,7 @@
       "default": []
     },
     "dlq": {
-      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling. scalo's type\nverbatim. With a broker in the deployment the default writes to the\n`dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
+      "description": "Where a record goes that no retry can deliver: one that is not JSON,\nthat the program fails on or that cannot be serialised, and one over the\nsink's size ceiling. With a broker in the deployment the default writes to the\n`dfe_transform_dlq` topic and falls back to NDJSON files under\n`/var/spool/scalo/dlq`, which the deployment contract declares writable.\nWith both transports `direct` it writes the files alone. A field a `dlq:`\nblock leaves out keeps this default. With `enabled: false` such a record\nis dropped and counted on `pipeline_dead_letters_dropped_total`.",
       "$ref": "#/$defs/DlqConfig",
       "default": {
         "enabled": true,
@@ -117,7 +117,6 @@
         "max_queued_bytes": 67108864,
         "batch_size": 256,
         "flush_interval_ms": 100,
-        "max_payload_bytes": 524288,
         "file": {
           "enabled": true,
           "path": "/var/spool/scalo/dlq",
@@ -210,11 +209,11 @@
           "default": "dfe-transform-vrl"
         },
         "max_buffer_bytes": {
-          "description": "Bytes of fetched records librdkafka holds ahead of the pipeline, set\nas `queued.max.messages.kbytes`. One fetch can overshoot it by up to\n`max.partition.fetch.bytes`.",
+          "description": "Bytes of fetched records librdkafka holds ahead of the pipeline, set\nas `queued.max.messages.kbytes`. One fetch can overshoot it.",
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
-          "default": 67108864
+          "default": 16777216
         },
         "sasl": {
           "$ref": "#/$defs/SaslConfig",
@@ -918,7 +917,7 @@
       }
     },
     "VrlConfig": {
-      "description": "How the VRL programs run.",
+      "description": "Limits on the VRL programs.",
       "type": "object",
       "properties": {
         "limit_scale": {
@@ -932,7 +931,7 @@
       }
     },
     "EnrichmentTableConfig": {
-      "description": "Enrichment table configuration.\n\nSupports two config formats:\n- **New (tagged):** `source` field with type-tagged enum (`file`, `mmdb`, `stix`, `sqlite`)\n- **Legacy (flat):** `path` + `key_columns` only (treated as `File` with auto format detection)",
+      "description": "Enrichment table configuration.\n\nSupports two config formats:\n- **Tagged:** `source` field with type-tagged enum (`file`, `mmdb`, `stix`, `sqlite`)\n- **Flat:** `path` + `key_columns` only (treated as `File` with auto format detection)",
       "type": "object",
       "properties": {
         "name": {
@@ -941,7 +940,7 @@
           "default": ""
         },
         "path": {
-          "description": "Path to enrichment data file (legacy flat format -- kept for backwards compat).",
+          "description": "Path to enrichment data file (flat format).",
           "type": "string",
           "default": ""
         },
@@ -1160,8 +1159,7 @@
             "null"
           ],
           "format": "uint",
-          "minimum": 0,
-          "default": 524288
+          "minimum": 0
         },
         "file": {
           "description": "File backend configuration.",

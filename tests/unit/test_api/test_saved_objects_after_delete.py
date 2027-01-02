@@ -200,6 +200,23 @@ class TestGroupDelete:
 
         assert _saved(server) == set()
 
+    def test_a_mark_that_cannot_be_cleared_still_answers_the_delete(
+        self, app, client, admin_headers, monkeypatch
+    ):
+        asked = []
+
+        def refuse(name):
+            asked.append(name)
+            raise OSError("Input/output error")
+
+        monkeypatch.setattr(app.state.group_store.deletes, "remove", refuse)
+
+        deleted = client.delete(f"{GROUPS}/ops", headers=admin_headers)
+
+        assert deleted.status_code < 300, deleted.text
+        assert app.state.group_store.get("ops") is None
+        assert asked == ["ops"]
+
     def test_holds_its_name_until_they_are_gone(self, app, client, admin_headers, server):
         server.down = True
         assert client.delete(f"{GROUPS}/ops", headers=admin_headers).status_code < 300
@@ -502,6 +519,25 @@ class TestDroppedTenantId:
         assert finished.errors
         assert _saved(server) == {*ACME, *KEPT}
         assert _marked(app)
+
+    def test_marks_of_another_kind_that_do_not_read_hold_nothing_up(
+        self, app, client, admin_headers, server, monkeypatch
+    ):
+        server.down = True
+        self._drop(client, admin_headers)
+
+        def unread() -> list[str]:
+            raise SavedObjectsLeftError("the deleted accounts")
+
+        monkeypatch.setattr(app.state.group_store.deletes, "names", unread)
+
+        server.down = False
+        finished = app.state.org_lifecycle.finish_marked_deletes(removed=[])
+
+        assert finished.errors == [
+            "the group delete marks can't be read; the engine log has the reason"
+        ]
+        assert _saved(server) == {*ACME, *KEPT} - {("org", "t-acme")}
 
 
 @pytest.mark.usefixtures("orgs")

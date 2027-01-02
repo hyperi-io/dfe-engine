@@ -110,6 +110,20 @@ def _where(fields: RuleFields, detection: dict | list[dict], **logsource: str) -
             "`process_command_line`",
             id="the_source_maps_it_to_no_column",
         ),
+        pytest.param(
+            {"process_command_line": "String"} | JSON,
+            None,
+            {"CommandLine": " "},
+            "`process_command_line`",
+            id="the_source_maps_it_to_a_blank",
+        ),
+        pytest.param(
+            {"process_command_line": "String"} | JSON,
+            None,
+            {"CommandLine": FieldTarget(json_path="a`b")},
+            "`process_command_line`",
+            id="the_source_maps_it_to_no_path",
+        ),
     ],
 )
 @pytest.mark.parametrize("product", ["windows", "linux", "macos"])
@@ -917,3 +931,24 @@ def test_a_comparison_with_a_field_the_source_holds_itself_is_not_refused():
 @pytest.mark.parametrize("name", ["", "a`b"])
 def test_a_name_no_json_path_can_spell_is_a_field_the_source_lacks(name):
     assert name not in _fields(JSON)
+
+
+def test_a_list_item_is_read_from_the_event_where_the_column_holds_no_list():
+    fields = _fields({"process_args": "String"} | JSON)
+
+    converted = _where(fields, {"a1": "+x"}, product="linux", service="auditd")
+
+    assert "_json.`process.args`, 'Array(Nullable(String))')[2]" in converted.condition
+
+
+def test_a_target_the_source_lacks_leaves_the_standard_place():
+    fields = RuleFields(
+        {"network_direction": "String"} | JSON,
+        standard="sigma",
+        steps=SHIPPED.get_map("sigma").sigma,
+        mapped={"Initiated": "gone"},
+        own={"Initiated": "gone"},
+        places={"Initiated": "network_direction"},
+    )
+
+    assert fields["Initiated"].text == "`network_direction`"

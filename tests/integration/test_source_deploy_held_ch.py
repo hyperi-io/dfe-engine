@@ -454,7 +454,8 @@ def test_a_view_is_recorded_once_its_access_rules_land(ch_client, source_name, k
         resp = stack.client.post(f"/api/v1/sources/{name}/deploy", headers=stack.headers)
         assert (resp.status_code, resp.json()["code"]) == (502, "access_rules_not_applied")
     doc = _store(stack).load_deploy_document(name)
-    assert doc is None or not doc.live_views
+    assert doc is not None
+    assert (doc.deployed_version, doc.live_views) == (None, {"ecs": ""})
 
     _deploy(stack, name)
 

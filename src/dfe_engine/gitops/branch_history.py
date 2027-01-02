@@ -9,10 +9,24 @@
 """The deploy repo's branches from one read, and the commits behind the tracked one."""
 
 import stat
+import zlib
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from scalo.logger import logger
+
+
+def damaged_object_errors() -> tuple[type[Exception], ...]:
+    """What reading a missing or damaged git object raises."""
+    from dulwich.errors import ChecksumMismatch, FileFormatException
+
+    return (KeyError, OSError, zlib.error, ChecksumMismatch, FileFormatException)
+
+
+class DamagedHistoryError(RuntimeError):
+    """A git object behind the tracked branch is missing or damaged."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +102,6 @@ class TrackedHistory:
             base: Its merge base with main, None when they share no history.
             paths: The files it changes.
         """
-        held = {path: self.blob(head, path) for path in paths}
 
         def took(commit: bytes, path: str, blob: bytes | None) -> bool:
             if self.blob(commit, path) != blob:
@@ -98,10 +111,26 @@ class TrackedHistory:
                 self.blob(parent, path) is not None for parent in self.parents(commit)
             )
 
-        return any(
-            all(took(commit, path, blob) for path, blob in held.items())
-            for commit in self.since(base)
-        )
+        def wrote(commit: bytes) -> bool:
+            # A line cut before an edit holds the old files without having written them.
+            parents = self.parents(commit)
+            return not parents or any(
+                self.blob(parent, path) != blob for parent in parents for path, blob in held.items()
+            )
+
+        try:
+            held = {path: self.blob(head, path) for path in paths}
+            return any(
+                all(took(commit, path, blob) for path, blob in held.items()) and wrote(commit)
+                for commit in self.since(base)
+            )
+        except damaged_object_errors() as exc:
+            logger.warning(
+                "A review counts as waiting: a git object it is compared by is damaged",
+                commit=head.decode(),
+                error=str(exc),
+            )
+            return False
 
     def blob(self, commit: bytes, path: str) -> bytes | None:
         """The object id of the regular file at *path* in *commit*, or None."""
@@ -120,6 +149,9 @@ class TrackedHistory:
         """What *load* makes of the file at *path* in the nearest commit where it answers, on each line of history back from the tracked head.
 
         A line that ends before such a commit adds None. Each version is loaded once.
+
+        Raises:
+            DamagedHistoryError: A version on the way can't be read.
         """
         if self._heads.tracked is None:
             return []
@@ -128,10 +160,17 @@ class TrackedHistory:
         found: list[T | None] = []
         while queue:
             commit = queue.popleft()
-            blob = self.blob(commit, path)
-            if blob not in by_blob:
-                by_blob[blob] = load(self.text(blob))
-            loaded, parents = by_blob[blob], self.parents(commit)
+            try:
+                parents = self.parents(commit)
+                blob = self.blob(commit, path)
+                if blob not in by_blob:
+                    by_blob[blob] = load(self.text(blob))
+            except damaged_object_errors() as exc:
+                raise DamagedHistoryError(
+                    f"{path} can't be read at commit {commit.decode()[:12]}: "
+                    f"a git object of it is damaged ({exc})"
+                ) from exc
+            loaded = by_blob[blob]
             if loaded is not None or not parents:
                 found.append(loaded)
                 continue

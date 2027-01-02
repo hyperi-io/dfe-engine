@@ -22,12 +22,15 @@ from dfe_engine.api.v1 import orgs as orgs_routes
 from dfe_engine.auth.api_keys import APIKeyStore
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.oidc.models import OIDCProvider
+from dfe_engine.orgs.credential_lock import CredentialLock
 from dfe_engine.settings import DFESettings, SeedOrg
 from tests.support.present import present
 from tests.support.reauth import create_app_without_reauth
+from tests.support.threads import join_or_fail, wait_until
 
 ORGS = "/api/v1/orgs"
 PASSWORD = "Correct-Horse-Battery-9"
+DAMAGED_CREDENTIAL = "org: acme\norgs: [acme]\ndefault_org: acme\nlisteners: [http]\ntoken_id: [\n"
 
 
 def _disk_full(*_args: object, **_kwargs: object) -> None:
@@ -122,21 +125,38 @@ class TestOrgDelete:
     ):
         store = app.state.api_key_store
         key, _ = store.create("both", groups=["dfe-viewers", "globex-viewers"])
-        real = APIKeyStore._write
-        revoker = threading.Thread(target=store.revoke, args=(key.short_token,))
+        real, enter = APIKeyStore._write, CredentialLock.__enter__
+        reached = threading.Event()
+        found_held: list[bool] = []
+        revoked: list[None] = []
+
+        def revoke() -> None:
+            store.revoke(key.short_token)
+            revoked.append(None)
+
+        revoker = threading.Thread(target=revoke)
+
+        def entered(lock):
+            if threading.current_thread() is revoker:
+                free = lock._thread.acquire(blocking=False)
+                if free:
+                    lock._thread.release()
+                found_held.append(not free)
+                reached.set()
+            return enter(lock)
 
         def write(self, meta):
             if meta.name == "both" and revoker.ident is None:
                 revoker.start()
-                # A revoke that has to wait is still waiting when this gives up.
-                revoker.join(1)
+                wait_until(lambda: reached.is_set() or not revoker.is_alive())
             return real(self, meta)
 
+        monkeypatch.setattr(CredentialLock, "__enter__", entered)
         monkeypatch.setattr(APIKeyStore, "_write", write)
         assert client.delete(f"{ORGS}/globex", headers=admin_headers).status_code == 204
-        revoker.join(5)
+        join_or_fail(revoker, seconds=60)
 
-        assert (revoker.ident is not None, store.get("both")) == (True, None)
+        assert (found_held, revoked, store.get("both")) == ([True], [None], None)
 
     def test_keeps_a_key_naming_a_group_whose_file_does_not_load(
         self,
@@ -332,11 +352,30 @@ class TestKeysAndTheirFiles:
         assert _bound(app=app, org="globex") == before
         assert app.state.org_registry.get("globex") is not None
 
-    def test_a_damaged_key_file_stops_only_the_create_it_could_name(
-        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, two_orgs: None
+    @pytest.mark.parametrize("kind", ["key", "credential"])
+    def test_a_damaged_file_stops_only_the_create_it_could_name(
+        self,
+        admin_headers: dict[str, str],
+        app: FastAPI,
+        client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+        two_orgs: None,
+        kind: str,
     ):
-        damaged = app.state.api_key_store._keys_dir / "broken.yaml"
-        damaged.write_text("groups: [acme-admins", encoding="utf-8")
+        directory, text = {
+            "key": (app.state.api_key_store._keys_dir, "groups: [acme-admins"),
+            "credential": (app.state.org_registry.ingest_credentials._dir, DAMAGED_CREDENTIAL),
+        }[kind]
+        damaged = directory / "broken.yaml"
+        damaged.write_text(text, encoding="utf-8")
+        real = orgs_routes.store_hunt_tenant_ids
+        hunts_written = []
+
+        def recording(hunts: Any, org: str, *args: Any) -> Any:
+            hunts_written.append(org)
+            return real(hunts, org, *args)
+
+        monkeypatch.setattr(orgs_routes, "store_hunt_tenant_ids", recording)
 
         other = client.post(ORGS, headers=admin_headers, json={"name": "beta"})
         named = client.post(ORGS, headers=admin_headers, json={"name": "acme"})
@@ -346,6 +385,7 @@ class TestKeysAndTheirFiles:
         assert named.status_code == 503, named.text
         assert "'broken.yaml'" in named.json()["detail"]
         assert app.state.org_registry.get("acme") is None
+        assert hunts_written == ["beta"]
 
     @pytest.mark.parametrize(
         ("store", "attribute"),

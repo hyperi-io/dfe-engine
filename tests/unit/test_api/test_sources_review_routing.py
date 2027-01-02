@@ -13,8 +13,6 @@ answer with the resource or a 204, so they use the review headers the hunt route
 use. A delete held for review leaves the source's topics and records alone.
 """
 
-from __future__ import annotations
-
 import pytest
 
 from dfe_engine.api.deps import _registries
@@ -29,6 +27,7 @@ from dfe_engine.source.core_sources import seed_core_sources
 from dfe_engine.source.registry import SourceRegistry
 from dfe_engine.yaml_utils import yaml_dump
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.threads import wait_until
 
 SOURCES = "/api/v1/sources"
 
@@ -100,6 +99,7 @@ def test_a_dev_create_is_saved_and_says_so(client, admin_headers, deploy_repo):
     [
         pytest.param(b"source: [x\n", id="bad-yaml"),
         pytest.param(b"- a\n", id="list"),
+        pytest.param(b"[]\n", id="empty-list"),
         pytest.param(b"description: \xff\xfe\n", id="not-utf8"),
         pytest.param(b"since: 2026-13-45\n", id="impossible-date"),
         pytest.param(b"since: !!int x\n", id="bad-int-tag"),
@@ -243,6 +243,30 @@ def test_a_production_team_save_answers_awaiting_review(
     assert _on_main(deploy_repo, "fw-logs") is (write != "create")
 
 
+@pytest.mark.parametrize("environment", ["dev", "production"])
+def test_an_update_drops_the_draft_build_once_main_holds_it(
+    client, admin_headers, deploy_repo, monkeypatch, environment
+):
+    _rebind(deploy_repo, environment="dev", mode="team")
+    assert _create(client, admin_headers).status_code == 201
+    _rebind(deploy_repo, environment=environment, mode="team", forge=_RecordingForge())
+    dropped: list[str] = []
+    monkeypatch.setattr(
+        sources_module.SourceDeploymentStore,
+        "delete_build",
+        lambda self, name, version, *, source=None: dropped.append(name),
+    )
+
+    resp = client.put(
+        f"{SOURCES}/fw-logs",
+        json={**_SOURCE, "views": [{"standard": "cim"}]},
+        headers=admin_headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert dropped == (["fw-logs"] if environment == "dev" else [])
+
+
 def test_a_delete_held_for_review_keeps_the_topics_and_the_records(
     client, admin_headers, deploy_repo, monkeypatch
 ):
@@ -373,7 +397,7 @@ def test_a_bulk_deploy_says_which_sources_go_to_review(
     assert _create(client, admin_headers).status_code == 201
     _rebind(deploy_repo, environment=environment, mode="team", forge=_RecordingForge())
 
-    async def ran(task, *args):
+    async def ran(*args, task):
         return {}
 
     monkeypatch.setattr(sources_module, "_run_source_deploy_task", ran)
@@ -391,6 +415,15 @@ def test_a_bulk_deploy_says_which_sources_go_to_review(
     assert body["review_required"] is held
     assert resp.headers.get("X-DFE-Review-Required") == ("true" if held else None)
     assert [task["source"] for task in body["deployments"]] == ["fw-logs"]
+    route = f"/api/v1/{body['deployments'][0]['operation']}"
+    operation: dict = {}
+
+    def finished() -> bool:
+        operation.update(client.get(route, headers=admin_headers).json())
+        return operation["done"]
+
+    wait_until(finished)
+    assert operation.get("error") is None, operation
 
 
 def test_a_bulk_deploy_reports_an_illegal_name_beside_the_started_one(

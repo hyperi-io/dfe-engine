@@ -25,6 +25,7 @@ from dulwich.objects import Commit
 from dulwich.repo import Repo
 
 from dfe_engine.gitcrud import GitCrud
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.hunts.deploy_repo import DeployRepoStore, read_mapping
@@ -37,7 +38,6 @@ from dfe_engine.hunts.rule_compiler import compile_hunt_queries
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry
 from dfe_engine.hunts.spec_loader import load_specs
-from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 HUNT_CONFIG = {
     "display_name": "Certutil Abuse",
@@ -213,14 +213,6 @@ class TestReadBack:
         assert (unread["name"], unread["error"]) == ("broken", UNREAD_HUNT)
         assert read["name"] == "windows_hunt"
         assert "error" not in read
-
-        # A hunt left out would let a rule it runs be deleted.
-        with pytest.raises(STORED_YAML_ERRORS):
-            hunts.hunt_names_referencing_rule("certutil")
-
-    def test_hunt_names_referencing_rule(self, hunts):
-        hunts.save("windows_hunt", dict(HUNT_CONFIG))
-        assert hunts.hunt_names_referencing_rule("certutil") == ["windows_hunt"]
 
     def test_list_rules_summarises_the_stored_docs(self, rules):
         rules.save(RULE)
@@ -454,3 +446,17 @@ class TestDirectoryBackendUnchanged:
 )
 def test_a_branch_file_the_runner_cant_load_reads_as_empty(raw, expected):
     assert read_mapping(raw) == expected
+
+
+def test_a_link_out_of_the_deploy_repo_is_never_read(crud, tmp_path):
+    hunts = _store(crud, "hunts")
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("name: h1\n", encoding="utf-8")
+    hunts.directory.mkdir(parents=True, exist_ok=True)
+    (hunts.directory / "h1.yaml").symlink_to(outside)
+
+    with pytest.raises(UnreadableResourceError, match="link out of the deploy repo"):
+        hunts.text("h1")
+    with pytest.raises(UnreadableResourceError, match="link out of the deploy repo"):
+        hunts.delete("h1", actor="test", expected="name: h1\n")
+    assert outside.read_text(encoding="utf-8") == "name: h1\n"

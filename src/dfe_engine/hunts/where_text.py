@@ -66,5 +66,6 @@ class WhereText:
         try:
             tokens = self.tokens("The condition")
             return _CLICKHOUSE.parser().parse_into(exp.Expr, tokens, self.text)[0]
-        except CallNotPermittedError, SqlglotError, RecursionError:
+        # sqlglot raises the last three on some input it can't read.
+        except CallNotPermittedError, SqlglotError, AttributeError, IndexError, RecursionError:
             return None

@@ -72,7 +72,6 @@
         "max_queued_bytes": 67108864,
         "batch_size": 256,
         "flush_interval_ms": 100,
-        "max_payload_bytes": 524288,
         "file": {
           "enabled": true,
           "path": "/var/spool/scalo/dlq",
@@ -179,7 +178,7 @@
           "default": 20000
         },
         "max_batch_bytes": {
-          "description": "Ceiling on the BYTES one receive may bring back, the inbound mirror of\n`sink.max_message_bytes`.\n\n`batch_size` bounds the record count and nothing bounds their size, so a\nproducer sending large records decides this service's memory. Applied\ntwice: as librdkafka's `fetch.max.bytes`, which the broker enforces per\nfetch, and as the byte budget every receive stops at, which the\nself-regulation governor can lower but never raise. The pod's memory\nlimit has to cover this plus the outbound records built from it.",
+          "description": "Ceiling on the BYTES one receive may bring back, the inbound mirror of\n`sink.max_message_bytes`.\n\n`batch_size` bounds the record count and nothing bounds their size, so a\nproducer sending large records decides this service's memory. Applied as\nthe byte budget every receive stops at, which the self-regulation\ngovernor can lower but never raise. The pod's memory limit has to cover\nthis plus the outbound records built from it.",
           "type": "integer",
           "format": "uint",
           "minimum": 0,
@@ -953,8 +952,7 @@
             "null"
           ],
           "format": "uint",
-          "minimum": 0,
-          "default": 524288
+          "minimum": 0
         },
         "file": {
           "description": "File backend configuration.",

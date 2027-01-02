@@ -560,7 +560,9 @@ def _validate_search_rule(
     """The ClickHouse half of ``validate_rule_from_hyperdx``, on a worker thread."""
     service, reading = _read_search_rule(body, settings, sources, measure_volume=False)
     rule_id = unique_rule_id(registry, body.saved_search_name)
-    result = _check_search_rule(service, reading, rule_id, user, request, hunts)
+    result = _check_search_rule(
+        service, reading, rule_id, user, request, hunts, action=scopes_dict["rule_validate"]
+    )
     return RuleFromSearchCheck(warnings=[*result.rule.warnings, *result.json_path_warnings])
 
 
@@ -571,6 +573,8 @@ def _check_search_rule(
     user: CurrentUser,
     request: Request,
     hunts: OptionalHuntConfigReg,
+    *,
+    action: str = scopes_dict["rule_write"],
 ):
     """Run the create pipeline on a search's SQL and refuse it as a create would.
 
@@ -584,7 +588,8 @@ def _check_search_rule(
     """
     named = {"name": reading.request.name or default_display_name(rule_id)}
     reading = replace(reading, request=reading.request.model_copy(update=named))
-    fence = preview_tenant_ids(request, user, hunts, rule_id, reading.request.hunt_name)
+    hunt_name = reading.request.hunt_name
+    fence = preview_tenant_ids(request, user, hunts, rule_id, hunt_name, action=action)
     result = service.check_reading(reading, rule_id, tenant_ids=fence)
     refuse_uncompilable(result)
     refuse_matches_everything(result)
@@ -734,7 +739,9 @@ def preview_rule(
         hunt_name=hunt_name,
         cost_window_minutes=body.cost_window_minutes,
     )
-    fence = preview_tenant_ids(request, user, hunts, body.name or "", hunt_name)
+    fence = preview_tenant_ids(
+        request, user, hunts, body.name or "", hunt_name, action=scopes_dict["rule_validate"]
+    )
     result = _rule_service(settings, sources).create_rule(svc_request, rule_id, tenant_ids=fence)
     return RulePreviewResponse(
         user_sql=result.rule.original_sql,

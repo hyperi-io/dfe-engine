@@ -1,8 +1,11 @@
 """Tests for RuleRegistry YAML identity fields."""
 
 import pytest
+from ruamel.yaml.error import YAMLError
 
-from dfe_engine.hunts.deploy_repo import EditedMeanwhileError
+from dfe_engine.gitcrud.engine import GitCrud, UnreadableResourceError
+from dfe_engine.gitops.repo import GitopsRepo
+from dfe_engine.hunts.deploy_repo import DeployRepoStore, EditedMeanwhileError
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleNotFoundError, RuleRegistry, may_store
 from dfe_engine.yaml_utils import yaml_dump_string, yaml_load_string
@@ -127,3 +130,37 @@ def test_a_delete_made_from_text_the_file_no_longer_holds_is_refused(tmp_path):
 
     registry.delete("mine", expected=registry.read("mine")[0])
     assert not file.exists()
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["[not: valid", "- a list", "where_clause: a = 1\nseverity: [1]", "", "# cut\n", "{}"],
+)
+def test_a_rule_file_holding_no_rule_is_unreadable_and_still_holds_its_name(tmp_path, text):
+    crud = GitCrud(GitopsRepo(local_path=str(tmp_path / "deploy"), push=False))
+    registry = RuleRegistry(
+        deploy_repo=DeployRepoStore(crud, "rules", environment="dev", mode="team")
+    )
+    registry.directory.mkdir(parents=True, exist_ok=True)
+    (registry.directory / "damaged.yaml").write_text(text, encoding="utf-8")
+
+    with pytest.raises(UnreadableResourceError):
+        registry.get("damaged")
+    with pytest.raises((ValueError, YAMLError)):
+        registry.read("damaged")
+    (registry.directory / "closed.yaml").mkdir()
+    with pytest.raises(UnreadableResourceError):
+        registry.read("closed")
+    (registry.directory / "closed.yaml").rmdir()
+
+    assert registry.list_rules() == []
+    assert registry.name_exists("damaged")
+
+
+def test_a_rule_whose_file_went_since_the_store_read_it_is_absent(tmp_path):
+    registry = RuleRegistry(str(tmp_path))
+    (tmp_path / "mine.yaml").write_text("where_clause: 1 = 1\n", encoding="utf-8")
+    registry._require_store().refresh()
+    (tmp_path / "mine.yaml").unlink()
+
+    assert registry.read("mine") == ("", None)

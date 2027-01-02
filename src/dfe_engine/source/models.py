@@ -745,7 +745,7 @@ class TransformDetect(BaseModel):
             "What happens to an event nothing matches. passthrough emits it with no "
             "transform and no per-source label, so the loader lands it in the table the "
             "sink topic names. fallback runs the fallback source's transform on it. stop "
-            "halts the service on it with the block unreleased."
+            "sends it to the dead-letter topic and carries on with the others."
         ),
     )
     fallback: str = Field(
@@ -870,13 +870,14 @@ SOURCE_CONF_MAX_DEPTH = 16
 """How deep a transform's ``conf`` may nest, the top-level map counting as 1."""
 
 _SOURCE_CONF_SECRET_NAMES = frozenset({"secret", "password", "token", "api_key", "client_secret"})
+_SOURCE_CONF_SECRET_REFERENCE = re.compile(r"(?:file|env):\S")
 
 
 def _check_source_conf(conf: dict[str, Any]) -> None:
     """Refuse a ``conf`` that is too big, nests too deep or names a credential.
 
-    ``conf`` is written in plain text into the transform's config, so a key that holds
-    a secret is refused at any depth, matching the app's own check at start.
+    ``conf`` is written in plain text into the transform's config, so a key that names a
+    secret takes only a reference, and only at the top level, as the app's own check does.
 
     Raises:
         ValueError: Naming the offending key path, size or depth.
@@ -900,10 +901,12 @@ def _check_conf_value(value: Any, path: str, level: int) -> None:
             raise ValueError(f"{path} nests deeper than {SOURCE_CONF_MAX_DEPTH} levels")
         for key, item in value.items():
             key_path = f"{path}.{key}"
-            if str(key).lower() in _SOURCE_CONF_SECRET_NAMES:
+            if str(key).lower() in _SOURCE_CONF_SECRET_NAMES and not (
+                level == 1 and isinstance(item, str) and _SOURCE_CONF_SECRET_REFERENCE.match(item)
+            ):
                 raise ValueError(
-                    f"{key_path} names a secret, and conf is written into the transform's "
-                    "config in plain text. Secrets are not supported here"
+                    f"{key_path} names a secret, and conf is written into the transform's config "
+                    "in plain text. Give a reference, file:PATH or env:NAME, at the top level"
                 )
             _check_conf_value(item, key_path, level + 1)
     elif isinstance(value, list):
@@ -956,8 +959,9 @@ class SourceTransform(ExternalPipeline):
         description=(
             "Settings the transform's program reads for this source, written as the "
             "integration documents them (dfe-transform-elastic sets them as _conf on each "
-            "event: tz_offset, tz_map and the like). A plain map of at most 16 KiB, with "
-            "no key named secret, password, token, api_key or client_secret at any depth. "
+            "event: tz_offset, tz_map and the like). A plain map of at most 16 KiB. A key "
+            "named secret, password, token, api_key or client_secret is taken only at the top "
+            "level, holding a reference, file:PATH or env:NAME. "
             "Only an app whose manifest declares a conf_path takes it."
         ),
     )

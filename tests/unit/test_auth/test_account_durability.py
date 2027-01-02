@@ -407,6 +407,22 @@ def test_hydrate_restores_accounts_from_deploy_repo(tmp_path):
     assert present(fresh.get("kaz")).password_hash == _HASH_B
 
 
+def test_hydrate_leaves_every_account_where_the_folder_cannot_be_listed(tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root lists a directory of any mode")
+    gc = _gc(tmp_path)
+    _publish_seed(gc, _account(username="kaz", password_hash=_HASH_B))
+    live = _live(tmp_path, _account(username="admin", password_hash=_HASH_A))
+    folder = gc.repo_path / gc.resource_class(ad.ACCOUNTS_CLASS).directory
+    folder.chmod(0)
+    try:
+        assert ad.hydrate_from_deploy_repo(gc, live) == 0
+    finally:
+        folder.chmod(0o755)
+
+    assert present(live.get("admin")).password_hash == _HASH_A
+
+
 def test_hydrate_is_a_noop_when_gitops_disabled(tmp_path):
     fresh = AccountStore(tmp_path / "accounts")
     assert ad.hydrate_from_deploy_repo(None, fresh) == 0
@@ -753,6 +769,94 @@ def test_a_start_leaves_a_live_account_file_that_does_not_load(tmp_path):
     assert path.read_text(encoding="utf-8") == _BAD_DATE
 
 
+def test_a_start_passes_over_a_file_whose_name_no_account_can_have(tmp_path):
+    gc = _gc(tmp_path)
+    _publish_seed(gc, _account())
+    gc.repo.publish({"governance/rbac/accounts/_draft.yaml": f"password_hash: {_HASH_A}\n"}, "x")
+    live = AccountStore(tmp_path / "live")
+
+    assert ad.hydrate_from_deploy_repo(gc, live) == 1
+    assert [account.username for account in live.list()] == ["admin"]
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        b"enabled: true\n",
+        f"password_hash: {_HASH_B}\ngroups: 7\n".encode(),
+        b'password_hash: "$2b$12$\xff"\n',
+        b"# none\n",
+    ],
+    ids=["no-hash", "bad-groups", "not-utf-8", "no-content"],
+)
+def test_a_kept_password_waits_until_the_whole_account_file_loads(tmp_path, broken):
+    gc = _gc(tmp_path)
+    _publish_seed(gc, _account())
+    rel = "governance/rbac/accounts/admin.yaml"
+    (gc.repo_path / rel).write_bytes(broken)
+    porcelain.add(str(gc.repo_path), paths=[str(gc.repo_path / rel)])
+    porcelain.commit(str(gc.repo_path), message=b"edit", author=b"t <t@t>", committer=b"t <t@t>")
+    live = _live(tmp_path, _account())
+
+    ad.hydrate_from_deploy_repo(gc, live)
+    ad.settle_kept_passwords(gc, live)
+    kept = (present(live.get("admin")).password_hash, dict(live.unsettled))
+    gc.repo.publish({rel: f"password_hash: {_HASH_B}\n"}, "repair")
+    ad.settle_kept_passwords(gc, live)
+
+    assert kept == (_HASH_A, {"admin": _HASH_A})
+    assert (present(live.get("admin")).password_hash, live.unsettled) == (_HASH_B, {})
+
+
+@pytest.mark.parametrize("settling", [False, True], ids=["start", "settle"])
+@pytest.mark.parametrize("change", ["reset", "sign_out"])
+def test_an_account_changed_while_its_password_is_read_keeps_the_change(
+    tmp_path, monkeypatch, change, settling
+):
+    gc = _gc(tmp_path)
+    _publish_seed(gc, _account(password_hash=_HASH_B))
+    live = _live(tmp_path, _account())
+    name = "password_on_main" if settling else "password_at_start"
+    read = getattr(ad, name)
+
+    def meanwhile(*args):
+        found = read(*args)
+        if change == "reset":
+            live.reset_password("admin", "Correct-Horse-Battery-9")
+        else:
+            live.end_sessions("admin")
+        return found
+
+    monkeypatch.setattr(ad, name, meanwhile)
+    if settling:
+        live.unsettled["admin"] = _HASH_A
+        ad.settle_kept_passwords(gc, live)
+    else:
+        ad.hydrate_from_deploy_repo(gc, live)
+
+    account = present(live.get("admin"))
+    assert account.session_generation > _account().session_generation
+    if change == "reset":
+        assert live.verify_password("admin", "Correct-Horse-Battery-9")
+    else:
+        assert account.password_hash == _HASH_B
+
+
+def test_a_review_of_another_setting_does_not_hold_back_the_breakglass_password(tmp_path):
+    gc = _gc(tmp_path)
+    file = breakglass.PASSWORD_FILE.path(gc)
+    section = "breakglass:\n  password_hash: {}\n"
+    gc.repo.publish({file: section.format(_HASH_A)}, "set")
+    tokens = f"{section.format(_HASH_A)}recovery_tokens: {{}}\n"
+    gc.repo.publish({file: tokens}, "tokens", branch="dfe/governance/tokens")
+    gc.repo.publish({file: section.format(_HASH_B)}, "rotate")
+    live = _breakglass_live(tmp_path, _HASH_A)
+
+    breakglass.seed(live, GroupStore(tmp_path / "groups"), gc, "")
+
+    assert present(live.get("breakglass")).password_hash == _HASH_B
+
+
 # -- A session end reaches the deploy repo --------------------
 
 
@@ -945,7 +1049,7 @@ def test_breakglass_hash_commits_straight_to_main_in_dev(tmp_path):
 
 
 @pytest.mark.parametrize("mint_password", ["", "first-boot-password"])
-@pytest.mark.parametrize("broken", [_BAD_DATE, "breakglass: off\n"])
+@pytest.mark.parametrize("broken", [_BAD_DATE, "breakglass: off\n", "[]\n"])
 def test_a_breakglass_password_behind_a_broken_file_with_no_hash_settles_once_it_is_repaired(
     tmp_path, broken, mint_password
 ):

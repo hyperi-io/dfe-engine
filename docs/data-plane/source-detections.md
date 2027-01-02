@@ -230,7 +230,7 @@ Accepted residual: the runner keeps the hunts it loaded until its next reload (`
 
 A rule condition may not name `_org_id`, or read it through `*` or `COLUMNS('...')`, because the hunt picks the orgs: name them in its `customers`. A field of the record called `_org_id` is read as `_json._org_id`. A hunt's direct `query` is not a rule condition and may name it.
 
-A caller who isn't granted every org may name only orgs their `hunt:write` reaches, else the write answers 403 `org_not_granted`. An edit that leaves the customers as stored is allowed.
+A caller who isn't granted every org may name only orgs their `hunt:write` reaches, else the write answers 403 `org_not_granted`. Changing, deleting or running a stored hunt needs every org it reads, so a hunt that names no org takes a grant over every org.
 
 ## Lookup databases
 

@@ -23,7 +23,7 @@ import json
 import math
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import batched
 from typing import TYPE_CHECKING, Any
@@ -273,7 +273,7 @@ class RuleGroup:
             return self.pieces(some, orgs, apart=apart)
         where = [self._events(orgs)]
         if self.log_source != Constant(True):
-            where.append(write_condition(self.log_source, self.fields))
+            where.append(f"({write_condition(self.log_source, self.fields)})")
         own = () if self.timestamp_field in DETECTION_TIME_COLUMNS else (self.timestamp_field,)
         written = write_batches(
             {rule_id: self.rules[rule_id].condition for rule_id in some},
@@ -579,13 +579,14 @@ def fewer_may_run(error: Exception) -> bool:
     return _in_the_rules(error) or is_too_big(error)
 
 
-def fault_message(error: Exception, *, names_orgs: bool = False) -> str:
+def fault_message(error: Exception, *, orgs: Collection[str] = ()) -> str:
     """What a miss says of *error*, which every org that shares the rule can read.
 
-    ClickHouse may quote the statement, so one that *names_orgs* gives its code alone.
+    ClickHouse may quote the statement, so text that names one of several *orgs* gives way
+    to its code.
     """
     if isinstance(error, ClickHouseError):
-        if names_orgs:
+        if len(orgs) > 1 and any(quote_literal(org) in str(error) for org in orgs):
             return f"ClickHouse stopped with code {parse_code(error)}; the log has the reason"
         return caller_message(error)
     return f"the runner failed with {type(error).__name__}; its log has the reason"
@@ -769,7 +770,8 @@ class PartQueue:
             except HuntFaultError:
                 raise
             except Exception as exc:
-                self._failed(part, exc, calls)
+                if self._failed(part, exc, calls):
+                    continue
                 self._spent += self._clock() - began
                 if self._left and self._spent >= self._patience and not self._timed(part):
                     if self._set_apart(part, exc, calls):
@@ -865,8 +867,12 @@ class PartQueue:
         self._spent, self._put_back = 0.0, 0
         return True
 
-    def _failed(self, part: Part, error: Exception, calls: Calls) -> None:
-        """Cut up the part that failed, put it back until another has run, or end it."""
+    def _failed(self, part: Part, error: Exception, calls: Calls) -> bool:
+        """Cut up the part that failed, put it back until another has run, or end it.
+
+        Returns:
+            Whether one org was set apart instead, which starts the patience again.
+        """
         try:
             calls.probe(part)
         except Exception as down:
@@ -884,16 +890,16 @@ class PartQueue:
             self.refused |= refused
             self.missed |= refused
             self._put_back = 0
-            return
+            return False
         if part not in self._back and self._set_apart(part, error, calls):
-            return
+            return True
         ran = self._ran
         if ran is None and passed_its_own_limit(error) and not part.apart:
             self._put_back += 1
             if self._put_back > len(self._left):
                 raise shortage(error) from error
             self._left.rotate(-1)
-            return
+            return False
         missed: list[Mapping[str, Miss]] = []
         fault = tried_alone(
             lambda: missed.append(calls.run(part)),
@@ -902,5 +908,6 @@ class PartQueue:
             again=part not in self._back and not part.apart,
         )
         if fault is not None:
-            missed = [{part.rule_ids[0]: Miss(fault_message(fault, names_orgs=bool(part.orgs)))}]
+            missed = [{part.rule_ids[0]: Miss(fault_message(fault, orgs=part.group.tenant_ids))}]
         self._end(missed[0])
+        return False

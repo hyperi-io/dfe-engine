@@ -375,6 +375,15 @@ class TestAStrandedLoadTopic:
         assert bus.deleted == ["syslog_load"]
         assert bus.described == ["dfe-transform-vector-syslog"]
 
+    def test_a_lookup_the_broker_does_not_answer_is_pending(self, monkeypatch):
+        bus = _StrandedBus("syslog_load", unread=0)
+        answers = iter([bus.present])
+        monkeypatch.setattr(bus, "list_topic_names", lambda **_kw: next(answers))
+
+        topics = self._deploy(monkeypatch, bus, gc=_DeployRepo())
+
+        assert (topics.removed, topics.pending) == ([], ["syslog_load"])
+
     def test_a_live_member_in_the_transforms_group_keeps_a_drained_topic(self, monkeypatch):
         # Gone from the deploy repo, but its pod still runs until Argo syncs and it drains.
         bus = _StrandedBus("syslog_load", unread=0, writer=("stable", 1))

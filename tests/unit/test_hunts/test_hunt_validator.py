@@ -36,6 +36,7 @@ _NO_SOURCE = "Either 'global_source_table_name' or per-rule 'source_table_name'"
         ("customers", "customer1", "Customers list is missing or invalid"),
         ("cron", "*/5 * * * *,0 */6 * * *", r"Invalid 'cron' '\*/5"),
         ("cron", "banana", "Invalid .cron. .banana"),
+        ("cron", ["5m", ""], "Invalid .cron.: each entry"),
         (
             "rules",
             [{"rule_name": "rule1", "initial_checkpoint_lookback_minutes": 0}],

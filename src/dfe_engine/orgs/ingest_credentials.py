@@ -254,8 +254,10 @@ class IngestCredentialRegistry:
     credential, the listeners a write is about to take it off and what an edit leaves in its
     place. It returns every listener something stops being accepted on, and raises to refuse
     the write. ``revoking`` is called with a credential whose edit stops one, before it is stored, and
-    raises to refuse the write. ``lock`` is held from the last look at the stored record
-    until it is replaced or removed, and every engine on this directory takes the same one.
+    raises to refuse the write. ``reopening`` is called with the listeners a write closed
+    and was then refused, and returns those still closed. ``lock`` is held from the last
+    look at the stored record until it is replaced or removed, and every engine on this
+    directory takes the same one.
     """
 
     def __init__(
@@ -266,6 +268,7 @@ class IngestCredentialRegistry:
         listing: Callable[[IngestCredential, frozenset[IngestListener]], frozenset[IngestListener]],
         unlisting: Callable[..., frozenset[IngestListener]],
         revoking: Callable[[IngestCredential], None],
+        reopening: Callable[[frozenset[IngestListener]], frozenset[IngestListener]],
         lock: AbstractContextManager[object],
     ) -> None:
         self._lock = lock
@@ -276,6 +279,7 @@ class IngestCredentialRegistry:
         self._listing = listing
         self._unlisting = unlisting
         self._revoking = revoking
+        self._reopening = reopening
         self._broken: set[str] = set()
 
     def get(self, name: str) -> IngestCredential | None:
@@ -319,6 +323,10 @@ class IngestCredentialRegistry:
                     )
         self._broken = broken
         return found, frozenset(broken)
+
+    def damaged(self) -> builtins.list[Path]:
+        """The credential files that do not load."""
+        return [self._dir / f"{name}.yaml" for name in sorted(self.scan()[1])]
 
     def owned_by(self, org: str) -> builtins.list[IngestCredential]:
         """The credentials *org* owns, sorted by id."""
@@ -403,8 +411,11 @@ class IngestCredentialRegistry:
         admit: Callable[[], None] | None = None,
         revoke: Callable[[], None] | None = None,
         close: bool = True,
+        left_closed: Callable[[frozenset[IngestListener]], None] | None = None,
     ) -> frozenset[IngestListener]:
         """Create or replace *credential*, closing the listeners it adds first.
+
+        A write that is refused opens again what it closed, where the list can be written.
 
         Args:
             credential: The credential to store.
@@ -416,6 +427,7 @@ class IngestCredentialRegistry:
             revoke: Called after ``admit``, to take a token off before the record drops it.
             close: False leaves the closed list as it is, for a writer who may not change
                 it, and ``admit`` then has to refuse a listener that needs no token.
+            left_closed: Called with the listeners a refused write could not open again.
 
         Returns:
             The listeners that needed no token until this write.
@@ -445,16 +457,16 @@ class IngestCredentialRegistry:
         added = frozenset(credential.listeners) - frozenset(held.listeners if held else ())
         # Written out first, so a disk that refuses the record closes nothing. It takes its
         # place after the list is stored, so a crash between the two leaves listeners closed.
-        with yaml_staged(record, self._path(credential)) as place:
-            # A refused write closes no listener.
+        with yaml_staged(record, self._path(credential)) as place, self._lock:
+            self._require_unmoved(credential.name, held)
             if admit is not None:
-                with self._lock:
-                    self._require_unmoved(credential.name, held)
-                    admit()
+                admit()
+            # Under the lock, so no other write can rely on a listener this one opens again.
             closed = self._listing(credential, added) if close else frozenset()
-            with self._lock:
+            try:
                 self._require_unmoved(credential.name, held)
-                if admit is not None:
+                if closed and admit is not None:
+                    # Storing the list can bring in a source delete merged on the forge.
                     admit()
                 if revoke is not None:
                     revoke()
@@ -464,14 +476,7 @@ class IngestCredentialRegistry:
                             f"Ingest credential '{credential.name}' changed"
                         )
                 if stops:
-                    self._revoking(credential)
-                    # A writer that takes no lock, such as an editor, may have changed it.
-                    try:
-                        self._require_unmoved(credential.name, held)
-                    except CredentialChangedError:
-                        # The revoke narrowed the other write's listeners too.
-                        self._changed(credential.org)
-                        raise
+                    self._narrow(credential, held)
                 try:
                     place()
                 except OSError as exc:
@@ -480,8 +485,23 @@ class IngestCredentialRegistry:
                     raise RecordNotChangedError(
                         f"Ingest credential '{credential.name}' not stored"
                     ) from exc
+            except Exception:
+                left = self._reopening(closed)
+                if left and left_closed is not None:
+                    left_closed(left)
+                raise
         self._changed(credential.org)
         return closed
+
+    def _narrow(self, credential: IngestCredential, held: IngestCredential | None) -> None:
+        """Take the token off the listeners *credential* drops, putting it back where that fails."""
+        try:
+            self._revoking(credential)
+            # A writer that takes no lock, such as an editor, may have changed it.
+            self._require_unmoved(credential.name, held)
+        except Exception:
+            self._changed(credential.org)
+            raise
 
     def delete(
         self,

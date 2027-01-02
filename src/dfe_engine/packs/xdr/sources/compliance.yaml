@@ -7,13 +7,26 @@ description: TLS check results, scan summaries and product records, whichever sh
 # or syslog app name, so this one takes its records first.
 match:
   any:
-    # hyperi-agent: the dataset as a tag, the syslog message id with no tag, or over OTLP.
-    - { field: _tags.hyperi.dataset, operator: equals, value: hyperi.compliance }
+    # hyperi-agent: its own report, or the Windows channel it read. The dataset is a tag, the
+    # syslog message id with no tag, or an OTLP attribute. Each is "not (neither name)", as in linux.
     - all:
-        - { field: msgid, operator: equals, value: hyperi.compliance }
+        - { field: _tags.hyperi.dataset, operator: not_equals, value: hyperi.compliance }
+        - { field: _tags.hyperi.dataset, operator: not_equals, value: windows.hyperi_compliance }
+      negate: true
+    - all:
+        - all:
+            - { field: msgid, operator: not_equals, value: hyperi.compliance }
+            - { field: msgid, operator: not_equals, value: windows.hyperi_compliance }
+          negate: true
         - { field: _tags.hyperi.dataset, operator: exists, negate: true }
-    - { field: attributes.hyperi_dataset, operator: equals, value: hyperi.compliance }
-    - { field: LogAttributes.hyperi_dataset, operator: equals, value: hyperi.compliance }
+    - all:
+        - { field: attributes.hyperi_dataset, operator: not_equals, value: hyperi.compliance }
+        - { field: attributes.hyperi_dataset, operator: not_equals, value: windows.hyperi_compliance }
+      negate: true
+    - all:
+        - { field: LogAttributes.hyperi_dataset, operator: not_equals, value: hyperi.compliance }
+        - { field: LogAttributes.hyperi_dataset, operator: not_equals, value: windows.hyperi_compliance }
+      negate: true
     # The record as the whole event, which is what an HTTPS post of it is. Its class is a
     # compliance finding or a product's lifecycle record.
     - all:
@@ -43,6 +56,7 @@ match:
     - all:
         - { field: body, operator: starts_with, value: "<Event " }
         - { field: body, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
+        - { field: attributes.hyperi_dataset, operator: exists, negate: true }
     - all:
         - { field: EventXML, operator: starts_with, value: "<Event " }
         - { field: EventXML, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
@@ -55,6 +69,7 @@ match:
     - all:
         - { field: Body, operator: starts_with, value: "<Event " }
         - { field: Body, operator: includes, value: <Channel>HyperI-Compliance</Channel> }
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
         - { field: LogAttributes, operator: exists }
     # Fluent Bit's XML in a JSON object, matched from the key to the channel's provider.
     - all:
@@ -62,14 +77,17 @@ match:
         - field: Body
           operator: includes
           value: "\"System\":\"<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='HyperI-Compliance'"
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
         - { field: LogAttributes, operator: exists }
     - all:
         - { field: Body, operator: starts_with, value: "{" }
         - { field: Body, operator: includes, value: '"Channel":"HyperI-Compliance"' }
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
         - { field: LogAttributes, operator: exists }
     - all:
         - { field: Body, operator: starts_with, value: "{" }
         - { field: Body, operator: includes, value: '"channel":"HyperI-Compliance"' }
+        - { field: LogAttributes.hyperi_dataset, operator: exists, negate: true }
         - { field: LogAttributes, operator: exists }
 schema:
   meta_schema: meta/elastic/ecs

@@ -373,7 +373,8 @@ async def recover_admin(
         breakglass_account = bound_account(request, user.user_id)
         if breakglass_account is None or session_ended(breakglass_account, claims):
             raise _session_ended()
-        if not breakglass.is_enabled(getattr(request.app.state, "gitcrud", None)):
+        gitcrud = getattr(request.app.state, "gitcrud", None)
+        if not await run_blocking(breakglass.is_enabled, gitcrud):
             raise ProblemError(
                 403, "The break-glass account is turned off", code="breakglass_disabled"
             )

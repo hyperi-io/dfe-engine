@@ -426,6 +426,16 @@ def test_a_create_only_write_in_a_batch_is_refused(wired, branch):
         gc.put("rules", "x", {"where_clause": "a = 1"}, "alice", branch=branch, create_only=True)
 
 
+@pytest.mark.parametrize("name", ["auth.lock", "a..b", "x...lock"])
+def test_a_branch_of_a_name_git_would_refuse_can_be_stored(tmp_path, name):
+    branch = pr_branch_name("rules", f"rules/{name}", "id")
+
+    assert ".." not in branch
+    assert not [part for part in branch.split("/") if part.endswith(".lock")]
+    with Repo.init(str(tmp_path)) as repo:
+        repo.refs[Ref(f"refs/heads/{branch}".encode())] = ObjectID(b"0" * 40)
+
+
 @pytest.mark.parametrize("name_of", [create_branch_name, lambda c, r: pr_branch_name(c, r, "id")])
 def test_a_long_name_has_a_branch_of_its_own_that_git_can_store(tmp_path, name_of):
     names = [name_of("rules", "core/" + "a" * 250 + last) for last in "xy"]

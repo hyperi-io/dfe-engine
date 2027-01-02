@@ -51,10 +51,15 @@ def takes(match: SourceMatch, dataset: str) -> bool:
     return match.operator == "exists" and match.field in BEATS_DATASET_FIELDS
 
 
-def overlaps(crud: GitCrud, covers: Mapping[str, Sequence[str]]) -> list[str]:
-    """Return one line for each deployed source that matches a dataset one in *covers* takes."""
+def overlaps(crud: GitCrud, covers: Mapping[str, Sequence[str]], own: Collection[str]) -> list[str]:
+    """Return one line for each deployed source that matches a dataset one in *covers* takes.
+
+    The pack orders its *own* sources, so two of those are no overlap.
+    """
     found: list[str] = []
     for name in crud.list("sources") if covers else ():
+        if name in own:
+            continue
         try:
             source = Source.model_validate(crud.get("sources", name))
             match = source.match
@@ -63,7 +68,7 @@ def overlaps(crud: GitCrud, covers: Mapping[str, Sequence[str]]) -> list[str]:
         if source.deployed_version is None or source.state != "active" or match is None:
             continue
         for mine, datasets in covers.items():
-            shared = [dataset for dataset in datasets if name != mine and takes(match, dataset)]
+            shared = [dataset for dataset in datasets if takes(match, dataset)]
             if shared:
                 found.append(
                     f"sources/{mine} and sources/{name} both match {', '.join(shared)}: the one "

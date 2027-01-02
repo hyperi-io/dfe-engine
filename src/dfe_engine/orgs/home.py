@@ -12,11 +12,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ruamel.yaml.error import YAMLError
-
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
 from dfe_engine.gitcrud.engine import ResourceNotFoundError
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load
 
 if TYPE_CHECKING:
     from dfe_engine.gitcrud.engine import GitCrud
@@ -48,7 +46,7 @@ class HomeOrgStore:
             if not (self._path.is_file()):
                 return {}
             return yaml_load(source=self._path) or {}
-        except (OSError, YAMLError) as exc:
+        except (OSError, *STORED_YAML_ERRORS) as exc:
             raise ValueError(
                 f"The your-organisation doc can't be read: {type(exc).__name__}"
             ) from exc

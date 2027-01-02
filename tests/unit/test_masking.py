@@ -294,3 +294,8 @@ class TestCredentialName:
     def test_no_name_scalo_lists_holds_an_overmatched_word(self):
         listed = {word for term in SENSITIVE_FIELDS for word in masking.words(term)}
         assert listed.isdisjoint(masking.OVERMATCHED_WORDS)
+
+
+@pytest.mark.parametrize("name", ["", "-", "\u65e5"])
+def test_a_name_with_no_word_is_no_credential(name):
+    assert masking.credential_name(name, "alert_channels") is False

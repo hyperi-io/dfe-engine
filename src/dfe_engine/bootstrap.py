@@ -34,16 +34,30 @@ def _seed_stamp() -> str:
     return f"dfe-engine {__version__}"
 
 
-def _copy_seed(*, schemas_dir: Path, seed_dir: Path) -> None:
-    """Copy every entry from the seed directory into the schemas directory, bar the ones it never takes."""
+def _copy_seed(*, schemas_dir: Path, seed_dir: Path) -> bool:
+    """Copy every entry from the seed directory into the schemas directory, bar the ones it never takes.
+
+    Returns:
+        Whether every entry was copied. One that can't be is logged, and the others are still copied.
+    """
+    copied = True
     for entry in sorted(seed_dir.iterdir()):
         if entry.name in SEED_SKIPPED:
             continue
         destination = schemas_dir / entry.name
-        if entry.is_dir():
-            shutil.copytree(dirs_exist_ok=True, dst=destination, src=entry)
-        else:
-            shutil.copy2(dst=destination, src=entry)
+        try:
+            if entry.is_dir():
+                shutil.copytree(dirs_exist_ok=True, dst=destination, src=entry)
+            else:
+                shutil.copy2(dst=destination, src=entry)
+        except OSError as exc:
+            copied = False
+            logger.error(
+                "a schema seed entry can't be copied, so the next start seeds again",
+                path=str(destination),
+                error=str(exc),
+            )
+    return copied
 
 
 def _ensure_dir(*, path: Path) -> None:
@@ -68,13 +82,21 @@ def pending_seed(settings: DFESettings) -> Path | None:
 
 def _seed_dir() -> Path:
     """The image's seed tree."""
-    return Path(os.environ.get(SEED_DIR_ENV_VAR, DEFAULT_SCHEMAS_SEED_DIR))
+    return Path(os.environ.get(SEED_DIR_ENV_VAR, "").strip() or DEFAULT_SCHEMAS_SEED_DIR)
 
 
 def _seeded_by(schemas_dir: Path) -> str:
-    """The stamp of the engine that last seeded *schemas_dir*, or empty."""
+    """The stamp of the engine that last seeded *schemas_dir*, or empty where nothing readable says."""
     marker = schemas_dir / SEED_MARKER_NAME
-    return marker.read_text().strip() if marker.exists() else ""
+    try:
+        return marker.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning(
+            "the schema seed marker can't be read", path=str(marker), error=type(exc).__name__
+        )
+        return ""
 
 
 def ensure_storage(*, settings: DFESettings) -> None:
@@ -105,10 +127,20 @@ def ensure_storage(*, settings: DFESettings) -> None:
         logger.warning(f"Schema seed {str(seed_dir)!r} not found; leaving schemas dir empty")
         return
 
-    _copy_seed(schemas_dir=schemas_dir, seed_dir=seed_dir)
-    (schemas_dir / SEED_MARKER_NAME).write_text(f"{stamp}\n")
+    copied = _copy_seed(schemas_dir=schemas_dir, seed_dir=seed_dir)
     # Anything read before this seed came from the old tree.
     clear_schema_caches()
+    if not copied:
+        return
+    marker = schemas_dir / SEED_MARKER_NAME
+    try:
+        marker.write_text(f"{stamp}\n")
+    except OSError as exc:
+        logger.error(
+            "the schema seed marker can't be written, so the next start seeds again",
+            path=str(marker),
+            error=type(exc).__name__,
+        )
     if seeded_by:
         logger.info(f"Re-seeded schemas over a tree seeded by {seeded_by!r}; now {stamp!r}")
         return

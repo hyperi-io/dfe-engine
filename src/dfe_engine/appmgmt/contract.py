@@ -33,7 +33,13 @@ from typing import Any
 from scalo.grippo import MASK_VALUE, mask_url_userinfo
 from scalo.logger import logger
 
-from dfe_engine.appmgmt.appconfig import CONFIG_ROOT, ENV_ROOT, custom_env, render_custom_env
+from dfe_engine.appmgmt.appconfig import (
+    CONFIG_ROOT,
+    ENV_ROOT,
+    OverlayConflictError,
+    custom_env,
+    render_custom_env,
+)
 from dfe_engine.appmgmt.catalogue import APP_CATALOGUE, DEPLOY_SERVICE_PATH
 from dfe_engine.gitcrud.engine import del_path, flatten, get_path, set_path
 from dfe_engine.manifest import ManifestError, manifest_path
@@ -149,6 +155,10 @@ _MAX_DEPTH = 25
 
 class ContractError(ManifestError):
     """Raised when a mounted contract is there but cannot be read."""
+
+
+class UnjudgedOverlayError(ContractError, OverlayConflictError):
+    """Raised when an overlay can't be judged, so a reconcile skips that app alone."""
 
 
 class MaskedValueError(ValueError):
@@ -534,9 +544,7 @@ def _branches(node: Any, root: dict) -> list[dict]:
     out = [resolved]
     for keyword in ("anyOf", "oneOf", "allOf"):
         for branch in resolved.get(keyword) or ():
-            target = _deref(branch, root)
-            if target.get("type") != "null":
-                out.append(target)
+            out += [found for found in _branches(branch, root) if found.get("type") != "null"]
     return out
 
 
@@ -1356,6 +1364,13 @@ def config_defaults(schema: dict) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for name, child in props.items():
             below = base.get(name, MISSING) if isinstance(base, dict) else MISSING
+            # A section its parent's default leaves out is one the app runs without.
+            if (
+                isinstance(base, dict)
+                and name not in base
+                and "default" not in _deref(child, schema)
+            ):
+                continue
             value = build(child, below, depth + 1)
             if not isinstance(value, _Missing):
                 out[name] = value
@@ -1364,7 +1379,8 @@ def config_defaults(schema: dict) -> dict[str, Any]:
         return out if out or isinstance(base, dict) else MISSING
 
     found = build(schema, MISSING, 0)
-    return found if isinstance(found, dict) else {}
+    # The schema is held between requests, so a caller merges into its own copy.
+    return copy.deepcopy(found) if isinstance(found, dict) else {}
 
 
 def _catalogue_lists(capabilities: list[Any], key: str) -> dict[str, list[Any]]:
@@ -1502,14 +1518,15 @@ def _schema_child(node: dict | None, key: str, root: dict) -> dict | None:
     """The schema a mapping holds its ``key`` to, or None where the schema does not say."""
     if node is None:
         return None
+    found: list[dict] = []
     for branch in _branches(node, root):
-        props = branch.get("properties")
-        if isinstance(props, dict) and key in props:
-            return _deref(props[key], root)
-        extra = branch.get("additionalProperties")
-        if isinstance(extra, dict):
-            return _deref(extra, root)
-    return None
+        child = (branch.get("properties") or {}).get(key, branch.get("additionalProperties"))
+        if isinstance(child, dict):
+            found.append(_deref(child, root))
+    if len(found) > 1:
+        # Each variant of a tagged enum holds the key to its own schema.
+        return {"anyOf": found}
+    return found[0] if found else None
 
 
 def _schema_items(node: dict | None, root: dict) -> dict | None:
@@ -1554,6 +1571,9 @@ def _takes_null(node: dict, root: dict) -> bool:
         return True
     if "const" in node:
         return node["const"] is None
+    unions = [branch for key in ("anyOf", "oneOf") for branch in node.get(key) or ()]
+    if any(_takes_null(_deref(branch, root), root) for branch in unions):
+        return True
     return not any(key in node for key in _CONSTRAINING)
 
 
@@ -1623,8 +1643,24 @@ def _stated_types(node: dict, root: dict) -> set[str]:
     return named
 
 
+def _closed_set(value: Any, node: dict, root: dict) -> list[Any]:
+    """The values ``node`` offers in place of ``value``, empty where it takes it or offers none."""
+    offered: list[Any] = []
+    for branch in _branches(node, root):
+        if "anyOf" in branch or "oneOf" in branch or "allOf" in branch:
+            continue
+        named = _stated_types(branch, root)
+        if named and not any(_is_json_type(value, name) for name in named):
+            continue
+        values = [branch["const"]] if "const" in branch else branch.get("enum")
+        if not values or value in values:
+            return []
+        offered += values
+    return offered
+
+
 def _refused_shapes(value: Any, node: dict | None, root: dict, path: str) -> dict[str, str]:
-    """Each path in ``value`` holding a type its schema does not take, or an unnamed key it refuses.
+    """Each path in ``value`` holding a type, a value or an unnamed key its schema refuses.
 
     Reaches inside maps and lists, which the option walk takes as one value each.
     """
@@ -1634,6 +1670,8 @@ def _refused_shapes(value: Any, node: dict | None, root: dict, path: str) -> dic
     held = _json_type(value)
     if named and held not in named and not (held == "integer" and "number" in named):
         return {path: f"{path} takes {' or '.join(sorted(named))}, not {held}"}
+    if offered := _closed_set(value, node, root):
+        return {path: f"{path} takes one of {', '.join(map(repr, offered))}, not {value!r}"}
     found: dict[str, str] = {}
     if isinstance(value, dict):
         for key, item in value.items():
@@ -1724,13 +1762,20 @@ def check_overlay(doc: dict) -> None:
 
     Raises:
         RefusedConfigError: The block holds what :func:`judge` refuses.
+        UnjudgedOverlayError: The app's contract is there and cannot be read.
     """
     service = str(get_path(doc, DEPLOY_SERVICE_PATH, default="") or "")
     config = doc.get(CONFIG_ROOT)
     # A null or absent block renders as an empty config, which the app reads as defaults.
     if service not in APP_CATALOGUE or not isinstance(config, dict):
         return
-    found = contract(service)
+    try:
+        found = contract(service)
+    except ContractError as exc:
+        logger.warning("config contract not readable", app=service, error=str(exc))
+        raise UnjudgedOverlayError(
+            f"{service}'s config contract can't be read, so its overlay was not written"
+        ) from exc
     if not found.available:
         if service not in _UNJUDGED:
             _UNJUDGED.add(service)
@@ -1781,7 +1826,7 @@ def compose_env(env: dict[str, Any]) -> dict[str, str]:
         value = value.strip(_COMPOSE_BLANKS)
         if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
-        texts[name.strip().removeprefix("export ").strip()] = value
+        texts[re.sub(r"^export\s+", "", name.strip())] = value
     return texts
 
 
@@ -1946,7 +1991,7 @@ def resolve_config(
         leaves.add(path)
         full = f"{CONFIG_ROOT}.{path}"
         written = _at(block, path)
-        default = node["default"] if "default" in node else inherited
+        default = node.get("default", MISSING) if isinstance(inherited, _Missing) else inherited
         has_default = not isinstance(default, _Missing)
         secret = _wholly_secret(path, node, app_contract.schema)
 

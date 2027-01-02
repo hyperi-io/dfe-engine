@@ -657,9 +657,14 @@ class TestCompileLoaderRouting:
         [
             pytest.param({"meta_schema": "meta/missing"}, id="meta"),
             pytest.param({"derived_schema": "derived/missing"}, id="derived"),
+            pytest.param({"meta_schema": "meta/blank"}, id="blank-versions"),
         ],
     )
     def test_an_unreadable_schema_leaves_the_deployed_version_alone(self, tmp_path, schema):
+        (tmp_path / "meta").mkdir()
+        (tmp_path / "meta" / "blank.yaml").write_text(
+            "current: '1.0.0'\nversions:\n", encoding="utf-8"
+        )
         fw = Source.model_validate(
             {
                 "source": "fw",

@@ -17,7 +17,7 @@ into one compile.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, Self
 
@@ -32,6 +32,7 @@ from dfe_engine.source.models import (
     COMPAT_PROFILE_ID_PATTERN,
     SEMVER_PATTERN,
     CompatBinding,
+    Source,
 )
 
 HeaderField = Literal["_source", "_org_id", "_timestamp"]
@@ -222,8 +223,17 @@ class IngestRules:
         order: The operator's block order per target.
         profiles: Every compatibility profile stored, by id.
         defaults: The bindings a source with no list of its own takes.
+        unread: The id of every stored profile that doesn't load, which *profiles* leaves out.
     """
 
     order: RuleOrder = field(default_factory=RuleOrder)
     profiles: Mapping[str, CompatProfile] = field(default_factory=dict)
     defaults: tuple[CompatBinding, ...] = ()
+    unread: frozenset[str] = frozenset()
+
+    def unread_bound(self, sources: Iterable[Source]) -> list[str]:
+        """The profiles *sources* bind that are stored and don't load, by id."""
+        from dfe_engine.services.source_routing import effective_bindings
+
+        bound = {b.profile for source in sources for b in effective_bindings(source, self)}
+        return sorted(bound & self.unread)

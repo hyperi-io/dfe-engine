@@ -70,6 +70,10 @@ class PackApps:
             # The engine only writes true there, so any other value is an operator's edit.
             if self._stored(overlay, paths[block]) not in (None, True):
                 del paths[block]
+        routed = paths.get("routing")
+        # The engine writes only file_durable there, so any other key is an operator's edit.
+        if routed and self._stored(overlay, f"{routed}.dlq") not in (None, {"file_durable": True}):
+            del paths["routing"]
         return tuple(sorted(paths.values()))
 
     def _stored(self, overlay: str, path: str) -> Any:

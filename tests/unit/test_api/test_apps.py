@@ -7,7 +7,6 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """End-to-end router behaviour against a real local deploy repo."""
 
-import time
 from dataclasses import replace
 from datetime import UTC, datetime
 
@@ -16,6 +15,7 @@ import pytest
 
 from dfe_engine.appmgmt import argo_refresh, catalogue
 from dfe_engine.auth.roles import RoleDefinition
+from dfe_engine.clickhouse.clickhouse_manager import ClickHouseManager
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
@@ -403,14 +403,19 @@ class TestArgoSync:
             lambda request: httpx2.Response(200, json={"items": [loader]})
         )
         app.state.argo_service_account = account
+        budgets: list[float] = []
+        bounded = ClickHouseManager.get_bounded_client
 
-        started = time.monotonic()
+        def recorded(manager, budget_seconds):
+            budgets.append(budget_seconds)
+            return bounded(manager, budget_seconds)
+
+        monkeypatch.setattr(ClickHouseManager, "get_bounded_client", recorded)
         resp = client.get("/api/v1/apps/dfe-loader/main/status", headers=admin_headers)
-        elapsed = time.monotonic() - started
 
         assert resp.status_code == 200, resp.text
-        # The console gives up at 30 s, and the data-plane budget here is 60 s.
-        assert elapsed < 15, f"status took {elapsed:.1f}s against a refused connection"
+        # The interactive budget, not the data plane's 60 s.
+        assert budgets == [1.0]
         body = resp.json()
         assert body["reporting"] is None
         assert body["sync"]["status"] == "Synced"

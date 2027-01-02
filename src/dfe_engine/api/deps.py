@@ -1572,7 +1572,7 @@ def clear_deleted_group(state: Any, name: str) -> None:
     """Clear the saved objects of the group just deleted, leaving them to the reconcile where that fails."""
     try:
         state.group_store.finish_delete(name)
-    except SavedObjectsLeftError as exc:
+    except (SavedObjectsLeftError, OSError) as exc:
         logger.warning(
             "saved objects of a deleted group are still stored, for a reconcile to clear",
             group=name,

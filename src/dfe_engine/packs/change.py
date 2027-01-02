@@ -20,7 +20,7 @@ from packaging.specifiers import SpecifierSet
 from packaging.version import InvalidVersion, Version
 from ruamel.yaml import YAMLError
 
-from dfe_engine.feeds.store import FEEDS
+from dfe_engine.feeds.store import CHOICES, FEEDS
 from dfe_engine.gitcrud.staged import StagedCrud
 from dfe_engine.ingest.models import RuleOrder
 from dfe_engine.ingest.store import ORDER_SETTING, SETTINGS_CLASS
@@ -481,7 +481,8 @@ class Planner:
         self._drop_apps(manifest.name, gone, draft)
         self._refuse_orphans(manifest.name, draft.deletions)
         self._settle_order(draft)
-        draft.warnings += overlaps(self._view, manifest.covers)
+        own = {name for kind, name in shipped if kind == "sources"}
+        draft.warnings += overlaps(self._view, manifest.covers, own)
         record = InstallRecord(
             name=manifest.name,
             version=manifest.version,
@@ -859,7 +860,13 @@ class Planner:
             draft.deletions.append(going)
             draft.objects.append(ObjectChange(*going, Action.DELETE))
         if ref[0] == FEEDS:
-            draft.deletions += [held for held in feed_files(self._view, ref[1]) if held != ref]
+            held = [file for file in feed_files(self._view, ref[1]) if file != ref]
+            draft.deletions += held
+            if chosen := [name for kind, name in held if kind == CHOICES]:
+                draft.warnings.append(
+                    f"the rule choices made on feed {ref[1]!r} are deleted with it: "
+                    f"{', '.join(sorted(chosen))}"
+                )
 
     def _check_needs(self, pack: Pack, draft: _Draft) -> None:
         needs = pack.manifest.needs
@@ -946,7 +953,7 @@ class Planner:
                 try:
                     doc = self._view.find(kind.name, name) or {}
                     note((kind.name, name), kind.reads(name, doc))
-                except STORED_YAML_ERRORS as exc:
+                except (ContentRefusedError, *STORED_YAML_ERRORS) as exc:
                     if not any(ref[0] in readable for ref in dropped):
                         continue
                     raise PackChangeError(

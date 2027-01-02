@@ -25,6 +25,7 @@ import functools
 from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from pydantic import ValidationError
@@ -39,8 +40,11 @@ from dfe_engine.gitcrud.commit_policy import CommitPolicyError, added_violations
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
 from dfe_engine.gitops.repo import GitopsPathEscapeError, PublishResult
 from dfe_engine.hunts.checkpoint import TIMESTAMP_FIELD
-from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS
+from dfe_engine.hunts.customers import CUSTOMER_TENANT_IDS, ORG_LISTS
+from dfe_engine.hunts.rule_compiler import detection_clause
 from dfe_engine.hunts.rule_guard import refuse_rule_condition
+from dfe_engine.hunts.rule_names import is_generated_hunt, rule_entries
+from dfe_engine.hunts.rule_rewriter import RuleRewriter
 from dfe_engine.hunts.validator import HuntValidator
 from dfe_engine.packs.record import RECORD_CLASS
 from dfe_engine.source.site_writes import SourceBoundError
@@ -58,7 +62,7 @@ HUNT_CLASS = "hunts"
 RULE_CLASS = "rules"
 """The gitops class the hunt runner reads detection rules from."""
 
-_HUNT_READ_KEYS = frozenset({"query", "customers", CUSTOMER_TENANT_IDS})
+_HUNT_READ_KEYS = frozenset({"query", "customers", CUSTOMER_TENANT_IDS, ORG_LISTS})
 """The hunt keys deciding which orgs' rows it reads, which no action may set."""
 
 CREDENTIAL_REFUSAL = (
@@ -190,8 +194,8 @@ def _substitute(value: Any, resolved: dict[str, Any]) -> Any:
     return mapping[pvalue] if mapping is not None else pvalue
 
 
-def _branches(action: ActionDef, value: Any) -> list[tuple[str, Any, Any]]:
-    """Each value a param reference can land, as (label, param value, landed value).
+def _branches(action: ActionDef, value: Any) -> list[tuple[str, Any]]:
+    """Each value a param reference can land, as (label, param value).
 
     A literal has none.
 
@@ -206,25 +210,12 @@ def _branches(action: ActionDef, value: Any) -> list[tuple[str, Any, Any]]:
         return []
     pname, mapping = ref
     if mapping is not None:
-        return [(f"map branch {key!r}", key, mapped) for key, mapped in mapping.items()]
+        return [(f"map branch {key!r}", key) for key in mapping]
     spec = action.params[pname]
     if spec.type == "enum":
-        return [(f"param {pname!r} = {v!r}", v, v) for v in spec.values or []]
+        return [(f"param {pname!r} = {v!r}", v) for v in spec.values or []]
     ends = [int(b) if spec.type == "int" else b for b in (spec.min, spec.max) if b is not None]
-    return [(f"param {pname!r} = {end!r}", end, end) for end in ends]
-
-
-def _landed_together(action: ActionDef, change: VarChange, choice: Any, landed: dict) -> dict:
-    """``landed`` with ``choice`` in every change of that document taking ``change``'s param."""
-    branch = copy.deepcopy(landed)
-    mine = param_ref(change.value)
-    for other in action.changes:
-        if (other.cls, other.name) != (change.cls, change.name):
-            continue
-        ref = param_ref(other.value)
-        if mine is not None and ref is not None and ref[0] == mine[0]:
-            _apply(branch, other.path, choice if ref[1] is None else ref[1][choice])
-    return branch
+    return [(f"param {pname!r} = {end!r}", end) for end in ends]
 
 
 def _apply(doc: dict, path: str, value: Any) -> None:
@@ -252,6 +243,40 @@ def hunt_as_written(doc: dict) -> dict:
         return doc
     entries = [{"rule_name": entry} if isinstance(entry, str) else entry for entry in rules]
     return {**doc, "rules": entries}
+
+
+def _hunts_api() -> ModuleType:
+    """The hunts routes, imported late because they are built on this package."""
+    from dfe_engine.api.v1 import hunts
+
+    return hunts
+
+
+def _hunt_edit_refusal(name: str, stored: dict, doc: dict) -> str | None:
+    """Why the hunts API's write could not turn ``stored`` into ``doc``, or None."""
+    api = _hunts_api()
+    changed = {key for key in {*stored, *doc} if stored.get(key) != doc.get(key)}
+    engine_owned = sorted(changed - {"cron", "enabled"})
+    if engine_owned and is_generated_hunt(name, stored):
+        return (
+            "it is written from rule feeds, so only its cron and enabled can change, "
+            f"not {', '.join(engine_owned)}"
+        )
+    if "rules" in changed:
+        written = rule_entries(hunt_as_written(doc).get("rules"))
+        names = [entry["rule_name"] for entry in written]
+        for entry, kept in zip(written, api._rules_keeping_entries(names, stored), strict=True):
+            if any(entry.get(key) != kept.get(key) for key in ("orgs", "held")):
+                return f"an action may not change which orgs rule '{entry['rule_name']}' reads"
+    if "cron" in changed and stored:
+        request = api.HuntWriteRequest
+        try:
+            request.__pydantic_validator__.validate_assignment(
+                request.model_construct(), "cron", doc.get("cron")
+            )
+        except ValidationError:
+            return "Invalid 'cron': give one expression, or a list of at least one"
+    return None
 
 
 def _masked(target: dict, path: str, value: Any) -> Any:
@@ -409,8 +434,23 @@ class ActionStore:
             return self._new_document(change.cls, change.name)
         except UnknownResourceClassError:
             return {}
+        except CommitPolicyError, GitopsPathEscapeError:
+            raise
+        except STORED_YAML_ERRORS:
+            # A damaged file leaves a credential to be judged by its path and value.
+            return {}
 
-    def _credential_change(self, change: VarChange) -> bool:
+    def _loads(self, cls: str, name: str) -> bool:
+        """Whether the target is a known class with no damaged file."""
+        try:
+            self._crud.get(cls, name)
+        except ResourceNotFoundError:
+            return True
+        except (UnknownResourceClassError, *STORED_YAML_ERRORS):
+            return False
+        return True
+
+    def _credential_change(self, action: ActionDef, change: VarChange) -> bool:
         """Whether ``change`` would store a credential, by its path or by any value it can take."""
         target = self._target(change)
         ref = param_ref(change.value)
@@ -419,7 +459,8 @@ class ActionStore:
         elif ref[1] is not None:
             candidates = list(ref[1].values())
         else:
-            candidates = []
+            # A number has no values to judge.
+            candidates = action.params[ref[0]].values or []
         # A toggle stores no credential wherever it sits, and an unset stores no value at all,
         # so only the path of anything else is judged.
         carries_no_value = [isinstance(v, bool) or is_unset(v) for v in candidates]
@@ -434,12 +475,14 @@ class ActionStore:
     def credential_changes(self, action: ActionDef) -> builtins.list[str]:
         """Each change of ``action`` that would store a credential, as ``cls/name:path``."""
         return [
-            f"{ch.cls}/{ch.name}:{ch.path}" for ch in action.changes if self._credential_change(ch)
+            f"{ch.cls}/{ch.name}:{ch.path}"
+            for ch in action.changes
+            if self._credential_change(action, ch)
         ]
 
     def masked_params(self, action: ActionDef) -> frozenset[str]:
         """The params of ``action`` whose own value lands on a path every read masks."""
-        refs = [param_ref(ch.value) for ch in action.changes if self._credential_change(ch)]
+        refs = [param_ref(ch.value) for ch in action.changes if self._credential_change(action, ch)]
         # Behind a map the secret is the mapped value, and the param is only its label.
         return frozenset(ref[0] for ref in refs if ref is not None and ref[1] is None)
 
@@ -475,7 +518,7 @@ class ActionStore:
         """
         doc = self._stored(name)
         action = _loaded(name, doc)
-        flagged = [i for i, ch in enumerate(action.changes) if self._credential_change(ch)]
+        flagged = [i for i, ch in enumerate(action.changes) if self._credential_change(action, ch)]
         if not flagged:
             return doc
         _warn_stored_credential(
@@ -547,8 +590,8 @@ class ActionStore:
         as on the direct path.
 
         A hunt or rule document is then validated whole, as the hunts API
-        validates one it writes. A document that fails is refused with the
-        validator's message.
+        validates one it writes, and a hunt may change only as that API's write
+        can change it. A document that fails is refused with the reason.
         """
         docs: dict[tuple[str, str], dict] = {}
         stored: dict[tuple[str, str], dict] = {}
@@ -591,9 +634,12 @@ class ActionStore:
                 ActionForbiddenError,
                 ProtectedVarError,
             ) as exc:
+                unknown = isinstance(exc, UnknownResourceClassError)
+                msg = f"unknown resource class '{ch.cls}'" if unknown else str(exc)
                 if not collect:
+                    if unknown:
+                        raise ActionForbiddenError(msg) from None
                     raise
-                msg = str(exc) if str(exc) else f"unknown resource class '{ch.cls}'"
                 errors.append(f"{ch.cls}/{ch.name}:{ch.path}: {msg}")
                 continue
             key = (ch.cls, ch.name)
@@ -619,6 +665,13 @@ class ActionStore:
                         refuse(refused, key, f"{ch.cls}/{ch.name}:{ch.path}")
                         continue
                     docs[key] = self._new_document(ch.cls, ch.name)
+                except CommitPolicyError, GitopsPathEscapeError:
+                    raise
+                except STORED_YAML_ERRORS:
+                    if not collect:
+                        raise
+                    _report(errors, f"{ch.cls}/{ch.name}", "its file can't be read")
+                    continue
                 stored[key] = copy.deepcopy(docs[key])
             doc = docs[key]
             # A value copied from a masked listing keeps the credential stored there.
@@ -639,13 +692,14 @@ class ActionStore:
                 }
             )
             _apply(doc, ch.path, value)
+        new_rules = {name for cls, name in docs if cls == RULE_CLASS}
         for (cls, name), doc in docs.items():
             added = added_violations(
                 stored[(cls, name)], doc, keda_by_default=keda_by_default(cls, name)
             )
             for violation in added:
                 refuse(violation, (cls, name), f"{cls}/{name}")
-            refusal = self._document_refusal(cls, name, doc)
+            refusal = self._document_refusal(cls, name, doc, new_rules)
             if refusal is not None:
                 reason = told(cls, name, refusal)
                 if not collect:
@@ -653,7 +707,9 @@ class ActionStore:
                 _report(errors, f"{cls}/{name}", reason)
         return docs, diff, errors
 
-    def _document_refusal(self, cls: str, name: str, doc: dict) -> str | Exception | None:
+    def _document_refusal(
+        self, cls: str, name: str, doc: dict, new_rules: Collection[str] = ()
+    ) -> str | Exception | None:
         """Why ``doc`` would be refused at write, or None.
 
         The hunts API's checks for a hunt or a rule, and the class's own write check
@@ -666,23 +722,45 @@ class ActionStore:
             return exc
         try:
             if cls == HUNT_CLASS:
+                try:
+                    stored = self._crud.get(cls, name)
+                except ResourceNotFoundError:
+                    stored = {}
                 checkpoint = doc.get("checkpoint_timestamp_field") or TIMESTAMP_FIELD
                 HuntValidator.validate_hunt_configuration(
-                    hunt_as_written(doc), self.rules_dir, checkpoint, hunt_id=name
+                    hunt_as_written(doc),
+                    self.rules_dir,
+                    checkpoint,
+                    hunt_id=name,
+                    held_rules={*_hunts_api()._held_rules(stored), *new_rules},
                 )
+                return _hunt_edit_refusal(name, stored, doc)
             elif cls == RULE_CLASS:
-                HuntValidator.validate_rule_source(doc, "the rule")
-                # The runner compiles the stored WHERE unchecked. Refuse it here as the rules API does at save.
-                where_refusal = refuse_rule_condition(
-                    str(doc.get("where_clause") or ""), lookup_databases=self._lookup_databases
-                )
-                if where_refusal is not None:
-                    return where_refusal
+                return self._rule_refusal(name, doc)
         except ValueError as exc:
             return str(exc)
         except (AttributeError, TypeError) as exc:
             # The validator reads the shape the API writes. Any other shape is refused, not a 500.
             return f"it is not a {cls} document the hunts API writes ({type(exc).__name__}: {exc})"
+        return None
+
+    def _rule_refusal(self, name: str, doc: dict) -> str | None:
+        """Why the runner could not safely run the rule ``doc``, or None."""
+        rewriter = RuleRewriter()
+        where, source_db, source_table = detection_clause(doc, rewriter)
+        source = {"source_db": source_db, "source_table": source_table}
+        HuntValidator.validate_rule_source(
+            {**doc, **{key: value for key, value in source.items() if value}}, "the rule"
+        )
+        if where:
+            # The runner compiles this unchecked, so it meets the rules API's check here.
+            return refuse_rule_condition(where, lookup_databases=self._lookup_databases)
+        try:
+            stored = self._crud.get(RULE_CLASS, name)
+        except ResourceNotFoundError:
+            stored = None
+        if stored is None or detection_clause(stored, rewriter)[0]:
+            return "it would have no detection condition, so the runner could not run it"
         return None
 
     @property
@@ -733,32 +811,47 @@ class ActionStore:
             resolved=representatives,
             told=told,
         )
+        walked = set(errors)
+        new_rules = {name for cls, name in docs if cls == RULE_CLASS}
         for ch in action.changes:
             where = f"{ch.cls}/{ch.name}:{ch.path}"
-            landed = docs.get((ch.cls, ch.name))
+            key = (ch.cls, ch.name)
+            landed = docs.get(key)
             if landed is None:
+                if not self._loads(*key):
+                    continue
                 landed = self._target(ch)
             refusal = guard(ch.cls, ch.name, ch.path, landed) if guard is not None else None
             # Two changes to one path leave one document, so invoke refuses it once.
             if refusal is not None and f"{where}: {refusal}" not in errors:
                 errors.append(f"{where}: {refusal}")
-            branches = _branches(action, ch.value)
-            if not branches:
+            ref = param_ref(ch.value)
+            if ref is None:
                 continue
             # Invoke judges a value against the stored document. A branch adds only what landed lacks.
             stored = self._target(ch)
             default = keda_by_default(ch.cls, ch.name)
             shown = {str(v) for v in added_violations(stored, landed, keda_by_default=default)}
-            landed_document = self._document_refusal(ch.cls, ch.name, landed)
-            for label, choice, branch_value in branches:
-                branch = copy.deepcopy(landed)
-                _apply(branch, ch.path, branch_value)
+            landed_document = self._document_refusal(ch.cls, ch.name, landed, new_rules)
+            for label, choice in _branches(action, ch.value):
+                chosen, _, met = self._walk(
+                    action,
+                    policy=policy,
+                    override=override,
+                    collect=True,
+                    resolved={**representatives, ref[0]: choice},
+                    told=told,
+                )
+                # A refused change never reaches the document the checks below read.
+                for error in met:
+                    if error.startswith(f"{where}: ") and error not in walked:
+                        _report(errors, f"{where}: {label}", error.removeprefix(f"{where}: "))
+                branch = chosen.get(key, landed)
                 for violation in added_violations(stored, branch, keda_by_default=default):
                     if str(violation) not in shown:
                         reason = told(ch.cls, ch.name, str(violation))
                         _report(errors, f"{where}: {label}", reason)
-                together = _landed_together(action, ch, choice, landed)
-                branch_document = self._document_refusal(ch.cls, ch.name, together)
+                branch_document = self._document_refusal(ch.cls, ch.name, branch, new_rules)
                 if branch_document is not None and str(branch_document) != str(landed_document):
                     reason = told(ch.cls, ch.name, branch_document)
                     _report(errors, f"{where}: {label}", reason)

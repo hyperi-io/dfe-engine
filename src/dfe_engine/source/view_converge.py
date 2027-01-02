@@ -26,6 +26,7 @@ from typing import Any
 from scalo.logger import logger
 
 from dfe_engine.clickhouse.quoting import quote_identifier
+from dfe_engine.fieldmap.resolver import resolve_registry_mappings
 from dfe_engine.schema.applier import live_columns, live_tables
 from dfe_engine.schema.derived_registry import derived_reference_root
 from dfe_engine.schema.lock import HeldLease, SchemaLockError, renewed_lease
@@ -245,17 +246,20 @@ def _converge_source(
     failures = len(outcome.errors)
     views, doubled = _views_by_standard(deployed, default, outcome)
     wanted: set[str] = set()
-    if (
-        field_maps is not None
-        and any(view.standard is None for view in deployed.views)
-        and not field_maps.list_maps(default)
-    ):
-        outcome.errors.append(f"{source.table_name}: default standard {default!r} has no field map")
     applied: dict[str, str] = {}
     forgotten: list[str] = []
     for standard, view in views.items():
         name = f"{source.table_name}_{standard}"
         try:
+            # One with no map renders nothing, which would read as a view to drop.
+            if (
+                field_maps is not None
+                and (view.standard is None or not view.custom_mappings)
+                and not resolve_registry_mappings(
+                    field_maps, standard, source.source, field_map=view.field_map
+                )
+            ):
+                outcome.errors.append(f"{name}: no field map of {standard!r} is for this source")
             rendered = builder.build_view_ddls(source, [view], table_columns=deployed.columns)
             ddl = rendered.get(standard)
             if ddl is None:
@@ -270,6 +274,8 @@ def _converge_source(
             present = live_columns(client=client, database=database, table=name)
             if recorded.get(standard) == ddl and present:
                 continue
+            # Recorded as unfenced first, so a pass that stops short makes and fences it again.
+            store.mark_views_unfenced(source, [standard])
             for statement in qualify_ddl_statements([ddl.strip()], database):
                 execute_ddl(client, statement)
             applied[standard] = ddl
@@ -281,6 +287,10 @@ def _converge_source(
             label = f"{source.table_name} {standard}"
             logger.warning("view not rebuilt", view=label, error=str(exc))
             outcome.errors.append(f"{label}: {exc}")
+
+    if applied and not _fence(client, database, source, applied):
+        outcome.errors.append(f"{source.table_name}: access rules not applied to its views")
+        applied = {}
 
     # A view that failed, or was refused, leaves its predecessors standing until it renders.
     settled = len(outcome.errors) == failures and not doubled
@@ -297,10 +307,6 @@ def _converge_source(
             )
             outcome.dropped.append(f"{database}.{name}")
 
-    if applied and not _fence(client, database, source, applied):
-        outcome.errors.append(f"{source.table_name}: access rules not applied to its views")
-        store.mark_views_unfenced(source, applied)
-        applied = {}
     gone = [*stale, *forgotten]
     if not (applied or gone):
         return

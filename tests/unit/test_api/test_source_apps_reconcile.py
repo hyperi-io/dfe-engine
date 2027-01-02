@@ -12,8 +12,6 @@ receiver never received, because nothing pushed the compiled routing into the
 overlay Argo applies.
 """
 
-from __future__ import annotations
-
 import asyncio
 import copy
 import functools
@@ -27,6 +25,8 @@ from dulwich.objects import ObjectID
 from dulwich.repo import Repo
 from fastapi import Request
 
+from dfe_engine.api.v1 import sources
+from dfe_engine.appmgmt.contract import RefusedConfigError
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitcrud.forge import PullRequest
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
@@ -36,6 +36,7 @@ from dfe_engine.source.deployment import SourceDeploymentStore
 from dfe_engine.yaml_utils import yaml_load
 from tests.support.deployed_source import mark_deployed
 from tests.support.held_callers import caller_in_group, define_role
+from tests.support.threads import queued_for_turn
 from tests.unit.test_hyperdx.fake_hyperdx import FakeHyperDX
 
 RECEIVER_OVERLAY = "dfe-receiver-main-values"
@@ -385,6 +386,29 @@ class TestFetcherInstancesFollowTheSources:
             "topics_pending_removal": [],
         }
         assert _rules(gc) == ["kvproof"]
+
+    def test_an_overlay_its_contract_refuses_costs_only_its_own_app(
+        self, client, app, admin_headers, tmp_path, monkeypatch
+    ):
+        gc = _wire(app, tmp_path)
+        ghost = "dfe-fetcher-ghost-values"
+        deploy = {"service": "dfe-fetcher", "instance": "ghost"}
+        gc.put("helmvars", ghost, {"deploy": deploy}, "test", message="test: deploy ghost")
+        commit = sources.commit_overlay
+
+        def refuse_receiver(request, user, change, *args, **kwargs):
+            if change.overlay_name == RECEIVER_OVERLAY:
+                raise RefusedConfigError({"config.rules": "config.rules holds 7"})
+            return commit(request, user, change, *args, **kwargs)
+
+        monkeypatch.setattr(sources, "commit_overlay", refuse_receiver)
+        created = client.post(
+            "/api/v1/sources", json=_receiver_body("kvproof"), headers=admin_headers
+        )
+
+        said = "an app overlay was not written; the engine log has the reason"
+        assert created.json()["apps_sync_error"] == said
+        assert ghost not in gc.list("helmvars")
 
     def test_reconcile_apps_without_a_deploy_repo_is_503(self, client, admin_headers):
         resp = client.post("/api/v1/sources/reconcile-apps", headers=admin_headers)
@@ -892,8 +916,10 @@ class TestADirectDeleteIsFinishedByAPass:
             request = Request({"type": "http", "method": "PUT", "app": app, "headers": []})
             async with write_turn(request):
                 waiting = asyncio.create_task(sources_module.converge_merged_deploys(app))
-                # Long enough for a pass that did not wait its turn to have removed it.
-                await asyncio.wait([waiting], timeout=0.5)
+                async with asyncio.timeout(60):
+                    while not (queued_for_turn(app) or waiting.done()):
+                        await asyncio.sleep(0.01)
+                assert not waiting.done()
                 _registries["source"].create_source_from_write(_receiver_body("crates"))
             return await waiting
 

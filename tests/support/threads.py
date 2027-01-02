@@ -11,8 +11,10 @@ import faulthandler
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 
 import pytest
+from fastapi import FastAPI
 
 
 def stacks() -> str:
@@ -35,3 +37,18 @@ def join_or_fail(*threads: threading.Thread, seconds: float) -> None:
     stuck = [thread.name for thread in started if thread.is_alive()]
     if stuck:
         pytest.fail(f"still running after {seconds:.0f}s: {stuck}\n{stacks()}")
+
+
+def wait_until(condition: Callable[[], object], *, seconds: float = 60) -> None:
+    """Wait up to ``seconds`` for *condition* to be true, and fail with every stack."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() >= deadline:
+            pytest.fail(f"still not true after {seconds:.0f}s\n{stacks()}")
+        time.sleep(0.01)
+
+
+def queued_for_turn(app: FastAPI) -> int:
+    """Return how many writes are waiting for the app's write turn."""
+    lock = getattr(app.state, "write_turn", None)
+    return 0 if lock is None else lock.statistics().tasks_waiting

@@ -688,11 +688,10 @@ class SchemaRegistry:
             if path and table != path:
                 continue
 
-            config_data = self._config(table)
-            if config_data is None:
-                continue
-
             try:
+                config_data = self._config(table)
+                if config_data is None:
+                    continue
                 schema = self._parse_meta_schema(table, config_data)
             except ValidationError as e:
                 # The schemas root holds non-schema YAML too (a schemas repo ships
@@ -704,14 +703,13 @@ class SchemaRegistry:
                 logger.warning(f"Failed to load schema {table!r} (excluded from list): {e}")
                 continue
 
-            # Resolve YAML path for modified-time (use store table key, not list_schemas filter)
-            schema_rel = getattr(schema, "path", None) or table
-            yaml_path = self._yaml_path(schema_rel)
-            deployed = self._deploy_yaml(schema_rel)
+            # Resolve YAML path for modified-time
+            yaml_path = self._yaml_path(table)
+            deployed = self._deploy_yaml(table)
             if deployed is not None and deployed.is_file():
                 yaml_path = deployed
             elif not yaml_path.is_file():
-                fixture = self._fixture_yaml(schema_rel)
+                fixture = self._fixture_yaml(table)
                 if fixture is not None:
                     yaml_path = fixture
             try:
@@ -726,7 +724,7 @@ class SchemaRegistry:
 
             results.append(
                 {
-                    "path": schema_rel,
+                    "path": table,
                     "resource_type": schema.resource_type,
                     "current": schema.current,
                     "versions": list(schema.versions.keys()),

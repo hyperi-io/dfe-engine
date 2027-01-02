@@ -22,7 +22,7 @@ from scalo.secrets import SecretsError
 
 from dfe_engine.hunts.alert import AlertDestination, AlertDestinationRegistry
 from dfe_engine.kube_health import kube_health
-from dfe_engine.secrets import build_secrets
+from dfe_engine.secrets import SecretNameHeldError, build_secrets
 from dfe_engine.settings import HuntsSettings, SecretsSettings, _get_env_overrides
 from tests.support.local_kube_api import NAMESPACE, LocalKubeApi, local_kube_api, mirror_for
 
@@ -188,6 +188,26 @@ class TestDriftRepair:
 
         assert sorted(kube.data(SECRET)) == ["kept"]
 
+    def test_a_repeated_remove_finishes_while_a_recovery_window_holds_the_name(
+        self, kube, engine, monkeypatch
+    ):
+        kube.create_empty(SECRET)
+        engine.add(AlertDestination(name="gone", url="slack://g"))
+        kube.granted.discard((NAMESPACE, SECRET))
+        with pytest.raises(SecretsError):
+            engine.remove("gone")
+        kube.granted.add((NAMESPACE, SECRET))
+
+        def held(path):
+            raise SecretNameHeldError("aws", path, 7)
+
+        monkeypatch.setattr(engine._secrets, "get_or_none", held)
+
+        assert engine.remove("gone") is True
+        assert kube.data(SECRET) == {}
+        assert engine.list() == []
+        assert engine.remove("gone") is False
+
 
 class TestSyncMirror:
     def test_a_secret_recreated_empty_is_refilled(self, tmp_path, kube, engine):
@@ -217,6 +237,25 @@ class TestSyncMirror:
         assert sorted(kube.data(SECRET)) == ["ops"]
         assert engine.remove("ops") is True
         assert kube.data(SECRET) == {}
+
+    def test_a_destination_deleted_within_its_recovery_window_holds_up_no_other(
+        self, kube, engine, monkeypatch
+    ):
+        kube.create_empty(SECRET)
+        engine.add(AlertDestination(name="ops", url="slack://t"))
+        engine.add(AlertDestination(name="pd", url="pagerduty://k"))
+        real = engine._secrets.get_or_none
+
+        def get_or_none(path):
+            if path.endswith("/ops"):
+                raise SecretNameHeldError("aws", path, 7)
+            return real(path)
+
+        monkeypatch.setattr(engine._secrets, "get_or_none", get_or_none)
+
+        assert [each.name for each in engine.list()] == ["pd"]
+        assert engine.sync_mirror() == ["ops"]
+        assert sorted(kube.data(SECRET)) == ["pd"]
 
     def test_a_key_no_destination_has_is_removed(self, kube, engine, token_file):
         kube.create_empty(SECRET)

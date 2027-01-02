@@ -21,7 +21,7 @@ Usage::
     auth = provider.authenticate("admin", "changeme")
 """
 
-from dfe_engine.auth.accounts import Account, AccountStore
+from dfe_engine.auth.accounts import Account, AccountFileError, AccountStore
 from dfe_engine.auth.groups import GroupStore
 from dfe_engine.auth.identity_links import link_candidates
 from dfe_engine.auth.models import AuthContext, AuthenticationError
@@ -67,7 +67,7 @@ class LocalAuthProvider:
         """
         # Looked up for a stored name as well, so the time taken doesn't tell the two apart.
         provisioned = self._provisioned_as(identifier)
-        if self._accounts.get(identifier) is not None:
+        if self._account(identifier) is not None:
             return identifier
         if "@" not in identifier:
             return provisioned or identifier
@@ -81,6 +81,13 @@ class LocalAuthProvider:
             if not (account.source_provider)
         ]
         return holders[0].username if len(holders) == 1 else provisioned or identifier
+
+    def _account(self, username: str) -> Account | None:
+        """The account *username*, or None for an unknown one and for one whose file doesn't load."""
+        try:
+            return self._accounts.get(username)
+        except AccountFileError:
+            return None
 
     def _provisioned_as(self, user_name: str) -> str:
         """The one account with the SCIM ``userName`` *user_name*, ignoring ASCII case, else empty."""
@@ -120,7 +127,7 @@ class LocalAuthProvider:
                 or disabled reason comes only once the password is right.
         """
         # The password and the state are both judged on this one record.
-        account = self._accounts.get(username)
+        account = self._account(username)
         # One bcrypt check on every path, and no account state reported before it
         # passes, so neither the answer nor its timing tells a guesser the account
         # exists or what state it is in.
@@ -137,7 +144,7 @@ class LocalAuthProvider:
 
         # The store has no lock, so a change made while bcrypt ran is caught here, and
         # one made after is refused on the token's first use by get_current_user.
-        if not _same_standing(account, self._accounts.get(username)):
+        if not _same_standing(account, self._account(username)):
             raise AuthenticationError("Invalid username or password")
 
         roles = self._groups.resolve_roles_for_member(username)

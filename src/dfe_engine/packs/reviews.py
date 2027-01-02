@@ -14,9 +14,11 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Literal
 
+from scalo.logger import logger
+
 from dfe_engine.gitcrud.engine import GitCrud
 from dfe_engine.gitcrud.routing import branch_resource
-from dfe_engine.gitops.branch_history import BranchHeads
+from dfe_engine.gitops.branch_history import BranchHeads, damaged_object_errors
 from dfe_engine.packs.record import RECORD_CLASS
 
 type ChangeName = Literal["install", "update", "remove"]
@@ -33,7 +35,10 @@ class OpenReview:
 def open_reviews(
     crud: GitCrud, heads: BranchHeads, packs: Collection[str]
 ) -> dict[str, OpenReview]:
-    """Return the newest open review opened for each of *packs* that has one, by pack name."""
+    """Return the newest open review opened for each of *packs* that has one, by pack name.
+
+    A review whose objects can't be read is logged and left out.
+    """
     rc = crud.resource_class(RECORD_CLASS)
     rbac_class = rc.rbac_prefix or rc.name
 
@@ -48,17 +53,21 @@ def open_reviews(
             pack = branch_resource(review.name, rbac_class, RECORD_CLASS)
             if pack is None or pack in found:
                 continue
-            record = f"{rc.directory}/{pack}{rc.suffix}"
-            held = history.blob(review.head, record)
-            before = None if review.base is None else history.blob(review.base, record)
-            # An update can leave the record as it was, so its other files stand in for it.
-            paths = [record] if held != before else history.changed(review.base, review.head)
-            if not paths or history.has_taken(review.head, review.base, paths):
+            try:
+                record = f"{rc.directory}/{pack}{rc.suffix}"
+                held = history.blob(review.head, record)
+                before = None if review.base is None else history.blob(review.base, record)
+                # An update can leave the record as it was, so its other files stand in for it.
+                paths = [record] if held != before else history.changed(review.base, review.head)
+                if not paths or history.has_taken(review.head, review.base, paths):
+                    continue
+                change: ChangeName = "update"
+                if heads.tracked is None or history.blob(heads.tracked, record) is None:
+                    change = "install"
+                elif held is None:
+                    change = "remove"
+            except damaged_object_errors() as exc:
+                logger.warning("pack review unreadable", branch=review.name, error=str(exc))
                 continue
-            change: ChangeName = "update"
-            if heads.tracked is None or history.blob(heads.tracked, record) is None:
-                change = "install"
-            elif held is None:
-                change = "remove"
             found[pack] = OpenReview(review.name, change)
     return found

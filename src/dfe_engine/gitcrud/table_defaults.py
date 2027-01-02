@@ -41,7 +41,7 @@ from dfe_engine.source.models import (
 
 from .commit_policy import CommitContext, build_message
 from .engine import GitCrud, ResourceNotFoundError
-from .retention import CLASS, MAX_DEFAULT_TTL_DAYS
+from .retention import CLASS, MAX_DEFAULT_TTL_DAYS, RetentionUnreadable
 from .retention import KEY as TTL_KEY
 from .retention import NAME as TTL_NAME
 
@@ -105,8 +105,12 @@ def _fallback_engine(settings: Any) -> str:
     return getattr(settings.clickhouse, "default_engine", "") or "MergeTree"
 
 
-def _read_doc(crud: GitCrud | None, name: str) -> dict[str, Any]:
-    """The committed document, or ``{}`` when it is missing or unusable."""
+def _read_doc(crud: GitCrud | None, name: str, *, strict: bool) -> dict[str, Any]:
+    """The committed document, or ``{}`` when it is missing, or unusable and not *strict*.
+
+    Raises:
+        RetentionUnreadable: It is unusable and *strict*.
+    """
     if crud is None:
         return {}
     try:
@@ -116,6 +120,8 @@ def _read_doc(crud: GitCrud | None, name: str) -> dict[str, Any]:
     except GitopsUnavailableError:
         raise
     except Exception as exc:
+        if strict:
+            raise RetentionUnreadable(f"{name} file is unreadable: {exc}") from exc
         logger.warning(
             "table defaults file is unreadable; using the deployment values",
             name=name,
@@ -174,17 +180,20 @@ def _engine_ok(engine: str) -> bool:
     return True
 
 
-def resolve(crud: GitCrud | None, settings: Any) -> TableDefaults:
+def resolve(crud: GitCrud | None, settings: Any, *, strict: bool = False) -> TableDefaults:
     """Stored header and engine when they are usable, else the deployment values.
 
     Without gitops there is nowhere to store an override, so the deployment
     values are the whole answer. A hand-edited value that cannot be used reads
-    as no override.
+    as no override, and so does a file that can't be read unless *strict*.
+
+    Raises:
+        RetentionUnreadable: The file can't be read and *strict*.
     """
     fallback_type = _fallback_header_type(settings)
     fallback_version = _fallback_header_version(settings)
     fallback_engine = _fallback_engine(settings)
-    doc = _read_doc(crud, NAME)
+    doc = _read_doc(crud, NAME, strict=strict)
     header_type_stored = _stored_text(doc, KEY_HEADER_TYPE)
     if header_type_stored is not None:
         header_type_stored = header_profile_name(header_type_stored)
@@ -265,6 +274,7 @@ def commit_patch(
     already stored that way, or when a value is refused.
 
     Raises:
+        RetentionUnreadable: The file a named value goes in can't be read.
         ValueError: A named value cannot be stored.
     """
     if ttl_days is not UNSET and ttl_days is not None:
@@ -284,7 +294,8 @@ def commit_patch(
     fallback_version = (
         inherited_header_version() if settings is None else _fallback_header_version(settings)
     )
-    current = _read_doc(crud, NAME)
+    named = (common_header_type, common_header_version, engine)
+    current = _read_doc(crud, NAME, strict=any(value is not UNSET for value in named))
     header_type = _next_stored(
         _stored_text(current, KEY_HEADER_TYPE), common_header_type, "common_header_type"
     )
@@ -317,9 +328,10 @@ def commit_patch(
         if _apply(current, KEY_ENGINE, stored_engine):
             defaults_changed = True
 
-    retention = _read_doc(crud, TTL_NAME)
+    retention: dict[str, Any] = {}
     retention_changed = False
     if ttl_days is not UNSET:
+        retention = _read_doc(crud, TTL_NAME, strict=True)
         retention_changed = _apply(retention, TTL_KEY, ttl_days)
 
     if not defaults_changed and not retention_changed:

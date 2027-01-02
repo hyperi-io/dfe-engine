@@ -28,9 +28,10 @@ from scalo.logger import logger
 from dfe_engine.auth.oidc.field_rules import field_problems
 from dfe_engine.auth.oidc.models import OIDCProvider
 from dfe_engine.auth.store_names import store_key
+from dfe_engine.gitcrud.engine import UnreadableResourceError, load_fault
 from dfe_engine.http_errors import describe_http_error
 from dfe_engine.names import VALID_NAME
-from dfe_engine.yaml_utils import YAMLError, yaml_dump, yaml_load_cached
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load_cached
 
 PROVIDERS_SKIPPED = "auth_oidc_providers_skipped_total"
 
@@ -116,11 +117,12 @@ class OIDCProviderRegistry:
         """The provider in *path*, or None when it does not load, reported once until it loads clean."""
         try:
             provider = self._read(path.stem)
-        except (OSError, UnicodeDecodeError, YAMLError, RecursionError) as exc:
-            self._skip(path, "unreadable", exc)
-            return None
+        # A ValidationError is a ValueError, so it is caught before the YAML errors.
         except ValidationError as exc:
             self._skip(path, "invalid", exc)
+            return None
+        except (OSError, RecursionError, *STORED_YAML_ERRORS) as exc:
+            self._skip(path, "unreadable", exc)
             return None
         self._skipped.discard(path.name)
         if provider is not None:
@@ -192,8 +194,22 @@ class OIDCProviderRegistry:
         return provider
 
     def get(self, name: str) -> OIDCProvider | None:
-        """Return the named provider, or None if it does not exist."""
-        return self._read(name)
+        """Return the named provider, or None if it does not exist.
+
+        Raises:
+            UnreadableResourceError: Its file does not load or can't be read.
+        """
+        try:
+            return self._read(name)
+        except OSError as exc:
+            raise UnreadableResourceError(
+                f"OIDC provider {name!r} can't be read: {exc.strerror or type(exc).__name__}"
+            ) from None
+        except (RecursionError, *STORED_YAML_ERRORS) as exc:
+            # The parser's own error can quote the file, so it isn't chained.
+            raise UnreadableResourceError(
+                f"OIDC provider {name!r} does not load: {load_fault(exc)}"
+            ) from None
 
     def list(self) -> builtins.list[tuple[str, OIDCProvider]]:
         """Return all providers as (name, provider) tuples sorted by name.
@@ -228,8 +244,9 @@ class OIDCProviderRegistry:
 
         Raises:
             KeyError: If the provider does not exist.
+            UnreadableResourceError: Its file does not load.
         """
-        provider = self._read(name)
+        provider = self.get(name)
         if provider is None:
             raise KeyError(f"OIDC provider '{name}' not found")
         updated = provider.model_copy(update=fields)

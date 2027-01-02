@@ -42,19 +42,19 @@ DFE-Base-Revision: 9c1d...
 The gitcrud engine enforces the conventions:
 
 - `build_message` writes every subject and its trailers from the request context (actor, role, action, request id, base SHA, audit id), so callers cannot hand-write a message.
-- `resolve_mode` picks direct or PR from the environment, the class, the protected-var policy and the auto-merge setting.
+- `route_write` picks direct or PR from the environment and `gitops.mode`.
 - `validate_subject` rejects a non-ASCII or multi-line subject, one over 50 characters, and a type outside the allowed set. `validate_write` rejects an unpinned image ref (`latest`, or no tag and no `@sha256` digest) and a `replicaCount` KEDA owns.
 
 ## Direct commit or PR is a policy decision
 
-Argo CD's best practice is PRs for production-controlling branches, enforced at the git level. We honour it through the environment and the RBAC class rather than by blocking the engine.
+Argo CD's best practice is PRs for production-controlling branches, enforced at the git level. We honour it through the environment and `gitops.mode` rather than by blocking the engine.
 
-- Direct-commit mode (a dev `DFE_ENGINE_ENV`, unprotected vars, any class but `governance`): the engine commits to `main` and Argo CD auto-syncs. The RBAC check and the audit trail are the gate.
-- PR mode (a production environment, a protected var, or the `governance` class): the engine commits to a short-lived branch `dfe/<class>/<resource>/<request-id>` and opens a PR through the git provider's REST API, Forgejo, GitHub or GitLab, over scalo's `HttpClient` (`src/dfe_engine/gitcrud/forge.py`). A required approval merges it, and branch protection lives at the git level.
+- Direct-commit mode (a dev `DFE_ENGINE_ENV` or `gitops.mode: solo`, protected vars and the `governance` class included): the engine commits to `main` and Argo CD auto-syncs. The RBAC check and the audit trail are the gate.
+- PR mode (a production environment with `gitops.mode: team`): the engine commits to a short-lived branch `dfe/<class>/<resource>/<request-id>` and opens a PR through the git provider's REST API, Forgejo, GitHub or GitLab, over scalo's `HttpClient` (`src/dfe_engine/gitcrud/forge.py`). A required approval merges it, and branch protection lives at the git level.
 - The same change sent again by the same caller answers with the review it already has. If that PR was closed, a new one opens on the same branch. An account change must carry the same `X-Request-ID` too, because its commit names the request.
 - A new rule or hunt goes to one fixed branch per name, `dfe/<class>/<resource>/new-<digest>`, so the first replica to push it takes the name. The name stays taken until the review merges or its branch is deleted.
-- `resolve_mode` in `commit_policy.py` decides per change. The auto-merge setting (`governance/settings/gitops.yaml`), allowed only on a dev environment or in solo mode, sends everything direct.
-- Sources, derived schemas, hunts, rules, app overlays and [packs](packs.md) take this path, a pack's whole change on one branch. With no forge configured, a production team-mode write still goes to the branch, never to `main`, and takes effect once the branch is merged.
+- Dev and solo commit direct whether the auto-merge setting (`governance/settings/gitops.yaml`) is on or off.
+- Sources, derived schemas, hunts, rules, app overlays and [packs](packs.md) take this path, a pack's whole change on one branch. With no forge configured, a production team-mode write of a source, derived schema, hunt, rule or pack still goes to the branch, never to `main`, and takes effect once merged, while an app overlay write is refused with 409 `review_required`.
 - Once a source deploy's review merges, the engine applies the deploy and commits the app overlays it compiles from the sources on `main` straight to `main`, each carrying a `DFE-Follows-Review: sources/<name>@<version>` trailer. An operator's overlay write and every other reconcile still go to review.
 - Short-lived branches are deleted on merge, and `main` is the one permanent branch.
 

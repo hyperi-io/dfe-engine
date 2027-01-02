@@ -114,8 +114,8 @@ def orgs_of(definition: dict[str, Any], entry: dict[str, Any]) -> RuleOrgs:
             ``org_lists``, and ``held`` has a key for each org the rule leaves out.
 
     Raises:
-        ValueError: The entry names no list where the hunt has some, or one the hunt doesn't
-            have, or ``held`` isn't a mapping.
+        ValueError: The entry names no list where the hunt has some, one the hunt doesn't
+            have or one holding more than names, or ``held`` isn't a mapping.
     """
     ids = customer_tenant_ids(definition)
     orgs: Any = list(ids)
@@ -127,6 +127,8 @@ def orgs_of(definition: dict[str, Any], entry: dict[str, Any]) -> RuleOrgs:
         orgs = lists.get(name) if isinstance(lists, dict) and isinstance(name, str) else None
         if not isinstance(orgs, list):
             raise ValueError(f"names the org list {name!r}, which the hunt doesn't have")
+        if not all(isinstance(org, str) for org in orgs):
+            raise ValueError(f"names the org list {name!r}, which holds a value that isn't text")
     held = entry.get("held")
     held = {} if held is None else held
     if not isinstance(held, dict):

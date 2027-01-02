@@ -588,7 +588,7 @@ class TestSchemasRouter:
                 assert body["ready"] is True
                 assert body["statements"]
 
-                assert (tmp_path / "source-builds" / "plan-src.yaml").is_file()
+                assert not (tmp_path / "source-builds" / "plan-src.yaml").exists()
                 assert not (tmp_path / "source-plans" / "plan-src.yaml").exists()
         finally:
             app.dependency_overrides.clear()

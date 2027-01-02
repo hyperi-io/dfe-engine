@@ -29,7 +29,7 @@ from dfe_engine.source.models import (
     validate_source_name,
 )
 from dfe_engine.source.type_registry import TypeRegistry
-from dfe_engine.yaml_utils import yaml_dump, yaml_load
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load
 
 if TYPE_CHECKING:
     from dfe_engine.fieldmap.registry import FieldMapRegistry
@@ -741,10 +741,26 @@ class SourceDeploymentStore:
             raise ValueError(f"it is the record of {data.get('source')!r}")
         return doc_class.model_validate(data)
 
+    def _read_rebuildable(
+        self,
+        root: Path,
+        source_name: str,
+        doc_class: type[TDoc],
+    ) -> TDoc | None:
+        """Read a build or plan record, or None where its file holds none a rebuild can't replace."""
+        path = self._source_file(root, source_name)
+        try:
+            return self._read_document(root, source_name, doc_class)
+        except STORED_YAML_ERRORS as exc:
+            logger.warning(
+                "source record not readable", file=f"{root.name}/{path.name}", error=str(exc)
+            )
+            return None
+
     def save_build(self, artifact: SourceBuildArtifact, source: Source) -> Path:
         """Store a build, keeping only the versions the source still has."""
         _assert_version_on_source(source, artifact.version)
-        doc = self._read_document(
+        doc = self._read_rebuildable(
             self.builds_dir, source.source, SourceBuildDocument
         ) or SourceBuildDocument(
             source=source.source,
@@ -761,7 +777,7 @@ class SourceDeploymentStore:
     def delete_build(self, source_name: str, version: str, *, source: Source | None = None) -> bool:
         """Remove one version entry from source-builds (or delete the file if empty)."""
         path = self._source_file(self.builds_dir, source_name)
-        doc = self._read_document(self.builds_dir, source_name, SourceBuildDocument)
+        doc = self._read_rebuildable(self.builds_dir, source_name, SourceBuildDocument)
         if doc is None or version not in doc.versions:
             return False
         del doc.versions[version]
@@ -808,7 +824,7 @@ class SourceDeploymentStore:
 
     def load_build(self, source_name: str, version: str) -> SourceBuildArtifact | None:
         """The stored build of a source version, or None."""
-        doc = self._read_document(self.builds_dir, source_name, SourceBuildDocument)
+        doc = self._read_rebuildable(self.builds_dir, source_name, SourceBuildDocument)
         if doc is None or version not in doc.versions:
             return None
         return _build_artifact_from_record(source_name, version, doc.versions[version])
@@ -816,7 +832,7 @@ class SourceDeploymentStore:
     def save_plan(self, artifact: SourcePlanArtifact, source: Source) -> Path:
         """Store a plan, keeping only the versions the source still has."""
         _assert_version_on_source(source, artifact.version)
-        doc = self._read_document(
+        doc = self._read_rebuildable(
             self.plans_dir, source.source, SourcePlanDocument
         ) or SourcePlanDocument(
             source=source.source,
@@ -832,7 +848,7 @@ class SourceDeploymentStore:
 
     def load_plan(self, source_name: str, version: str) -> SourcePlanArtifact | None:
         """The stored plan of a source version, or None."""
-        doc = self._read_document(self.plans_dir, source_name, SourcePlanDocument)
+        doc = self._read_rebuildable(self.plans_dir, source_name, SourcePlanDocument)
         if doc is None or version not in doc.versions:
             return None
         return _plan_artifact_from_record(source_name, version, doc.versions[version])
@@ -859,6 +875,9 @@ class SourceDeploymentStore:
         if result.applied if deployed is None else deployed:
             doc.deployed_version = result.version
             doc.table = table_fingerprint(source.versions[result.version])
+        # A view marked on a first deploy has no version yet for a converge to read.
+        if doc.live_views and not doc.views_version:
+            doc.views_version = doc.deployed_version or result.version
         doc.versions = _prune_versions_to_source(doc.versions, source)
         path = self._source_file(self.deploys_dir, source.source)
         yaml_dump(doc.model_dump(mode="json"), path)
@@ -894,13 +913,8 @@ class SourceDeploymentStore:
         yaml_dump(doc.model_dump(mode="json"), self._source_file(self.deploys_dir, source.source))
 
     def mark_views_unfenced(self, source: Source, standards: Iterable[str]) -> None:
-        """Have the next view converge make or drop each view again, under the lease its DDL ran under.
-
-        A source no deploy is recorded for has nothing for a converge to read.
-        """
-        doc = self.load_deploy_document(source.source)
-        if doc is None:
-            return
+        """Have the next view converge make or drop each view again, under the lease its DDL ran under."""
+        doc = self.load_deploy_document(source.source) or SourceDeployDocument(source=source.source)
         # No view renders as empty SQL, so none is taken for the one on the server.
         doc.live_views = {**doc.live_views, **dict.fromkeys(standards, "")}
         yaml_dump(doc.model_dump(mode="json"), self._source_file(self.deploys_dir, source.source))

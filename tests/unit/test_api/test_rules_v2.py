@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from scalo.api import ProblemError
 
 from dfe_engine.api.deps import AuthContext
+from dfe_engine.api.v1 import rulesV2
 from dfe_engine.api.v1.rulesV2 import (
     RuleV2CreateRequest,
     RuleV2FromHyperdxRequest,
@@ -920,3 +921,70 @@ def test_a_run_returns_rows_so_it_needs_schema_read_as_well(
         response = caller.post("/api/v1/rules-v2/run", json=body)
 
     assert response.status_code == status, response.text
+
+
+class _AnySources:
+    def __init__(self, *tests: SourceMatch):
+        self.tests = list(tests)
+
+    def get_source(self, name: str):
+        return Source(  # ty: ignore[pydantic-discarded-extra-argument]
+            source=name,
+            match=SourceMatch(any=self.tests),
+            transform=SourceTransform(engine="vector"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("value", "quoted"),
+    [
+        pytest.param("y", "'y'", id="plain"),
+        pytest.param("{match_value_0:String}", "'{match_value_0:String}'", id="placeholder"),
+    ],
+)
+def test_a_run_over_an_any_match_reads_only_the_sources_rows(monkeypatch, value, quoted):
+    sources = _AnySources(
+        SourceMatch(field="f", value=value),
+        SourceMatch(field="g", value="z", operator="includes"),
+    )
+
+    client = _ClickHouse()
+    monkeypatch.setattr(RuleCreationService, "_query_client", lambda _self: client)
+
+    answer, _client = _run(client=client, sources=sources)
+
+    assert answer.sql_errors == []
+    for sql, _kwargs in client.ran:
+        assert f"toString(_json.`f`) = {quoted}" in sql
+        assert "position(toString(_json.`g`), 'z') > 0" in sql
+        assert " OR " in sql
+
+
+def test_a_run_over_another_orgs_fetcher_source_is_refused(client, app, admin_headers, monkeypatch):
+    from dfe_engine.api.deps import get_source_registry
+
+    source = Source.model_validate(
+        {
+            "source": "theirs",
+            "current": "1.0.0",
+            "versions": {
+                "1.0.0": {
+                    "date_time": "2026-01-01",
+                    "fetcher": {"source_type": "aws", "org": "org-a", "config": {}},
+                }
+            },
+        }
+    )
+    registry = SimpleNamespace(get_source=lambda _name: source)
+    app.dependency_overrides[get_source_registry] = lambda: registry
+    monkeypatch.setattr(
+        "dfe_engine.api.v1.sources.held_org_names", lambda *_args, **_kwargs: {"org-b"}
+    )
+    monkeypatch.setattr(rulesV2, "_row_read_tenant_ids", lambda *_args: ["t-b"])
+    body = {"source": "theirs", "rule": {"where_clause": "severity = 'high'"}}
+
+    response = client.post("/api/v1/rules-v2/run", json=body, headers=admin_headers)
+
+    assert response.status_code == 403, response.text
+    assert response.json()["code"] == "org_not_granted"
+    assert "org-a" not in response.text

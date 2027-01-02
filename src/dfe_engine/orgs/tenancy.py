@@ -20,6 +20,7 @@ never disagree about which org a tenant id is.
 
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from scalo.logger import logger
@@ -92,6 +93,7 @@ class Tenancy:
         relays_read: Whether the deployed dfe-receiver takes a ``relay`` block.
         unreadable_credentials: The ids of the credential files that do not load, none
             of which is in ``credentials``.
+        unread_files: Those files, whose text a source check reads.
     """
 
     orgs: tuple[Org, ...] = ()
@@ -102,6 +104,7 @@ class Tenancy:
     list_error: Exception | None = None
     relays_read: bool = True
     unreadable_credentials: frozenset[str] = frozenset()
+    unread_files: tuple[Path, ...] = ()
 
     @classmethod
     def read(cls, registry: OrgRegistry) -> Tenancy:
@@ -109,8 +112,12 @@ class Tenancy:
 
         An unreadable your-org doc reads as none named, so the compile still runs and
         a record naming no org lands under ``unassigned`` until the doc is replaced. An
-        unreadable listener doc reads as every listener needing a token.
+        unreadable listener doc reads as every listener needing a token. While the deploy
+        repo is out of reach your org is the one last read.
         """
+        # Imported here: gitops loads the settings, which load this package.
+        from dfe_engine.gitops.repo import GitopsRemoteError
+
         try:
             home = registry.home_name()
         except ValueError as exc:
@@ -119,6 +126,12 @@ class Tenancy:
                 error=str(exc),
             )
             home = None
+        except GitopsRemoteError as exc:
+            home = registry.home_name_known()
+            logger.warning(
+                "your organisation was not read, the last name read stands",
+                error=str(exc),
+            )
         list_error = None
         try:
             closed = registry.token_listeners.get()
@@ -141,6 +154,9 @@ class Tenancy:
             token_listeners=closed,
             list_error=list_error,
             unreadable_credentials=unreadable_credentials,
+            unread_files=tuple(registry.ingest_credentials.damaged())
+            if unreadable_credentials
+            else (),
         )
 
     def without_org(self, name: str) -> Tenancy:
@@ -396,8 +412,15 @@ def _kept_binding(entry: Any, may_hold: Collection[str]) -> dict[str, Any]:
     if not isinstance(entry, dict):
         return _unassigned_binding()
     if isinstance(relay := entry.get("relay"), dict):
-        writes = [w for w in relay.get("writes") or [] if w.get("org") in may_hold]
-        return {**entry, "relay": {**relay, "writes": writes}}
+        writes, forwards = (
+            value if isinstance(value := relay.get(key), list) else []
+            for key in ("writes", "forwards")
+        )
+        kept = {
+            "writes": [w for w in writes if isinstance(w, dict) and w.get("org") in may_hold],
+            "forwards": [site for site in forwards if isinstance(site, str)],
+        }
+        return {**entry, "relay": {**relay, **kept}}
     stored = entry.get("orgs")
     orgs = [org for org in stored if org in may_hold] if isinstance(stored, list) else []
     if not orgs:

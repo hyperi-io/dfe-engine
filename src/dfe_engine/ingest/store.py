@@ -18,13 +18,15 @@ from typing import Any
 
 from dfe_schemas.compat import load_compat_profile, profile_ids
 from dfe_schemas.loader import SchemaError
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from scalo.api import etag_of
 from scalo.logger import logger
 
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
+from dfe_engine.gitcrud.engine import UnreadableResourceError, load_fault, printable_name
 from dfe_engine.gitcrud.routing import GovernedWrites, WriteOutcome, WritePosture
 from dfe_engine.ingest.models import CompatProfile, CompatSetting, IngestRules, RuleOrder
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS
 
 PROFILES_CLASS = "compat_profiles"
 SETTINGS_CLASS = "gov_settings"
@@ -53,6 +55,16 @@ def profile_etag(profile: CompatProfile) -> str:
     return etag_of(profile.model_dump(mode="json"))
 
 
+def _checked[T: BaseModel](model: type[T], name: str, doc: dict[str, Any]) -> T:
+    """A settings document as *model*, or UnreadableResourceError where it doesn't fit."""
+    try:
+        return model.model_validate(doc)
+    except ValidationError as exc:
+        raise UnreadableResourceError(
+            f"governance/settings/{name}.yaml: {load_fault(exc)}"
+        ) from exc
+
+
 class IngestStore:
     """Reads and writes the ingest rule set's documents through one deploy repo.
 
@@ -66,65 +78,85 @@ class IngestStore:
 
     def read(self) -> IngestRules:
         """The order, profiles and default bindings as the deploy repo holds them now."""
+        profiles, unread = self._load_profiles()
         return IngestRules(
             order=self.order(),
-            profiles=self.profiles(),
+            profiles=profiles,
             defaults=tuple(self.compat().profiles),
+            unread=unread,
         )
 
     def profiles(self) -> dict[str, CompatProfile]:
-        """Every stored profile, by id. One that no longer parses is skipped loudly."""
+        """Every stored profile that loads, by id."""
+        return self._load_profiles()[0]
+
+    def _load_profiles(self) -> tuple[dict[str, CompatProfile], frozenset[str]]:
+        """Every stored profile by id, and the ids of those that don't load, each logged."""
         found: dict[str, CompatProfile] = {}
+        unread: set[str] = set()
         for name in self._crud.list(PROFILES_CLASS):
             try:
                 profile = CompatProfile.model_validate(self._crud.get(PROFILES_CLASS, name))
-            except ValidationError as exc:
+            except STORED_YAML_ERRORS as exc:
                 logger.warning(
-                    "compatibility profile skipped: it does not parse", profile=name, error=str(exc)
+                    "compatibility profile skipped: it does not parse",
+                    profile=printable_name(name),
+                    error=load_fault(exc),
                 )
+                unread.add(name)
                 continue
             if profile.id != name:
                 logger.warning(
                     "compatibility profile skipped: its id is not its name", profile=name
                 )
+                unread.add(name)
                 continue
             found[name] = profile
-        return found
+        return found, frozenset(unread)
 
     def profile(self, profile_id: str) -> CompatProfile:
         """One stored profile.
 
         Raises:
-            CompatProfileNotFoundError: No such profile is stored, or it does not parse.
+            CompatProfileNotFoundError: No such profile is stored.
+            UnreadableResourceError: It is stored and doesn't load.
         """
-        held = self.profiles().get(profile_id)
-        if held is None:
+        found, unread = self._load_profiles()
+        if profile_id in unread:
+            raise UnreadableResourceError(f"compatibility profile {profile_id!r} doesn't load")
+        if profile_id not in found:
             raise CompatProfileNotFoundError(profile_id)
-        return held
+        return found[profile_id]
 
     def compat(self) -> CompatSetting:
         """The deployment's default bindings, empty when none are stored."""
-        return CompatSetting.model_validate(self._setting(COMPAT_SETTING))
+        return _checked(CompatSetting, COMPAT_SETTING, self._setting(COMPAT_SETTING))
 
     def order(self) -> RuleOrder:
         """The rule order, empty when none is stored."""
-        return RuleOrder.model_validate(self._setting(ORDER_SETTING))
+        return _checked(RuleOrder, ORDER_SETTING, self._setting(ORDER_SETTING))
 
     def order_at_head(self) -> tuple[RuleOrder, str | None]:
         """The rule order and the head it was read at, the base its conditional write takes."""
         doc, head = self._setting_at_head(ORDER_SETTING)
-        return RuleOrder.model_validate(doc), head
+        return _checked(RuleOrder, ORDER_SETTING, doc), head
 
     def compat_at_head(self) -> tuple[CompatSetting, str | None]:
         """The default bindings and the head they were read at."""
         doc, head = self._setting_at_head(COMPAT_SETTING)
-        return CompatSetting.model_validate(doc), head
+        return _checked(CompatSetting, COMPAT_SETTING, doc), head
 
     def _setting(self, name: str) -> dict[str, Any]:
         try:
             return self._crud.get(SETTINGS_CLASS, name)
         except ResourceNotFoundError:
             return {}
+        except UnreadableResourceError:
+            raise
+        except STORED_YAML_ERRORS as exc:
+            raise UnreadableResourceError(
+                f"governance/settings/{name}.yaml: {load_fault(exc)}"
+            ) from exc
 
     def _setting_at_head(self, name: str) -> tuple[dict[str, Any], str | None]:
         # One guard over both, so an absent document is absent at the head returned.
@@ -184,8 +216,9 @@ class IngestStore:
         """Copy every profile the pinned dfe-schemas ships into the deploy repo, in one commit.
 
         A stored copy already equal to the shipped one is left alone, and so is an
-        operator's custom profile that holds a shipped id. A shipped profile that
-        does not read, or sets a field the receiver does not, is skipped loudly.
+        operator's custom profile that holds a shipped id. A shipped profile or a stored
+        copy that does not read, or one that sets a field the receiver does not, is
+        skipped loudly.
 
         Returns:
             The ids written.
@@ -209,6 +242,14 @@ class IngestStore:
                 stored = self._crud.get(PROFILES_CLASS, profile_id)
             except ResourceNotFoundError:
                 stored = None
+            except STORED_YAML_ERRORS as exc:
+                # It may be an operator's custom profile, so it is never written over.
+                logger.warning(
+                    "shipped compatibility profile not seeded: the stored copy does not parse",
+                    profile=profile_id,
+                    error=load_fault(exc),
+                )
+                continue
             if stored == shipped:
                 continue
             if stored is not None and stored.get("resource_type") != "core":

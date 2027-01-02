@@ -52,6 +52,7 @@ from dfe_engine.feeds.store import (
     GROUPS,
     HUNTS,
     RULES,
+    SOURCES,
     TUNINGS,
     FeedFiles,
     listed,
@@ -241,6 +242,10 @@ class _Remembering(FeedType):
     @override
     def touches(self, tuning: Tuning, item: Item) -> bool:
         return self._type.touches(tuning, item)
+
+    @override
+    def is_edited(self, block: Mapping[str, Any], where_clause: str) -> bool:
+        return self._type.is_edited(block, where_clause)
 
     @override
     def bind(self, body: str, tunings: Sequence[Tuning], source: SourceView) -> Binding:
@@ -488,10 +493,14 @@ class RulePass:
 
     def _read(self, deps: PassDeps) -> _Snapshot:
         crud = deps.crud
+        # Named before the sources are read, so no commit rests on an older reading of one.
+        with _stops_if_unreadable(crud):
+            head = crud.head_revision()
         generation, sources, orgs = self._generation, deps.sources(), deps.orgs()
         tenants = _tenants(orgs)
         with _stops_if_unreadable(crud), crud.reading():
-            head = crud.head_revision()
+            # A source directory that can't be listed reads as no sources.
+            listed(crud, SOURCES)
             signature = _signature(crud, generation, sources, orgs)
             feed_files = take_feed_files(crud)
             rule_files = _take_rules(crud)

@@ -627,3 +627,37 @@ class TestHuntsByRule:
         resp = client.get(HUNTS, headers=admin_headers)
 
         assert len(resp.json()["items"]) == 3
+
+
+def test_a_v2_edit_keeps_where_a_v1_rule_reads(client, admin_headers, clickhouse):
+    _created(client, admin_headers, hunt_name="windows_hunt")
+
+    edit = {"severity": "low", "where_clause": "host = 'a'"}
+    resp = client.put("/api/v1/rules-v2/bob_attempts", json=edit, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    stored = get_rule_registry().get("bob_attempts")
+    assert (stored.source, stored.source_db, stored.source_table, stored.hunt_name) == (
+        "windows-audit",
+        "dfe",
+        "windows-audit",
+        "windows_hunt",
+    )
+    assert stored.severity == "low"
+
+
+def test_a_v2_preview_compiles_a_match_as_the_v2_save_stores_it(client, admin_headers, clickhouse):
+    condition = {"field": "host", "value": "web-1"}
+
+    preview = client.post(
+        "/api/v1/rules-v2/preview",
+        json={"source": "windows-audit", "condition": condition},
+        headers=admin_headers,
+    )
+    saved = client.post(
+        "/api/v1/rules-v2", json={"name": "on_host", "match": condition}, headers=admin_headers
+    )
+
+    assert preview.status_code == 200, preview.text
+    assert saved.status_code == 201, saved.text
+    assert preview.json()["where_clause"] == get_rule_registry().get("on_host").where_clause

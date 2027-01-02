@@ -21,7 +21,7 @@ from dfe_schemas.clickhouse import Platform
 from dfe_schemas.render import RenderedObject
 
 from dfe_engine.schema.applier import ManifestApplier
-from dfe_engine.schema.ledger import LedgerRow
+from dfe_engine.schema.ledger import LedgerError, LedgerRow
 
 _CREATE = (
     "CREATE MATERIALIZED VIEW IF NOT EXISTS `dfe`.`query_log_archive_mv` "
@@ -123,3 +123,22 @@ def test_a_create_with_no_select_separator_is_refused_by_name():
     with pytest.raises(SchemaApplyError, match="query_log_archive_mv"):
         applier.apply(odd)
     assert client.statements == []
+
+
+def test_a_ledger_that_could_not_be_read_takes_no_new_checksum():
+    written: list[object] = []
+
+    class _Unreadable:
+        def checksums(self) -> dict[tuple[str, str], LedgerRow]:
+            raise LedgerError("gone")
+
+        def record(self, rows: list) -> None:
+            written.extend(rows)
+
+    applier = ManifestApplier(_LiveView(), Platform.SELF_HOSTED, schemas_version="0.2.30")
+    with pytest.raises(LedgerError):
+        applier.attach_ledger(_Unreadable())  # ty: ignore[invalid-argument-type]
+    applier.apply(_rendered("new"))
+    applier.flush()
+
+    assert written == []

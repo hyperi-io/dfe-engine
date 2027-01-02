@@ -167,12 +167,14 @@ class TestSeeding:
         assert registry.is_core("dfe-alerts")
         assert registry.source_exists("dfe-alerts")
 
-    def test_it_records_the_source_as_built_and_deployed(self, registry, tmp_path):
+    @pytest.mark.parametrize("starts", [[True], [False, True]], ids=["at-once", "late-table"])
+    def test_it_records_the_source_as_built_and_deployed(self, registry, tmp_path, starts):
         # The table exists once the bootstrap has run, so reporting the source as never
         # built and never deployed would be false.
         settings = _settings(root=tmp_path)
 
-        seed_core_sources(registry=registry, settings=settings, tables_bootstrapped=True)
+        for bootstrapped in starts:
+            seed_core_sources(registry, settings, tables_bootstrapped=bootstrapped)
 
         source = registry.get_source("main")
         store = SourceDeploymentStore.from_settings(settings)

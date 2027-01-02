@@ -13,6 +13,7 @@ from dfe_engine.fieldmap.registry import (
     FieldMapReadOnlyError,
     FieldMapRegistry,
     FieldMapValidationError,
+    require_known_default_standard,
 )
 from dfe_engine.yaml_utils import yaml_dump
 from tests.support.present import present
@@ -99,6 +100,19 @@ class TestCRUD:
         loaded = registry.get_map("ecs", "linux-syslog")
         assert loaded.mappings == {"source.ip": "source_ip"}
 
+    def test_a_map_reads_back_as_it_was_saved(self, registry):
+        words = ["on", "No", "1:30", "0o17", "~", "", "2026-01-01", "plain"]
+        saved = registry.save_map(
+            {
+                "standard": "sigma",
+                "version": "1:30",
+                "description": "off",
+                "mappings": {word or "empty": word for word in words},
+                "sigma": {"*": [{"values": {"State": {"yes": "on", "no": "off"}}}]},
+            }
+        )
+        assert registry.get_map("sigma") == saved
+
     def test_save_invalid_dict_raises(self, registry):
         with pytest.raises(FieldMapValidationError):
             registry.save_map({"standard": "123bad"})
@@ -134,6 +148,22 @@ class TestCRUD:
 
     def test_delete_nonexistent_is_noop(self, registry):
         registry.delete_map("sigma", "nonexistent")
+
+    def test_a_standard_whose_map_is_named_yml_is_known(self, tmp_path):
+        (tmp_path / "brewery").mkdir()
+        (tmp_path / "brewery" / "_default.yml").write_text("", encoding="utf-8")
+
+        require_known_default_standard("brewery", tmp_path)
+
+    def test_delete_takes_a_map_the_operator_named_yml(self, registry):
+        registry.save_map(_make_field_map(source="windows-audit"))
+        saved = next(registry._directory.glob("sigma/windows-audit.yaml"))
+        saved.rename(saved.with_suffix(".yml"))
+        registry.check_for_change()
+
+        registry.delete_map("sigma", "windows-audit")
+
+        assert not registry.operator_map_exists("sigma", "windows-audit")
 
     def test_delete_default(self, registry):
         fm = _make_field_map(mappings={"User": "user_name"})

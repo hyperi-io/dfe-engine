@@ -52,3 +52,5 @@ transform:
 views:
   - standard: sigma
     taxonomy: macos
+    # The columns are ECS's, whatever standard the deployment maps rules to.
+    rule_standard: ecs

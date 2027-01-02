@@ -182,7 +182,10 @@ class _Snapshot:
             return False
         if (choice := self.choices.get(item.id)) is not None and choice.off:
             return False
-        return any(group.asks_for(item.id, item.labels) for group in self.groups.values())
+        # A group with no org left asks the pass for nothing.
+        return any(
+            group.orgs and group.asks_for(item.id, item.labels) for group in self.groups.values()
+        )
 
 
 # What each code of a BlockedUrlError means for a feed.
@@ -257,7 +260,7 @@ def review_waiting(
     Returns:
         The branch and when it was committed to, or None.
     """
-    for files in _waiting_reviews(crud, name, heads):
+    for files in _waiting_reviews(crud, name, heads, leave_out_damaged=True):
         branch = files[0].branch
         review = None
         if not deadline.expired:
@@ -284,8 +287,14 @@ def unusable_branches(crud: GitCrud, heads: BranchHeads) -> list[str]:
     return found
 
 
-def _waiting_reviews(crud: GitCrud, name: str, heads: BranchHeads) -> list[list[ReviewBranchFile]]:
-    """What each waiting review branch of *name*'s catalogue changes, latest first."""
+def _waiting_reviews(
+    crud: GitCrud, name: str, heads: BranchHeads, *, leave_out_damaged: bool = False
+) -> list[list[ReviewBranchFile]]:
+    """What each waiting review branch of *name*'s catalogue changes, latest first.
+
+    Raises:
+        DamagedReviewError: A branch has a damaged git object, unless *leave_out_damaged*.
+    """
     rc = crud.resource_class(CATALOGUE)
     directory = f"{rc.directory}/{name}"
     resource = f"{CATALOGUE}/{item_name(name, FETCH_RECORD)}"
@@ -297,7 +306,9 @@ def _waiting_reviews(crud: GitCrud, name: str, heads: BranchHeads) -> list[list[
         # A name that isn't UTF-8 comes back altered, so its head can't be looked up.
         return branch.startswith(prefix) and f"refs/heads/{branch}".encode() in heads.refs
 
-    for file in crud.repo.review_branch_files(directory, heads=heads, only=ours, deletions=True):
+    for file in crud.repo.review_branch_files(
+        directory, heads=heads, only=ours, deletions=True, leave_out_damaged=leave_out_damaged
+    ):
         changed.setdefault(file.branch, []).append(file)
     if not changed:
         return []
@@ -396,13 +407,16 @@ def _read_upstream(
         if deps.secrets is None:
             raise _Refused("no secrets backend is configured to read secret_path")
         try:
-            token = deps.secrets.get(feed.secret_path)
+            token = deps.secrets.get(feed.secret_path).strip()
         except Exception as exc:  # whatever the backend raises, the feed isn't fetched
             fault, why = type(exc).__name__, failure_reason(exc)
             said = why if fault in why else f"{fault}, {why}"
             raise _Refused(
                 f"secret_path can't be read from the {deps.secrets.provider} backend: {said}"
             ) from exc
+        # With no key Valhalla is asked for its demo set.
+        if not token:
+            raise _Refused("secret_path holds no value")
     tls = OutboundTls(deps.settings.crypto_profile)
     most = deps.settings.feeds
     bounds = Bounds(bytes=most.max_bytes, files=most.max_files)
@@ -638,6 +652,8 @@ def _fetch(
 def _fault(exc: ForgeError | OSError) -> str:
     """:func:`failure_reason`, naming the forge's host where the forge refused."""
     refused = exc.__cause__
+    while isinstance(refused, ForgeError):
+        refused = refused.__cause__
     if isinstance(exc, ForgeError) and isinstance(refused, httpx2.HTTPStatusError):
         host = host_of(str(refused.request.url))
         return f"the forge at {host} answered HTTP {refused.response.status_code}"

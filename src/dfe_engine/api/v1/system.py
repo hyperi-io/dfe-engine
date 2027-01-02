@@ -44,7 +44,7 @@ from dfe_engine.api.deps import (
     SourceReg,
     get_clickhouse_client,
     get_interactive_clickhouse_client,
-    get_source_registry,
+    get_source_registry_optional,
     refuse_without_grant,
     require_action,
     require_retention_setting_reauth,
@@ -67,6 +67,7 @@ from dfe_engine.auth.reauth import grant_target
 from dfe_engine.gitcrud import GitCrud
 from dfe_engine.gitcrud.retention import (
     MAX_DEFAULT_TTL_DAYS,
+    desired_days,
     effective_settings,
     resolve_state,
     set_stored,
@@ -816,7 +817,8 @@ def put_organisation(
                 raise ProblemError(
                     422, f"No enabled org {body.name!r} is registered", code="unknown_org"
                 )
-            get_source_registry().refuse_home_change(body.name)
+            if (sources := get_source_registry_optional()) is not None:
+                sources.refuse_home_change(body.name)
             if not dry_run:
                 store.set(actor=user.user_id, name=body.name, base_revision=revision)
 
@@ -973,6 +975,9 @@ async def require_retention_change_reauth(
         Depends(require_retention_change_reauth),
     ],
     responses={
+        409: {
+            "description": "file_unreadable: the file a named value goes in can't be read",
+        },
         422: {
             "description": "validation_error: a named value cannot be stored",
         },
@@ -1147,7 +1152,9 @@ class ApplyDefaultsResponse(ReviewFields):
         409: {
             "description": (
                 "conflict: a named source is engine-owned and cannot be edited, "
-                "or shares a match or an alias with another source"
+                "or shares a match or an alias with another source. "
+                "file_unreadable: the stored table defaults can't be read, so no source "
+                "was changed"
             ),
         },
         422: {
@@ -1187,8 +1194,9 @@ def apply_defaults(
     the branch merges, since main still carries the source as it was.
     """
     gc = _optional_gitcrud(request)
-    ttl = resolve_state(gc, settings)
-    table = resolve_defaults(gc, settings)
+    # A pin is permanent, so an override that can't be read stops it.
+    ttl_days = desired_days(gc, settings)
+    table = resolve_defaults(gc, settings, strict=True)
     loaded: list[tuple[Source, Source | None]] = []
     for name in body.sources:
         try:
@@ -1206,7 +1214,7 @@ def apply_defaults(
             source,
             header_type=table.header_type,
             header_version=table.header_version,
-            ttl_days=ttl.effective,
+            ttl_days=ttl_days,
             engine=table.engine,
         )
         if pinned is not None:
@@ -1241,7 +1249,7 @@ def apply_defaults(
             "updated",
             {
                 "version": stored.current,
-                "ttl_days": ttl.effective,
+                "ttl_days": ttl_days,
                 "common_header_type": table.header_type,
                 "common_header_version": table.header_version,
                 "engine": table.engine,

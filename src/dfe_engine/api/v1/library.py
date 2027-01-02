@@ -30,11 +30,14 @@ the version's digest, and publishing different content over an existing version 
 refused. Metadata and tags are mutable and never produce a version.
 """
 
-from typing import Any
+from collections.abc import Callable
+from functools import wraps
+from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from pydantic import BaseModel, Field
 from scalo.api import FieldError, ListParams, Page, ProblemError, paginate
+from scalo.logger import logger
 
 from dfe_engine.api.deps import CurrentUser, require_action
 from dfe_engine.api.v1.helm import conflict_error, has_override
@@ -42,6 +45,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.appmgmt import library, links, validate_language
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.derived_files import Unreadable
 from dfe_engine.gitcrud import ConcurrencyConflictError, GitCrud
 from dfe_engine.gitcrud.commit_policy import (
     SUBJECT_MAX,
@@ -250,10 +254,30 @@ def _state(value: str) -> library.ArtifactState:
 
 
 def _envelope(gc: GitCrud, name: str) -> dict:
+    return _envelope_at(gc, name)[0]
+
+
+def _envelope_at(gc: GitCrud, name: str) -> tuple[dict, str | None]:
+    """The stored artefact, and the deploy repo revision it was read at."""
     try:
-        return gc.get(_CLASS, name)
+        return gc.get_with_revision(_CLASS, name)
     except ResourceNotFoundError:
         raise ProblemError(404, f"no artefact {name!r}", code="no_such_artifact") from None
+
+
+def _read_again_on_conflict[**P, T](route: Callable[P, T]) -> Callable[P, T]:
+    """Run a write again from its read where the deploy repo changed under it.
+
+    Each write puts back the whole manifest, so one made from a stale read would drop
+    a version another writer had just published.
+    """
+
+    @wraps(route)
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        gc = _gitcrud(cast("Request", kwargs["request"]))
+        return gc.retry_on_conflict(lambda: route(*args, **kwargs))
+
+    return run
 
 
 def _version(env: dict, version: int) -> library.ArtifactVersion:
@@ -374,6 +398,7 @@ def _commit(
     *,
     summary: str,
     protected: bool = False,
+    revision: str | None = None,
     if_match: str | None = None,
     plan: library.BundlePlan | None = None,
 ) -> WriteResult:
@@ -381,6 +406,9 @@ def _commit(
 
     The manifest and any content files the change implies go in ONE commit, so a
     manifest never names a version whose file has not landed yet.
+
+    Raises:
+        ConcurrencyConflictError: The repo moved off *revision*, the caller naming no If-Match.
     """
     gc = _gitcrud(request)
     settings = request.app.state.settings
@@ -405,7 +433,7 @@ def _commit(
             writes=dict((plan or library.BundlePlan()).writes),
             removals=list((plan or library.BundlePlan()).removals),
             message=message,
-            base_revision=if_match,
+            base_revision=if_match or revision,
             branch=branch,
         )
 
@@ -427,6 +455,8 @@ def _commit(
             write=_write,
         )
     except ConcurrencyConflictError as exc:
+        if not if_match:
+            raise
         raise conflict_error(exc, request, user) from exc
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
@@ -481,10 +511,15 @@ def list_artifacts(
     """Every artefact, filtered. Different filters AND together."""
     gc = _gitcrud(request)
     out: list[ArtifactModel] = []
+    names = []
     for name in gc.list(_CLASS):
-        try:
-            summary = library.summarise(name, gc.get(_CLASS, name))
-        except library.InvalidArtifactError, ValueError:
+        if gc.can_name(_CLASS, name):
+            names.append(name)
+        else:
+            logger.warning("artefact left out", artefact=name, error="invalid name")
+    for name, summary in gc.derived(_CLASS, names, library.summarise).items():
+        if isinstance(summary, Unreadable):
+            logger.warning("artefact left out", artefact=name, error=summary.reason)
             continue
         if library.matches(
             summary, kind_name=kind, group=group, state=state or "", labels=label, text=q
@@ -554,6 +589,7 @@ def get_artifact(artifact: str, user: CurrentUser, request: Request) -> Artifact
 
 
 @router.patch("/{artifact}", response_model=WriteResult, dependencies=[_WRITE])
+@_read_again_on_conflict
 def patch_artifact(
     artifact: str,
     body: PatchArtifactRequest,
@@ -563,7 +599,7 @@ def patch_artifact(
 ) -> WriteResult:
     """Edit the classification metadata. Never produces a version."""
     name = _check_name(artifact)
-    doc = _envelope(_gitcrud(request), name)
+    doc, revision = _envelope_at(_gitcrud(request), name)
     try:
         changed = library.set_metadata(
             doc, description=body.description, labels=body.labels, group=body.group
@@ -574,7 +610,14 @@ def patch_artifact(
         return WriteResult(changed=False)
     protected = _enforce(request, user, name, doc)
     return _commit(
-        request, user, name, doc, summary="edit metadata", protected=protected, if_match=if_match
+        request,
+        user,
+        name,
+        doc,
+        summary="edit metadata",
+        protected=protected,
+        revision=revision,
+        if_match=if_match,
     )
 
 
@@ -597,6 +640,7 @@ def delete_artifact(artifact: str, user: CurrentUser, request: Request) -> Write
             "or set the artefact's state to disabled or deprecated",
             code="artifact_in_use",
         )
+    _enforce(request, user, name, {})
     settings = request.app.state.settings
     scope, subject_summary = _fit_subject(name, "remove artefact")
     message = build_message(
@@ -638,16 +682,25 @@ def delete_artifact(artifact: str, user: CurrentUser, request: Request) -> Write
 
 
 @router.put("/{artifact}/state", response_model=WriteResult, dependencies=[_WRITE])
+@_read_again_on_conflict
 def set_state(
     artifact: str, body: StateRequest, user: CurrentUser, request: Request
 ) -> WriteResult:
     """Set the lifecycle state."""
     name = _check_name(artifact)
-    doc = _envelope(_gitcrud(request), name)
+    doc, revision = _envelope_at(_gitcrud(request), name)
     if not library.set_state(doc, _state(body.state)):
         return WriteResult(changed=False)
     protected = _enforce(request, user, name, doc)
-    return _commit(request, user, name, doc, summary=f"state {body.state}", protected=protected)
+    return _commit(
+        request,
+        user,
+        name,
+        doc,
+        summary=f"state {body.state}",
+        protected=protected,
+        revision=revision,
+    )
 
 
 # --- versions ---
@@ -664,6 +717,7 @@ def list_versions(
 
 
 @router.post("/{artifact}/versions", response_model=WriteResult, dependencies=[_WRITE])
+@_read_again_on_conflict
 def publish_version(
     artifact: str,
     body: PublishVersionRequest,
@@ -677,7 +731,7 @@ def publish_version(
     it. Sending different content at an existing version number is refused.
     """
     name = _check_name(artifact)
-    doc = _envelope(_gitcrud(request), name)
+    doc, revision = _envelope_at(_gitcrud(request), name)
     try:
         artifact_kind = library.artifact_kind_of(doc)
     except library.UnknownKindError as exc:
@@ -712,6 +766,7 @@ def publish_version(
         doc,
         summary=f"publish v{version}",
         protected=protected,
+        revision=revision,
         if_match=if_match,
         plan=plan,
     )
@@ -737,13 +792,14 @@ def get_version(
 
 
 @router.post("/{artifact}/rollback", response_model=WriteResult, dependencies=[_WRITE])
+@_read_again_on_conflict
 def rollback(
     artifact: str, body: RollbackRequest, user: CurrentUser, request: Request
 ) -> WriteResult:
     """Point ``current`` back at an earlier version, keeping the newer ones."""
     name = _check_name(artifact)
     gc = _gitcrud(request)
-    doc = _envelope(gc, name)
+    doc, revision = _envelope_at(gc, name)
     found = _version(doc, body.version)
     # The stored bytes, not the API text form: rolling back rewrites the current
     # file, and a binary kind must land as itself.
@@ -766,6 +822,7 @@ def rollback(
         doc,
         summary=f"rollback to v{body.version}",
         protected=protected,
+        revision=revision,
         plan=plan,
     )
     return result.model_copy(update={"version": body.version})
@@ -775,12 +832,13 @@ def rollback(
 
 
 @router.put("/{artifact}/tags/{tag}", response_model=WriteResult, dependencies=[_WRITE])
+@_read_again_on_conflict
 def set_tag(
     artifact: str, tag: str, body: TagRequest, user: CurrentUser, request: Request
 ) -> WriteResult:
     """Point a tag at a version. Repointing is explicit, never a side effect."""
     name = _check_name(artifact)
-    doc = _envelope(_gitcrud(request), name)
+    doc, revision = _envelope_at(_gitcrud(request), name)
     _version(doc, body.version)
     try:
         changed = library.set_tag(doc, tag, body.version)
@@ -790,22 +848,31 @@ def set_tag(
         return WriteResult(changed=False, version=body.version)
     protected = _enforce(request, user, name, doc)
     result = _commit(
-        request, user, name, doc, summary=f"tag {tag} v{body.version}", protected=protected
+        request,
+        user,
+        name,
+        doc,
+        summary=f"tag {tag} v{body.version}",
+        protected=protected,
+        revision=revision,
     )
     return result.model_copy(update={"version": body.version})
 
 
 @router.delete("/{artifact}/tags/{tag}", response_model=WriteResult, dependencies=[_WRITE])
+@_read_again_on_conflict
 def delete_tag(artifact: str, tag: str, user: CurrentUser, request: Request) -> WriteResult:
     """Remove a tag. The versions it named are untouched."""
     name = _check_name(artifact)
-    doc = _envelope(_gitcrud(request), name)
+    doc, revision = _envelope_at(_gitcrud(request), name)
     try:
         library.delete_tag(doc, tag)
     except library.TagNotFoundError:
         raise ProblemError(404, f"no tag {tag!r}", code="no_such_tag") from None
     protected = _enforce(request, user, name, doc)
-    return _commit(request, user, name, doc, summary=f"untag {tag}", protected=protected)
+    return _commit(
+        request, user, name, doc, summary=f"untag {tag}", protected=protected, revision=revision
+    )
 
 
 # --- usage ---

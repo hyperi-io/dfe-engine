@@ -42,6 +42,7 @@ from dfe_engine.settings import (
     SourceSettings,
 )
 from dfe_engine.source.models import Source, SourceHeader, SourceSchema, SourceVersion
+from dfe_engine.source.registry import SourceValidationError
 from dfe_engine.yaml_utils import yaml_dump, yaml_load_string
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.core_sources import write_landing_definition
@@ -694,8 +695,70 @@ class TestSampleRows:
         )
         assert body.items() >= {"source": "cisco-ios", "match": expected}.items()
 
+    @pytest.mark.parametrize(
+        ("origin", "label"),
+        [
+            ({"external": {}}, "acme-logs"),
+            (
+                {
+                    "fetcher": {"source_type": "aws", "topic": "own"},
+                    "schema": {"meta_schema": SCHEMA_PATH, "meta_schema_version": "1.0.0"},
+                },
+                "acme-logs",
+            ),
+            ({"fetcher": {"source_type": "aws", "topic": "main"}}, "main"),
+        ],
+        ids=["external", "fetcher-own", "fetcher-main"],
+    )
+    def test_an_origin_with_no_match_reads_the_landing_table_by_its_label(
+        self, app, client, admin_headers, origin, label
+    ):
+        ch = _SampleClient()
+        app.dependency_overrides[get_clickhouse_client] = lambda: ch
+        _registries["source"].save_source(Source.model_validate({"source": "acme-logs", **origin}))
+
+        resp = client.get("/api/v1/schemas/acme-logs/sample-rows", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        sql, params = ch.calls[0]
+        assert "`_source`" in sql.partition("WHERE")[2]
+        assert params["match_value"] == label
+
 
 class TestPromoteField:
+    def test_an_external_source_takes_the_promoted_version(self, client: TestClient, admin_headers):
+        _registries["source"].save_source(
+            Source.model_validate({"source": "acme-logs", "external": {}})
+        )
+
+        resp = client.post(
+            "/api/v1/schemas/acme-logs/promote-field",
+            json={"json_path": "user.email", "data_type": "string", "schema_path": SCHEMA_PATH},
+            headers=admin_headers,
+        )
+
+        assert resp.status_code == 200, resp.text
+        source = _registries["source"].get_source("acme-logs")
+        assert source.external is not None
+        assert source.version(source.current).effective_schema().meta_schema_version == "1.1.0"
+
+    def test_a_source_the_registry_refuses_leaves_the_schema_as_it_was(
+        self, client: TestClient, admin_headers, monkeypatch
+    ):
+        def refused(_source) -> None:
+            raise SourceValidationError("refused")
+
+        monkeypatch.setattr(_registries["source"], "_validate_save", refused)
+
+        resp = client.post(
+            f"/api/v1/schemas/{NOMETA_SOURCE}/promote-field",
+            json={"json_path": "user.email", "data_type": "string", "schema_path": SCHEMA_PATH},
+            headers=admin_headers,
+        )
+
+        assert (resp.status_code, resp.json()["code"]) == (422, "validation_error")
+        assert _schema_versions(client, admin_headers, "1.0.0") == ["1.0.0"]
+
     def test_requires_auth(self, client: TestClient):
         resp = _promote(client, {}, {"json_path": "user.email", "data_type": "string"})
         assert resp.status_code == 401

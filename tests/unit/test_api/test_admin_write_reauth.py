@@ -12,6 +12,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from dfe_engine.api.deps import _registries
 from dfe_engine.auth.reauth import REAUTH_HEADER
 from dfe_engine.orgs.home import PLAIN_FILE
 from dfe_engine.settings import DFESettings
@@ -191,3 +192,18 @@ class TestAdminWriteReauth:
             "/api/v1/system/organisation", headers=admin_headers, json={"name": "acme"}
         )
         assert _code(named) != "reauth_required", named.text
+
+    def test_naming_the_organisation_needs_no_source_registry(
+        self, admin_headers: dict[str, str], app: FastAPI, client: TestClient, monkeypatch
+    ):
+        client.post("/api/v1/orgs", headers=admin_headers, json={"name": "acme"})
+        monkeypatch.delitem(_registries, "source", raising=False)
+
+        named = client.put(
+            "/api/v1/system/organisation",
+            headers={**admin_headers, "If-None-Match": "*"},
+            json={"name": "acme"},
+        )
+
+        assert named.status_code == 200, named.text
+        assert named.json()["name"] == "acme"

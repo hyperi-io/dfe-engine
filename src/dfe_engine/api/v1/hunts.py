@@ -54,6 +54,7 @@ from dfe_engine.api.deps import (
     Settings,
     get_clickhouse_client,
     get_interactive_clickhouse_client,
+    held_org_names,
     held_tenant_ids,
     reads_every_org,
     refuse_unheld_orgs,
@@ -65,7 +66,7 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.errors import ErrorCode, backend_failure
 from dfe_engine.api.review import apply_review_headers, name_taken, review_audit_detail
-from dfe_engine.api.v1.alerts import refuse_other_orgs_hunts
+from dfe_engine.api.v1.alerts import hunt_changed_meanwhile, refuse_other_orgs_hunts
 from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_permission_denied, audit_resource_change
 from dfe_engine.auth.models import AuthContext
@@ -234,19 +235,11 @@ def _store_edit(
     try:
         outcome = registry.save(name, config, created_by=user.user_id, expected=expected)
     except EditedMeanwhileError as exc:
-        raise _changed_meanwhile(name) from exc
+        raise hunt_changed_meanwhile(name) from exc
     _clear_auto_disable(settings, name, enabled=enabled, outcome=outcome)
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", name, "updated", review_audit_detail(outcome))
     return _hunt_detail(name, config, settings, rules)
-
-
-def _changed_meanwhile(name: str) -> ProblemError:
-    return ProblemError(
-        409,
-        f"Hunt '{name}' changed while this request was writing it: read it again",
-        code="conflict",
-    )
 
 
 def _resolve_customers(request: Request, config: dict[str, Any]) -> None:
@@ -391,9 +384,9 @@ def _check_hunt_will_run(
 ) -> None:
     """Refuse a hunt the runner could not run.
 
-    Each stored rule passes the query check a save runs against the table the runner reads
-    for it, and each results table a rule writes to is held to the columns the runner's
-    INSERT names, then given its row policy. Nothing is checked against ClickHouse where none
+    Each results table a rule writes to is held to the columns the runner's INSERT names,
+    and each stored rule passes the query check a save runs against the table the runner
+    reads for it. The results tables are then given their row policy. Nothing is checked against ClickHouse where none
     is configured or reachable.
     ``tenant_ids`` are the orgs the author may read, or None for every org.
 
@@ -407,7 +400,6 @@ def _check_hunt_will_run(
     refusal = service.targets_error(targets)
     if refusal:
         raise ProblemError(422, f"Hunt not saved: {refusal}", code=ErrorCode.INVALID_TARGET)
-    service.fence_targets(targets)
     problems: list[dict[str, Any]] = []
     for name, where, tables in _runnable_rules(config, settings, rules_dir):
         for error in service.check_stored(
@@ -423,6 +415,7 @@ def _check_hunt_will_run(
             code=ErrorCode.INVALID_SQL,
             sql_errors=problems,
         )
+    service.fence_targets(targets)
 
 
 router = APIRouter(prefix="/hunts", tags=["hunts"], dependencies=[WRITE_TURN])
@@ -1500,7 +1493,7 @@ def delete_hunt(
     try:
         outcome = registry.delete(name, created_by=user.user_id, expected=text)
     except EditedMeanwhileError as exc:
-        raise _changed_meanwhile(name) from exc
+        raise hunt_changed_meanwhile(name) from exc
     apply_review_headers(response, outcome)
     left: list[str] = []
     try:
@@ -1526,8 +1519,8 @@ def _held_hunt(
 
     Raises:
         ProblemError: 404 where it isn't stored, 409 ``file_unreadable`` where its file is
-            damaged, 403 ``org_not_granted`` where it reads an org *action* doesn't reach.
-            The refusal names no org.
+            damaged, 403 ``org_not_granted`` where it reads an org *action* doesn't reach,
+            or names none and *action* is held to some orgs. The refusal names no org.
     """
     try:
         registry.get(name)
@@ -1540,7 +1533,9 @@ def _held_hunt(
         ) from exc
     if stored is None:
         raise ProblemError(404, f"Hunt '{name}' not found", code="not_found")
-    if unheld_orgs(request, user, action, hunt_customers(stored)):
+    customers = hunt_customers(stored)
+    of_no_org = not customers and held_org_names(request, user, action) is not None
+    if of_no_org or unheld_orgs(request, user, action, customers):
         reason = f"hunt '{name}' reads an org '{action}' doesn't reach"
         audit_permission_denied(user.user_id, action, user.roles, reason)
         raise ProblemError(
@@ -1594,7 +1589,10 @@ def link_alert_destination(
     )
     if dry_run:
         return
-    outcome = add_destination_to_hunt(registry, name, destination)
+    try:
+        outcome = add_destination_to_hunt(registry, name, destination, created_by=user.user_id)
+    except EditedMeanwhileError as exc:
+        raise hunt_changed_meanwhile(name) from exc
     apply_review_headers(response, outcome)
     detail = {**(review_audit_detail(outcome) or {}), "destination_linked": destination}
     audit_resource_change(user.user_id, "hunt", name, "updated", detail)
@@ -1627,7 +1625,10 @@ def unlink_alert_destination(
         raise ProblemError(404, f"Hunt '{name}' doesn't notify '{destination}'", code="not_found")
     if dry_run:
         return
-    outcome = remove_destination_from_hunt(registry, name, destination)
+    try:
+        outcome = remove_destination_from_hunt(registry, name, destination, created_by=user.user_id)
+    except EditedMeanwhileError as exc:
+        raise hunt_changed_meanwhile(name) from exc
     apply_review_headers(response, outcome)
     held = outcome is not None and outcome.review_required
     if not held and alert_registry is not None:

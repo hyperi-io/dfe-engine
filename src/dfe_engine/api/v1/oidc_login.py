@@ -82,6 +82,7 @@ from dfe_engine.auth.reauth import (
     mint_reauth_grant,
 )
 from dfe_engine.auth.sessions import session_claims, token_lifetime
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.http_errors import describe_http_error
 from dfe_engine.names import StoreName
 from dfe_engine.settings import DFESettings, is_dev_posture
@@ -207,11 +208,8 @@ def _registered_state(request: Request, provider: str) -> bool | None:
         return None
     try:
         known = registry.get(provider)
-    except Exception as exc:  # malformed YAML on disk - not this request's problem
-        # The validation text quotes the file's values, so only the failure's class is logged.
-        logger.warning(
-            "OIDC provider registry read failed", provider=provider, **describe_http_error(exc)
-        )
+    except UnreadableResourceError as exc:
+        logger.warning("OIDC provider registry read failed", provider=provider, error=str(exc))
         return False
     return known is not None and known.enabled
 

@@ -62,6 +62,7 @@ class ErrorCode:
     TOO_MANY_TASKS = "too_many_tasks"
     DEPLOY_REPO_BUSY = "deploy_repo_busy"
     CHANGE_UNCONFIRMED = "change_unconfirmed"
+    FILE_UNREADABLE = "file_unreadable"
     CREDENTIALS_BUSY = "credentials_busy"
     SETTING_REFUSED = "setting_refused"
 
@@ -111,6 +112,14 @@ CHANGE_UNCONFIRMED_MESSAGE = (
 )
 DEPLOY_REPO_CHANGED_MESSAGE = (
     "The deploy repo changed while this was being saved, so it wasn't saved. Send the request again"
+)
+FILE_UNREADABLE_MESSAGE = (
+    "A stored file this request needs can't be read. The engine log names it, and the "
+    "request can be sent again once it is fixed"
+)
+REVIEW_NOT_OPENED_MESSAGE = (
+    "The change is on a review branch, but its pull request couldn't be opened. "
+    "Read it again before sending it again"
 )
 LISTENERS_NOT_STORED_MESSAGE = (
     "The credentials are unchanged, and any token this request would revoke stays live."
@@ -408,7 +417,10 @@ def install_exception_handlers(app: FastAPI) -> None:
         ConcurrencyConflictError,
         DeployRepoBusyError,
         ResourceNotFoundError,
+        UnreadableResourceError,
     )
+    from dfe_engine.gitcrud.forge import ForgeError
+    from dfe_engine.gitcrud.retention import RetentionUnreadable
     from dfe_engine.gitops.repo import (
         GitopsRefusedError,
         GitopsRemoteError,
@@ -423,6 +435,7 @@ def install_exception_handlers(app: FastAPI) -> None:
         ListWriteRefusedError,
     )
     from dfe_engine.secrets import SecretNameHeldError
+    from dfe_engine.yaml_utils import YamlValueError, YamlWriteError
 
     def is_scim(request: Request) -> bool:
         return request.url.path.startswith(SCIM_ROOT)
@@ -482,7 +495,7 @@ def install_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(UnloadableActionError)
     async def action_unloadable(_request: Request, exc: UnloadableActionError):
-        return _answer(409, "file_unreadable", str(exc))
+        return _answer(409, ErrorCode.FILE_UNREADABLE, str(exc))
 
     # ``waking`` is true while a ClickHouse Cloud auto-wake is in flight, so the
     # console can say "warming up" and back off rather than report an outage.
@@ -520,6 +533,19 @@ def install_exception_handlers(app: FastAPI) -> None:
             event="deploy repo push not confirmed",
             route=route_template(request.scope),
         )
+        return _answer(503, ErrorCode.CHANGE_UNCONFIRMED, message, service="gitops")
+
+    # Only a review write raises this, and its branch is pushed by then.
+    @app.exception_handler(ForgeError)
+    async def review_not_opened(request: Request, exc: ForgeError):
+        message = hide_backend_text(
+            REVIEW_NOT_OPENED_MESSAGE,
+            exc,
+            event="pull request not opened",
+            route=route_template(request.scope),
+        )
+        if is_scim(request):
+            return scim_error(503, message)
         return _answer(503, ErrorCode.CHANGE_UNCONFIRMED, message, service="gitops")
 
     # Any other failure to use the remote: rejected credentials, a missing repo, a diverged clone.
@@ -697,19 +723,28 @@ def install_exception_handlers(app: FastAPI) -> None:
             return scim_error(422, message)
         return _answer(422, ErrorCode.VALIDATION_ERROR, message)
 
-    # Its own handler, so neither this line nor the server's traceback can quote the file.
+    # Its own handler, so neither the log nor the server's traceback can quote the file.
     @app.exception_handler(AccountFileError)
-    async def account_file_unreadable(request: Request, exc: AccountFileError):
+    @app.exception_handler(RetentionUnreadable)
+    @app.exception_handler(UnreadableResourceError)
+    @app.exception_handler(YAMLError)
+    @app.exception_handler(YamlValueError)
+    async def file_unreadable(request: Request, exc: Exception):
+        # A write the engine refused, which no stored file explains.
+        if isinstance(exc, YamlWriteError):
+            return await unhandled(request, exc)
+        # A parse error's own text can quote the file, so its name and line stand for it.
+        mark = getattr(exc, "problem_mark", None)
         logger.error(
-            "Unhandled exception",
+            "stored file not readable",
             method=request.method,
             route=route_template(request.scope),
-            error=str(exc),
+            error=f"{mark.name} line {mark.line + 1}" if mark else str(exc),
         )
-        message = "An unexpected error occurred"
         if is_scim(request):
-            return scim_error(500, message)
-        return _answer(500, ErrorCode.INTERNAL_ERROR, message)
+            # 503, because an identity provider reads a 409 as a duplicate user.
+            return scim_error(503, FILE_UNREADABLE_MESSAGE)
+        return _answer(409, ErrorCode.FILE_UNREADABLE, FILE_UNREADABLE_MESSAGE)
 
     # Registered here, not by scalo, so a SCIM client gets the RFC 7644 envelope.
     @app.exception_handler(Exception)

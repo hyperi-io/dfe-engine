@@ -63,6 +63,37 @@ class TestTaskSubmitAndGet:
         json.dumps(result.model_dump(mode="json"))
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "value",
+        ["\ud800", {"\ud800": 1}, b"\xff", float("nan"), float("-inf")],
+        ids=["surrogate", "surrogate_key", "not_utf8", "nan", "infinity"],
+    )
+    async def test_a_result_with_no_wire_form_still_lists(self, manager: TaskManager, value):
+        async def odd_result(*, task):
+            return {"rows": [value]}
+
+        info = manager.submit("test:odd", odd_result)
+        await asyncio.sleep(0.1)
+
+        listed = manager.get(info.id)
+
+        assert listed is not None
+        json.dumps(listed.model_dump(mode="json"), allow_nan=False).encode("utf-8")
+
+    @pytest.mark.asyncio
+    async def test_two_keys_with_no_wire_form_stay_apart(self, manager: TaskManager):
+        async def odd_keys(*, task):
+            return json.loads(r'{"\ud800": 1, "\udfff": 2}')
+
+        info = manager.submit("test:odd_keys", odd_keys)
+        await asyncio.sleep(0.1)
+
+        listed = manager.get(info.id)
+
+        assert listed is not None
+        assert listed.result == {"\\ud800": 1, "\\udfff": 2}
+
+    @pytest.mark.asyncio
     async def test_a_reportable_failure_keeps_its_message(self, manager: TaskManager):
         async def fail(*, task):
             raise ValueError("boom")

@@ -27,6 +27,7 @@ from dfe_engine.hunts import worker as worker_module
 from dfe_engine.hunts.ch_coordinator import ChCoordinator
 from dfe_engine.hunts.delivery import MatchNotifier
 from dfe_engine.hunts.hunt_output import HuntResultSchema
+from dfe_engine.hunts.hunt_spec import HuntStatement
 from dfe_engine.hunts.rule_batches import HuntFaultError, group_rules, window_parameters
 from dfe_engine.hunts.rule_condition import refuse_labels
 from dfe_engine.hunts.run_status import read_missed_rules, read_rule_executions, read_run_status
@@ -669,23 +670,58 @@ class _Stopped(BaseException):
     """Ends a try where a killed process would."""
 
 
+class _Unanswered:
+    """A client that loses the answer to each write of detections."""
+
+    def __init__(self, client) -> None:
+        self._client = client
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def command(self, sql, **kwargs):
+        self._client.command(sql, **kwargs)
+        raise ConnectionResetError("the answer was lost")
+
+
+def _by_itself(db: str) -> HuntStatement:
+    """A hand-written rule for the events of kind ``a``."""
+    return HuntStatement(
+        sql=(
+            f"INSERT INTO `{db}`.detection (_timestamp, _timestamp_load, _org_id, matched_uuid, "
+            "rule_id, rule_name, source_table, hunt_name, severity, rule_author, rule_tags, _json) "
+            "SELECT _timestamp, _timestamp_load, _org_id, _uuid, 'solo', 'solo', 'main', "
+            f"'{HUNT}', 'high', '', [], _json FROM `{db}`.main "
+            "WHERE _json.kind::String = 'a' AND {window} AND {unseen}"
+        ),
+        rule_id="solo",
+        source=(db, "main"),
+        target=(db, "detection"),
+        tenant_ids=("acme",),
+    )
+
+
 @pytest.mark.parametrize(
-    ("cap", "tries", "want"),
+    ("solo", "cap", "late", "tries", "want"),
     [
-        pytest.param(9, ["fails"], [5], id="failed_once"),
-        pytest.param(3, ["fails", "fails"], [4], id="failed_twice_over_its_cap"),
-        pytest.param(9, ["stops"], [5], id="stopped"),
-        pytest.param(9, ["stops", "fails"], [5], id="stopped_then_failed"),
+        pytest.param(False, 9, False, ["fails"], [5], id="failed_once"),
+        pytest.param(False, 3, False, ["fails", "fails"], [4], id="failed_twice_over_its_cap"),
+        pytest.param(False, 9, False, ["stops"], [5], id="stopped"),
+        pytest.param(False, 9, False, ["stops", "fails"], [5], id="stopped_then_failed"),
+        pytest.param(False, 9, True, ["stops"], [5], id="stopped_with_late_events"),
+        pytest.param(True, 9, False, ["stops"], [5], id="by_itself_stopped"),
+        pytest.param(True, 9, True, ["stops"], [5], id="by_itself_stopped_with_late_events"),
+        pytest.param(True, 9, False, ["unanswered"], [5], id="by_itself_unanswered"),
     ],
 )
 def test_each_stored_match_is_alerted_once_however_many_tries_its_fire_takes(
-    ch_client, hunt_client, dfe_db, cap, tries, want
+    ch_client, hunt_client, dfe_db, solo, cap, late, tries, want
 ):
     faults = {"fails": DatabaseError("Code: 285. TOO_FEW_LIVE_REPLICAS"), "stops": _Stopped()}
-    _land(ch_client, dfe_db, ["a"] * 5)
+    _land(ch_client, dfe_db, ["a"] * 5, at=FIRE - (INTERVAL + 30 if late else 60))
     ChCoordinator(ch_client, database=dfe_db).set_watermark(HUNT, FIRE - INTERVAL)
 
-    def tick(number: int, fault: BaseException | None) -> None:
+    def tick(number: int, name: str = "") -> None:
         # Each try is another runner's, which has only ClickHouse to know the last one by.
         at = FIRE + INTERVAL + number * 1000
         coord = ChCoordinator(
@@ -696,10 +732,12 @@ def test_each_stored_match_is_alerted_once_however_many_tries_its_fire_takes(
             sleep=lambda _s: None,
             monotonic=lambda: 0.0,
         )
-        if fault is not None:
-            coord.record_misses = Mock(side_effect=fault)
+        if fault := faults.get(name):
+            # Only a hunt with batches records its misses.
+            step = "waiting_alert" if solo else "record_misses"
+            setattr(coord, step, Mock(side_effect=fault))
         worker = HuntWorker(
-            hunt_client,
+            _Unanswered(hunt_client) if name == "unanswered" else hunt_client,
             coord,
             notifier=MatchNotifier(),
             safe_horizon=False,
@@ -708,16 +746,21 @@ def test_each_stored_match_is_alerted_once_however_many_tries_its_fire_takes(
         HuntRunner(coord, worker, {HUNT: spec}).tick(at)
 
     with Webhook() as hook:
-        spec = batch_spec([batch_rule("a", dfe_db)], cap=cap).model_copy(
-            update={"alerts": {"channels": [hook.url]}}
+        spec = batch_spec([] if solo else [batch_rule("a", dfe_db)], cap=cap).model_copy(
+            update={
+                "alerts": {"channels": [hook.url]},
+                "queries": [_by_itself(dfe_db)] if solo else [],
+                "customers": ["acme"],
+                "tenant_ids": ["acme"],
+            }
         )
         for number, name in enumerate(tries):
             if name == "stops":
                 with pytest.raises(_Stopped):
-                    tick(number, faults[name])
+                    tick(number, name)
             else:
-                tick(number, faults[name])
-        tick(len(tries), None)
+                tick(number, name)
+        tick(len(tries))
 
     reader = ChCoordinator(ch_client, database=dfe_db)
     assert reader.get_watermark(HUNT) == FIRE

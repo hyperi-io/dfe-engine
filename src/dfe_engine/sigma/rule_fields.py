@@ -112,10 +112,14 @@ class RuleFields:
         self._table = table
         self._standard = standard
         self._steps = steps
-        self._mapped = mapped
+        self._places = mapped if places is None else places
+        # A target the source lacks leaves the standard's own place for the field.
+        self._mapped = {
+            **self._places,
+            **{name: target for name, target in mapped.items() if self._at(target)},
+        }
         self._own = {name: target for name, target in own.items() if self._at(target)}
         self._log_sources = log_sources
-        self._places = mapped if places is None else places
         self._names: dict[tuple[str | None, ...], dict[str, list[str]]] = {}
         self._unplaced: set[tuple[tuple[str | None, ...], str]] = set()
         self._split: dict[tuple[str | None, ...], dict[str, str | None]] = {}
@@ -260,16 +264,19 @@ class RuleFields:
             if found := self._at(places[plain], position):
                 return found
         for column in (plain, plain.replace(".", "_")):
-            if column in self._table:
-                return self._column(column, position)
-        # A rule may write a name no JSON path can spell.
-        return None if not name or "`" in name else self._inside(name)
+            # A column that holds no list may come from one in the event.
+            if column in self._table and (found := self._column(column, position)):
+                return found
+        return self._inside(name)
 
     def _at(self, target: str | FieldTarget, position: int | None = None) -> Column | None:
         if isinstance(target, str):
+            if not target.strip():
+                return None
             target = FieldTarget(column=target)
         if target.column and target.column in self._table:
-            return self._column(target.column, position)
+            if found := self._column(target.column, position):
+                return found
         if not target.json_path:
             return None
         item = "" if position is None else f"[{position}]"
@@ -284,7 +291,8 @@ class RuleFields:
         return found
 
     def _inside(self, path: str) -> Column | None:
-        if JSON_COLUMN not in self._table:
+        # A name or a mapping may hold what no JSON path can spell.
+        if JSON_COLUMN not in self._table or not path.strip() or "`" in path:
             return None
         found = Column(json_text(path), missing=json_missing(path))
         self._reads[found.text] = JSON_COLUMN

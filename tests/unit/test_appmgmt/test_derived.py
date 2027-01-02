@@ -13,13 +13,22 @@ from typing import Any
 
 import pytest
 
-from dfe_engine.appmgmt import derived, instances
-from dfe_engine.gitcrud.engine import ConcurrencyConflictError, get_path
+from dfe_engine.appmgmt import contract, derived, instances
+from dfe_engine.gitcrud.engine import ConcurrencyConflictError, get_path, set_path
+from dfe_engine.ingest.models import CompatSetting, IngestRules, RuleOrder
+from dfe_engine.ingest.store import IngestStore
+from dfe_engine.orgs.ingest_credentials import IngestCredential
 from dfe_engine.orgs.models import Org
 from dfe_engine.orgs.tenancy import Tenancy
-from dfe_engine.source.models import Source, SourceWriteRequest, source_from_write
+from dfe_engine.source.models import (
+    CompatBinding,
+    Source,
+    SourceWriteRequest,
+    source_from_write,
+)
 from dfe_engine.source.reader import SourceSnapshot
 from dfe_engine.source.registry import SourceNotFoundError
+from dfe_engine.yaml_utils import yaml_dump_string
 from tests.support.present import present
 
 from .conftest import FakeRegistry as _Registry
@@ -192,9 +201,6 @@ class TestStackRouting:
     def test_a_credential_bound_since_the_last_sync_changes_the_receiver_alone(
         self, crud, settings
     ):
-        from dfe_engine.orgs.ingest_credentials import IngestCredential
-        from dfe_engine.orgs.models import Org
-
         for service in (RECEIVER, LOADER):
             app = instances.instance_of(service, "main")
             _put(crud, app, instances.initial_overlay(app))
@@ -702,3 +708,181 @@ class TestDescribe:
     def test_the_report_line_names_the_instance_and_the_action(self):
         change = derived.DerivedChange(instances.instance_of(FETCHER, "x"), "deploy", {})
         assert change.describe() == "dfe-fetcher/x: deploy instance"
+
+
+class _OneUnreadable(_Registry):
+    """A registry storing a ``torn`` source that no longer parses."""
+
+    def stored_names(self) -> list[str]:
+        return [*super().stored_names(), "torn"]
+
+
+LEGACY = "dfe-legacy-2x"
+
+
+class _StoredRules(_Registry):
+    """A registry whose ingest rules are the deploy repo's."""
+
+    def __init__(self, sources: list[Source], crud) -> None:
+        super().__init__(sources)
+        self._store = IngestStore(crud)
+
+    def ingest_rules(self) -> IngestRules:
+        return self._store.read()
+
+
+@pytest.mark.parametrize(
+    ("path", "text", "told"),
+    [
+        (
+            f"config/compat-profiles/{LEGACY}.yaml",
+            "id: [unclosed\n",
+            f"compatibility profile {LEGACY} can't be read",
+        ),
+        (
+            f"config/compat-profiles/{LEGACY}.yaml",
+            "id: other\n",
+            f"compatibility profile {LEGACY} can't be read",
+        ),
+        ("config/compat-profiles/elastic-agent.yaml", "- a\n", None),
+        (
+            "governance/settings/ingest-order.yaml",
+            "_source: [unclosed\n",
+            "governance/settings/ingest-order.yaml: line 2 is not valid",
+        ),
+        (
+            "governance/settings/compat.yaml",
+            "profiles: 3\n",
+            "governance/settings/compat.yaml: the value of profiles is not valid",
+        ),
+    ],
+    ids=["profile-torn", "profile-wrong", "profile-not-bound", "order", "bindings"],
+)
+def test_the_receiver_keeps_its_rules_while_an_ingest_rule_document_cannot_be_read(
+    crud, settings, path, text, told
+):
+    receiver, loader = (instances.instance_of(service, "main") for service in (RECEIVER, LOADER))
+    for app in (receiver, loader):
+        _put(crud, app, instances.initial_overlay(app))
+    store = IngestStore(crud)
+    store.seed_core_profiles()
+    store.put_compat(
+        CompatSetting(profiles=[CompatBinding(profile=LEGACY)]), ACTOR, base_revision=None
+    )
+    store.put_order(RuleOrder(source=["source.zulu", "source.alpha"]), ACTOR, base_revision=None)
+    named = [_receiver_source("alpha"), _receiver_source("zulu")]
+    _reconcile(crud, _StoredRules(named, crud), settings)
+    rules = get_path(instances.read_overlay(crud, receiver), "config.rules")
+    assert any(rule["id"].startswith(f"compat.{LEGACY}.") for rule in rules["rules"])
+    (crud.repo.path / path).write_text(text)
+    credential = IngestCredential(
+        name="agents", org="acme", orgs=["acme"], default_org="acme", listeners=["http"]
+    )
+    tenancy = Tenancy(orgs=(Org(name="acme"),), credentials=(credential,))
+    registry = _StoredRules([*named, _receiver_source("fresh")], crud)
+    problems: list[str] = []
+
+    _apply(crud, derived.plan(crud, registry, settings, tenancy=tenancy, problems=problems))
+
+    assert problems == ([told] if told else [])
+    after = instances.read_overlay(crud, receiver)
+    assert (get_path(after, "config.rules") == rules) is bool(told)
+    assert "agents" in get_path(after, "config.ingest_bindings.credentials")
+    tables = get_path(instances.read_overlay(crud, loader), "config.routing.source_to_table")
+    assert "fresh" in tables
+    assert derived.plan(crud, registry, settings, tenancy=tenancy) == []
+
+
+class TestWhileASourceCannotBeRead:
+    @pytest.mark.parametrize("topics", [None, 5, ["x"]], ids=["null", "number", "names"])
+    def test_every_other_source_is_routed_and_no_route_is_dropped(self, crud, settings, topics):
+        apps = [instances.instance_of(service, "main") for service in (RECEIVER, LOADER)]
+        for app in apps:
+            _put(crud, app, instances.initial_overlay(app))
+        named = [_receiver_source(name) for name in ("alpha", "torn", "zulu")]
+        _reconcile(crud, _Registry(named), settings)
+        receiver, loader = apps
+        routes = instances.read_overlay(crud, loader)
+        set_path(routes, "config.routing.external_topics", topics)
+        _put(crud, loader, routes)
+        stored = instances.read_overlay(crud, receiver)
+        bindings = get_path(stored, "config.ingest_bindings")
+        routing_block = dict(get_path(stored, "config.routing"))
+        set_path(stored, "config.ingest_bindings", {"stale": True})
+        set_path(stored, "config.routing.default_org_id", "former")
+        set_path(stored, "config.destinations.default", ["loader", "dfe-archiver"])
+        _put(crud, receiver, stored)
+        moved = {"field": "_json.app", "operator": "equals", "value": "moved"}
+        readable = [
+            _receiver_source("alpha"),
+            _receiver_source("fresh"),
+            _receiver_source("zulu", match=moved),
+        ]
+
+        _reconcile(crud, _OneUnreadable(readable), settings)
+
+        after = instances.read_overlay(crud, receiver)
+        assert get_path(after, "config.ingest_bindings") == bindings
+        assert get_path(after, "config.routing") == routing_block
+        assert get_path(after, "config.destinations.default") == ["loader", "dfe-archiver"]
+        rules = get_path(after, "config.rules.rules")
+        ids = ["source.alpha", "source.torn", "source.fresh", "source.zulu"]
+        assert [rule["id"] for rule in rules] == ids
+        assert rules[-1]["match"]["value"] == "moved"
+        tables = get_path(instances.read_overlay(crud, loader), "config.routing.source_to_table")
+        assert {"torn", "fresh"} <= set(tables)
+
+    def test_an_unreadable_parked_copy_is_not_parked_over(self, crud, settings):
+        app = instances.instance_of(VRL, "filebeat")
+        doc = instances.initial_overlay(app)
+        set_path(doc, "fileSets.transforms.files", {"a.vrl": ".a = 1\n"})
+        _put(crud, app, doc)
+        cls = crud.resource_class(instances.HELMVARS_CLASS)
+        crud.repo.publish(
+            {f"{cls.directory}/{app.parked_name}{cls.suffix}": "a: {\n"}, "test: damage"
+        )
+        registry = _Registry([_receiver_source(state="dormant")])
+
+        planned = _plan(crud, registry, settings)
+
+        assert [change for change in planned if change.app == app] == []
+
+    def test_a_parked_copy_restored_only_in_part_is_kept(self, crud, settings):
+        app = instances.instance_of(VRL, "filebeat")
+        _put(crud, app, instances.initial_overlay(app))
+        kept = {"fileSets": {"transforms": {"files": {"a.vrl": ".a = 1\n"}}, "gone": {"x": 1}}}
+        crud.put(instances.HELMVARS_CLASS, app.parked_name, kept, ACTOR, message="test: park")
+        source = _receiver_source(transform={"engine": "vrl"})
+        problems: list[str] = []
+
+        planned = derived.plan(
+            crud, _Registry([source]), settings, tenancy=NO_TENANCY, problems=problems
+        )
+
+        assert [change.unpark for change in planned if change.app == app] == [False]
+        assert problems == [f"{app.parked_name}: not all of it could be restored"]
+
+    @pytest.mark.parametrize(
+        "schema",
+        ["{", '{"type": "object", "properties": {"routing": {"type": "string"}}}'],
+        ids=["unreadable", "refuses-the-overlay"],
+    )
+    def test_a_contract_costs_only_its_own_app(self, crud, settings, monkeypatch, tmp_path, schema):
+        mounted = tmp_path / "contracts" / RECEIVER
+        mounted.mkdir(parents=True)
+        (mounted / "config-schema.json").write_text(schema, encoding="utf-8")
+        monkeypatch.setenv(contract.CONTRACT_DIR_ENV, str(mounted.parent))
+        apps = [instances.instance_of(service, "main") for service in (RECEIVER, LOADER)]
+        for app in apps:
+            crud.repo.publish(
+                {
+                    instances.overlay_file(crud, app): yaml_dump_string(
+                        instances.initial_overlay(app)
+                    )
+                },
+                "test: seed",
+            )
+
+        done = _reconcile(crud, _Registry([]), settings)
+
+        assert done == [f"{LOADER}/main: sync routing"]

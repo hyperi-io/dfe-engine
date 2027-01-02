@@ -12,6 +12,7 @@ from dfe_engine.settings import (
     AuthSettings,
     DFESettings,
     DirectSqlSettings,
+    FeedsSettings,
     HuntsSettings,
     WecSettings,
     load_settings,
@@ -1812,6 +1813,21 @@ class TestEverySettingIsRead:
                 assert isinstance(model, type), path
                 assert issubclass(model, BaseModel), path
             assert leaf in model.model_fields, path
+
+    def test_every_feed_setting_has_a_variable(self, monkeypatch: pytest.MonkeyPatch):
+        sent = {
+            name: type(field.default)(field.default * 0.5)
+            if isinstance(field.default, float)
+            else field.default + 1
+            for name, field in FeedsSettings.model_fields.items()
+            if isinstance(field.default, int | float)
+        } | {"hunt_cron": "0 * * * *", "allowed_hosts": ["git.example"]}
+        assert sent.keys() == FeedsSettings.model_fields.keys()
+        for name, value in sent.items():
+            text = ",".join(value) if isinstance(value, list) else str(value)
+            monkeypatch.setenv(f"DFE_ENGINE_FEEDS_{name.upper()}", text)
+
+        assert load_settings().feeds.model_dump() == sent
 
     def test_no_setting_shares_a_variable_with_the_dfe_command(self) -> None:
         # `docker exec dfe-engine dfe ...` runs the command in the server's own environment.

@@ -253,6 +253,18 @@ def _operators_route(bench: Bench) -> None:
     assert made.status_code == 201, made.text
 
 
+def _operators_sql_rule(bench: Bench) -> None:
+    """Store a rule holding only its own SELECT on the bakery pack's table."""
+    sql = "SELECT * FROM dfe.`oven-temps` WHERE 1 = 1"
+    bench.crud.put("rules", "by-hand", {"original_sql": sql}, "operator")
+
+
+def _operators_route_that_wont_load(bench: Bench) -> None:
+    _operators_route(bench)
+    stored = bench.crud.get("sources", "crates")
+    bench.crud.put("sources", "crates", {**stored, "state": "no-such-state"}, "operator")
+
+
 def _drop_all_but_deliveries(folder: Path) -> None:
     for kind in ("rules", "hunts", "console"):
         shutil.rmtree(folder / kind)
@@ -268,6 +280,8 @@ def _drop_all_but_deliveries(folder: Path) -> None:
         (_operators_hot_oven, "rules/hot-oven reads sources/oven-temps"),
         (_operators_hunt_on_a_table, "hunts/day-shift reads sources/oven-temps"),
         (_operators_route, "sources/crates reads sources/oven-temps"),
+        (_operators_sql_rule, "rules/by-hand reads sources/oven-temps"),
+        (_operators_route_that_wont_load, "sources/crates can't be read"),
     ],
 )
 def test_an_object_an_operator_reads_is_not_dropped(
@@ -804,6 +818,11 @@ def test_a_pack_s_feed_and_group_go_to_its_orgs_and_leave_with_it(
 
     bench.crud.put_many([], "admin", "cfg: gone", deletions=[("rule_groups", "mine")])
     before = len(bench.commits())
+    planned = bench.ok(bench.act(BAKERY, change, dry_run=True))
+    chosen = (
+        "the rule choices made on feed 'recipes' are deleted with it: recipes/gone, recipes/one"
+    )
+    assert chosen in planned["warnings"]
     bench.ok(bench.act(BAKERY, change))
 
     assert len(bench.commits()) == before + 1

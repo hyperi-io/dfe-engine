@@ -242,30 +242,36 @@ def apply_tuning(
     """Create a rule tuning, or replace it. It applies to every org that runs the rules."""
     gc = deploy_repo(request)
     doc = body.to_doc()
+    rule_pass = getattr(request.app.state, "rule_pass", None)
 
-    def attempt() -> tuple[str, WriteOutcome | None]:
+    def attempt() -> tuple[RuleTuningResponse, str, WriteOutcome | None]:
         current, head = doc_at_head(gc, TUNINGS, name)
         preconditions.check(doc_etag(current))
         if current is None and name.casefold() in {held.casefold() for held in gc.list(TUNINGS)}:
             raise ProblemError(409, f"A tuning already has the name {name!r}", code="name_taken")
         if dry_run:
             gc.check(TUNINGS, name, doc)
+        # Built first, so nothing that can fail comes after the commit.
+        read_now = _read_rules(request, gc)
+        result = _answer(name, body, *read_now, dry_run=dry_run, tried_by=rule_pass)
         if dry_run or doc_etag(doc) == doc_etag(current):
-            return "", None
-        return "updated" if current else "created", commit(
-            request,
-            user,
-            role=_WRITE,
-            scope=name,
-            summary="set the rule tuning" if current else "add the rule tuning",
-            writes=[(TUNINGS, name, doc)],
-            head=head,
-            create_only=current is None,
+            return result, "", None
+        return (
+            result,
+            "updated" if current else "created",
+            commit(
+                request,
+                user,
+                role=_WRITE,
+                scope=name,
+                summary="set the rule tuning" if current else "add the rule tuning",
+                writes=[(TUNINGS, name, doc)],
+                head=head,
+                create_only=current is None,
+            ),
         )
 
-    change, outcome = gc.retry_on_conflict(attempt)
-    rule_pass = getattr(request.app.state, "rule_pass", None)
-    result = _answer(name, body, *_read_rules(request, gc), dry_run=dry_run, tried_by=rule_pass)
+    result, change, outcome = gc.retry_on_conflict(attempt)
     response.headers["ETag"] = f'"{doc_etag(doc)}"'
     if outcome is None:
         return result
@@ -297,14 +303,15 @@ def remove_tuning(
     """Remove a rule tuning. The answer names the rules it applied to."""
     gc = deploy_repo(request)
 
-    def attempt() -> tuple[RuleTuning, WriteOutcome | None]:
+    def attempt() -> tuple[RuleTuningResponse, WriteOutcome | None]:
         with gc.reading():
             current, head = doc_at_head(gc, TUNINGS, name)
             tuning = _tuning(gc, name)
         preconditions.check(doc_etag(current))
+        result = _answer(name, tuning, *_read_rules(request, gc), dry_run=dry_run)
         if dry_run:
-            return tuning, None
-        return tuning, commit(
+            return result, None
+        return result, commit(
             request,
             user,
             role=_WRITE,
@@ -314,8 +321,7 @@ def remove_tuning(
             head=head,
         )
 
-    tuning, outcome = gc.retry_on_conflict(attempt)
-    result = _answer(name, tuning, *_read_rules(request, gc), dry_run=dry_run)
+    result, outcome = gc.retry_on_conflict(attempt)
     if outcome is None:
         return result
     audit_resource_change(

@@ -55,6 +55,7 @@ from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext, AuthorizationError
 from dfe_engine.auth.rbac_scopes import scopes_dict
+from dfe_engine.derived_files import Unreadable
 from dfe_engine.gitcrud import GitCrud, ResourceNotFoundError
 from dfe_engine.gitcrud.auto_merge import AutoMergeState, resolve_state, set_stored
 from dfe_engine.gitcrud.commit_policy import (
@@ -65,6 +66,7 @@ from dfe_engine.gitcrud.commit_policy import (
 from dfe_engine.gitcrud.log import LogEntry, UnknownCursorError, group_log, read_log
 from dfe_engine.gitcrud.models import ResourceClass
 from dfe_engine.gitcrud.registry import UnknownResourceClassError
+from dfe_engine.packs.record import RECORD_CLASS
 
 router = APIRouter(prefix="/gitops", tags=["Governed Ops: Gitops"], dependencies=[WRITE_TURN])
 
@@ -188,6 +190,13 @@ def _require_class_read(request: Request, user: AuthContext, rc: ResourceClass) 
             check_action(request, user, scopes_dict["role_read"])
 
 
+def _account_org(_name: str, doc: dict) -> str:
+    org = doc.get("org") or ""
+    if not isinstance(org, str):
+        raise ValueError("org is not text")
+    return org
+
+
 def _shown_names(
     request: Request, user: AuthContext, gc: GitCrud, cls: str, names: list[str]
 ) -> list[str]:
@@ -195,13 +204,19 @@ def _shown_names(
     match cls:
         case "accounts":
             action = scopes_dict["account_read"]
-            return [
-                name
-                for name in names
-                if reaches_org(
-                    action=action, org=gc.get(cls, name).get("org", ""), request=request, user=user
-                )
-            ]
+            shown_names = []
+            valid = []
+            for name in names:
+                if gc.can_name(cls, name):
+                    valid.append(name)
+                else:
+                    logger.warning("account file left out", account=name, error="invalid name")
+            for name, org in gc.derived(cls, valid, _account_org).items():
+                if isinstance(org, Unreadable):
+                    logger.warning("account file left out", account=name, error=org.reason)
+                elif reaches_org(action=action, org=org, request=request, user=user):
+                    shown_names.append(name)
+            return shown_names
         case "groups":
             stored = [request.app.state.group_store.get(name) for name in names]
             known = [group for group in stored if group is not None]
@@ -267,7 +282,8 @@ def list_classes(query: ListParams, user: CurrentUser, request: Request) -> Page
                 rbac_prefix=rc.rbac_prefix or rc.name,
                 directory=rc.directory,
                 versioned=rc.versioned,
-                action_writable=(rc.rbac_prefix or rc.name) != "governance",
+                action_writable=(rc.rbac_prefix or rc.name) != "governance"
+                and rc.name != RECORD_CLASS,
             )
             for rc in gc.registry.all()
         ],

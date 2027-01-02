@@ -40,6 +40,7 @@ listener is the whole deployment's.
 
 import functools
 from contextlib import nullcontext
+from dataclasses import replace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -89,7 +90,7 @@ from dfe_engine.appmgmt.scaling import DeployTarget
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.gitcrud import ConcurrencyConflictError
-from dfe_engine.gitcrud.engine import get_path
+from dfe_engine.gitcrud.engine import UnreadableResourceError, get_path
 from dfe_engine.gitops.repo import (
     GitopsRefusedError,
     GitopsRemoteError,
@@ -365,7 +366,8 @@ def list_rule_blocks(
             "description": (
                 "The list names other blocks than the field has now, because a source or a "
                 "binding changed since it was read (code order_conflict, the current list in "
-                "blocks)"
+                "blocks), or the file of a bound compatibility profile doesn't load (code "
+                "file_unreadable)"
             ),
         },
         **_REFUSED,
@@ -398,9 +400,10 @@ def reorder_rule_blocks(
             for index, block_id in enumerate(named)
             if named.index(block_id) != index
         ]
-        profiles = store.profiles()
-        defaults = tuple(store.compat().profiles)
-        compiled = _compiled(registry, IngestRules(order, profiles, defaults))
+        ingest = replace(store.read(), order=order)
+        if unread := ingest.unread_bound(registry.get_all_sources(states=("active",))):
+            raise UnreadableResourceError(f"compatibility profiles don't load: {unread}")
+        compiled = _compiled(registry, ingest)
         pinned = {block.id for block in compiled.blocks[body.target] if block.pinned}
         problems += [
             RuleProblem(f"blocks.{index}", f"{block_id!r} is pinned and keeps its place")
@@ -420,7 +423,7 @@ def reorder_rule_blocks(
             )
         desired = order.with_ids(body.target, named)
         response.headers["ETag"] = order_etag(desired)
-        reordered = _compiled(registry, IngestRules(desired, profiles, defaults))
+        reordered = _compiled(registry, replace(ingest, order=desired))
         if not dry_run:
             store.put_order(desired, user.user_id, base_revision=head)
         return reordered
@@ -559,7 +562,10 @@ def list_compat_profiles(registry: SourceReg, query: ListParams) -> Page[CompatP
 @router.get(
     "/compat-profiles/{profile}",
     response_model=CompatProfile,
-    responses={404: {"description": "No such profile is stored"}},
+    responses={
+        404: {"description": "No such profile is stored"},
+        409: {"description": "Its stored file doesn't load (code file_unreadable)"},
+    },
     dependencies=[_READ],
 )
 def get_compat_profile(profile: str, registry: SourceReg, response: Response) -> CompatProfile:
@@ -918,8 +924,8 @@ def _write_listener(
             could not be read or saved.
     """
     registry = request.app.state.org_registry
-    # An open holds it from the read to the write, so no credential lands between the two.
-    held = nullcontext() if close or dry_run else registry.bearer_lock
+    # Held from the read to the write, so no credential write moves the list between the two.
+    held = nullcontext() if dry_run else registry.bearer_lock
     try:
         with held:
             tenancy = _read_tenancy(request)
@@ -1005,7 +1011,15 @@ async def _listener_write(
     change = "closed" if close else "opened"
     audit_resource_change(user.user_id, "ingest_listener", listener, change)
     synced = await run_blocking(functools.partial(reconcile_tenancy, request, user))
-    written = await run_blocking(functools.partial(_listener_now, request, listener, user=user))
+    try:
+        written = await run_blocking(functools.partial(_listener_now, request, listener, user=user))
+    except ProblemError as exc:
+        raise ProblemError(
+            503,
+            f"Listener '{listener}' is {change}, but the engine couldn't read it back. "
+            "Read it again before sending this again",
+            code=ErrorCode.CHANGE_UNCONFIRMED,
+        ) from exc
     return IngestListenerWriteResponse(
         **written.model_dump(exclude={"restart_required"}),
         dry_run=False,

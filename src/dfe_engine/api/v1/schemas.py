@@ -103,7 +103,9 @@ from dfe_engine.source.models import (
     PROMOTED_FIELD_TYPE,
     Source,
     SourceHeader,
+    SourceMatch,
     SourceWriteRequest,
+    apply_source_write_update,
 )
 from dfe_engine.source.registry import SourceNotFoundError, SourceValidationError
 from dfe_engine.source.type_registry import TypeRegistry
@@ -1628,6 +1630,7 @@ def _source_write_after_promote(
         schema_config=schema_cfg,
         transform=snap.transform,
         fetcher=snap.fetcher,
+        external=snap.external,
         views=snap.views or None,
     )
 
@@ -1663,7 +1666,7 @@ def _discovery_target(source, ver, schema_registry, *, version_id: str, ch=None,
     A version with a ``meta_schema`` owns its own table once that version is
     **deployed** and the table exists in ClickHouse. Until then (or when the
     table is missing), discovery and sampling use ``db.<landing>`` filtered by
-    the version's match rule. When ``ch``/``db`` are omitted and the version is
+    the version's match rule, or by ``_source`` for a fetcher or external origin. When ``ch``/``db`` are omitted and the version is
     deployed, a version with ``meta_schema`` targets ``db.<source>``.
 
     Returns:
@@ -1689,6 +1692,10 @@ def _discovery_target(source, ver, schema_registry, *, version_id: str, ch=None,
             return source.table_name, None, columns
     if ver.when is not None:
         raise _not_sampleable(source.source, "when")
+    if ver.fetcher is not None or ver.external is not None:
+        # No receiver match selects these records, so their source label does.
+        label = ver.fetcher.landing_label(source.source) if ver.fetcher else source.source
+        match_rule = SourceMatch(field="_source", value=label)
     return target_table, match_rule, columns
 
 
@@ -2161,6 +2168,20 @@ def promote_field(
 
     new_ver = next_version_for_type(meta.current, "addition")
     review = ReviewRouting()
+    # Checked before the schema is written, so a refused source leaves no schema version behind.
+    try:
+        source_write = _source_write_after_promote(
+            source,
+            _version_id,
+            meta_schema=canonical,
+            meta_schema_version=new_ver,
+            had_meta_schema=had_meta_schema,
+        )
+        source_registry.validate_source(apply_source_write_update(source, source_write))
+    except (SourceValidationError, ValueError) as exc:
+        raise ProblemError(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc), code="validation_error"
+        ) from exc
 
     def add_promoted_version(doc: dict[str, Any]) -> None:
         add_version_in(
@@ -2209,13 +2230,7 @@ def promote_field(
     try:
         source_registry.update_source_from_write(
             source_name,
-            _source_write_after_promote(
-                source,
-                _version_id,
-                meta_schema=canonical,
-                meta_schema_version=new_ver,
-                had_meta_schema=had_meta_schema,
-            ),
+            source_write,
             created_by=user.user_id,
             description=f"source: attach {canonical} {new_ver} after field promote",
             routing=review,

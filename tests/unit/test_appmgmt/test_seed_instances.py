@@ -15,6 +15,7 @@ from dfe_engine.appmgmt import instances, seed_instances
 from dfe_engine.appmgmt.catalogue import Multiplicity, descriptor
 from dfe_engine.gitcrud.engine import get_path
 from dfe_engine.settings import DFESettings
+from tests.support.deploy_remote import write_meanwhile
 
 PROFILE = "docker-slim"
 ACTOR = "test"
@@ -94,6 +95,25 @@ class TestSeedDefaultInstances:
         seeded = seed_instances.seed_default_instances(crud, _settings())
 
         assert "dfe-receiver" not in seeded
+        assert get_path(instances.read_overlay(crud, app), "replicaCount") == 3
+        assert _marker(crud) == EXPECTED
+
+    @pytest.mark.parametrize("empty", [True, False])
+    def test_an_overlay_written_meanwhile_is_kept(self, crud, monkeypatch, empty):
+        if not empty:
+            crud.put(instances.HELMVARS_CLASS, "other-values", {"replicaCount": 1}, ACTOR)
+        app = instances.instance_of("dfe-receiver", seed_instances.SEED_INSTANCE)
+        doc = instances.initial_overlay(app, {"replicaCount": 3})
+        write_meanwhile(
+            monkeypatch,
+            crud.repo,
+            "publish",
+            lambda: crud.put(instances.HELMVARS_CLASS, app.overlay_name, doc, ACTOR),
+        )
+
+        seeded = seed_instances.seed_default_instances(crud, _settings())
+
+        assert seeded == [service for service in EXPECTED if service != "dfe-receiver"]
         assert get_path(instances.read_overlay(crud, app), "replicaCount") == 3
         assert _marker(crud) == EXPECTED
 

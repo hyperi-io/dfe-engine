@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING
 from scalo.logger import logger
 
 from dfe_engine.auth import auth_settings
-from dfe_engine.auth.accounts import Account, hash_password
+from dfe_engine.auth.accounts import Account, AccountFileError, hash_password
 from dfe_engine.auth.auth_settings import CLASS, NAME, AuthSettingsError, RecoverySettings
 from dfe_engine.auth.password_reviews import PasswordFile, password_at_start
 from dfe_engine.gitcrud.commit_policy import CommitContext, build_message
@@ -175,7 +175,14 @@ def seed(
     if crud is None:
         return ""
 
-    account = account_store.get(USERNAME)
+    try:
+        account = account_store.get(USERNAME)
+    except AccountFileError as exc:
+        logger.error(
+            "Left the break-glass account's file that does not load as it is, so it can't sign in",
+            error=exc.kind,
+        )
+        return ""
     if read_heads is None:
         read_heads = partial(crud.repo.branch_heads, bound="read")
     digest = stored_hash(crud)
@@ -227,5 +234,8 @@ def seed(
         logger.info("Reconciled the break-glass account from the deploy repo hash")
     elif account.email != email:
         account_store.update(USERNAME, email=email)
-    group_store.add_member(GROUP, USERNAME)
+    try:
+        group_store.add_member(GROUP, USERNAME)
+    except KeyError:
+        logger.error("The break-glass account has no role until its group loads", group=GROUP)
     return digest

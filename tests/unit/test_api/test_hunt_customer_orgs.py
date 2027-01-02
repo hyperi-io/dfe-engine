@@ -15,6 +15,7 @@ read the org registry, so the engine stores what each name resolves to.
 import pytest
 from fastapi.testclient import TestClient
 
+from dfe_engine.api.deps import _registries
 from dfe_engine.hunts.rule_model import Rule
 from dfe_engine.hunts.rule_registry import RuleRegistry
 from dfe_engine.hunts.schedule_publish import spec_sources
@@ -207,3 +208,44 @@ def test_running_or_deleting_a_hunt_needs_every_org_it_reads(
         assert "globex" not in resp.json()["detail"]
     gone = ask == "delete" and granted
     assert client.get(hunt, headers=admin_headers).status_code == (404 if gone else 200)
+
+
+@pytest.mark.parametrize("ask", ["run", "delete", "edit"])
+def test_a_hunt_that_names_no_org_takes_a_grant_over_every_org(
+    acme_author, client, admin_headers, ask
+):
+    registry = _registries["hunt_configs"]
+    registry.save("platform_hunt", {"cron": "0 * * * *", "rules": [], "customers": []})
+    hunt = f"{HUNTS}/platform_hunt"
+    body = {k: v for k, v in _HUNT.items() if k != "name"} | {"customers": ["acme"]}
+
+    resp = {
+        "run": lambda: acme_author.post(f"{hunt}/run"),
+        "delete": lambda: acme_author.delete(hunt),
+        "edit": lambda: acme_author.put(hunt, json=body),
+    }[ask]()
+
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "org_not_granted"
+    assert registry.get("platform_hunt")["customers"] == []
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        {"customers": "acme"},
+        {"customers": [1, "acme"]},
+        {"global_source_table_name": None, "global_target_table_name": 7},
+        {"cron": 5},
+    ],
+)
+def test_a_hunt_with_a_badly_typed_field_is_still_listed(client, admin_headers, odd):
+    registry = _registries["hunt_configs"]
+    plain = {"cron": "0 * * * *", "customers": ["acme"], "rules": []}
+    registry.save("windows_hunt", plain)
+    registry.save("odd_hunt", plain | odd)
+
+    resp = client.get(HUNTS, headers=admin_headers)
+
+    assert resp.status_code == 200, resp.text
+    assert {row["name"] for row in resp.json()["items"]} >= {"odd_hunt", "windows_hunt"}

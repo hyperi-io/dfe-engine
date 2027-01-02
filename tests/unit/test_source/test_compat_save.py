@@ -14,6 +14,7 @@ dfe-schemas wheel ships, as the engine seeds them at startup.
 import pytest
 
 from dfe_engine.gitcrud import GitCrud, default_registry
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.ingest.models import CompatSetting
 from dfe_engine.ingest.store import IngestStore
@@ -72,6 +73,29 @@ class TestSeeding:
 
         assert store.seed_core_profiles() == []
         assert crud.get("compat_profiles", LEGACY)["resource_type"] == "custom"
+
+
+@pytest.mark.parametrize("text", ["- a\n", "id: [unclosed\n"])
+def test_a_profile_that_does_not_parse_is_left_out_and_never_written_over(
+    registry, store, crud, text
+):
+    stored = crud.repo.path / "config/compat-profiles" / f"{LEGACY}.yaml"
+    stored.write_text(text)
+
+    assert list(store.profiles()) == [ELASTIC]
+    registry.save_source(_source("cisco-ios", match=_dataset("cisco_ios.log")))
+    assert store.seed_core_profiles() == []
+    assert stored.read_text() == text
+
+
+@pytest.mark.parametrize(
+    ("setting", "doc"), [("compat", {"profiles": 3}), ("ingest-order", {"_source": 3})]
+)
+def test_a_setting_of_the_wrong_shape_is_an_unreadable_file(store, crud, setting, doc):
+    crud.put("gov_settings", setting, doc, "test")
+
+    with pytest.raises(UnreadableResourceError):
+        store.read()
 
 
 class TestCompoundConditionsSave:
@@ -178,6 +202,22 @@ class TestProfileBindingsSave:
         assert _problems(caught) == [
             ("aliases.splunk-hec", "no compatibility profile 'splunk-hec'")
         ]
+
+    @pytest.mark.parametrize(
+        "names",
+        [{"compat_profiles": [{"profile": LEGACY}]}, {"aliases": {LEGACY: ["authentication"]}}],
+        ids=["binding", "alias"],
+    )
+    def test_a_profile_that_does_not_load_stops_the_save_naming_it_alone(
+        self, registry, crud, names
+    ):
+        (crud.repo.path / f"config/compat-profiles/{LEGACY}.yaml").write_text("- a\n")
+
+        with pytest.raises(UnreadableResourceError, match=LEGACY):
+            registry.save_source(_source("auth", match=_dataset("system.auth"), **names))
+
+        registry.save_source(_source("other", match=_dataset("other.auth")))
+        assert [found.source for found in registry.get_all_sources()] == ["other"]
 
     def test_aliases_under_an_unbound_profile_are_kept(self, registry):
         registry.save_source(

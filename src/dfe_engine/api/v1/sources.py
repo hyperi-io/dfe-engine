@@ -47,6 +47,7 @@ from typing import Annotated, Any, Literal, NamedTuple, NoReturn
 from dfe_schemas.clickhouse import PlatformProbe, ReplicationNotConfiguredError
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from ruamel.yaml import YAMLError
 from scalo.api import (
     DryRun,
     GetView,
@@ -87,6 +88,7 @@ from dfe_engine.api.deps import (
 )
 from dfe_engine.api.errors import (
     ACCESS_RULES_NOT_APPLIED,
+    FILE_UNREADABLE_MESSAGE,
     TOPICS_NOT_CREATED,
     ErrorCode,
     backend_failure,
@@ -122,13 +124,18 @@ from dfe_engine.appmgmt import (
 )
 from dfe_engine.appmgmt import catalogue as app_catalogue
 from dfe_engine.appmgmt.appconfig import OverlayConflictError
+from dfe_engine.appmgmt.contract import RefusedConfigError
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.models import AuthContext
 from dfe_engine.auth.rbac_scopes import scopes_dict
 from dfe_engine.exchange.models import SourceBundle, SourceImportResult
 from dfe_engine.exchange.schemas import ExchangeError
 from dfe_engine.exchange.sources import apply_source_bundle, build_source_bundle
-from dfe_engine.gitcrud.engine import ConcurrencyConflictError
+from dfe_engine.gitcrud.engine import (
+    ConcurrencyConflictError,
+    UnreadableResourceError,
+    load_fault,
+)
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.governance.ch.bootstrap import ch_admin_client
 from dfe_engine.manifest import ManifestError
@@ -155,6 +162,7 @@ from dfe_engine.source.deployment import (
     plan_deploy_statements,
     plan_from_build,
     previous_deployed_version_ids,
+    run_source_build,
     settings_change_for_table,
     ttl_change_for_table,
 )
@@ -194,7 +202,7 @@ from dfe_engine.source.registry import (
 from dfe_engine.source.site_writes import SourceBoundError, source_is_readable
 from dfe_engine.source.type_registry import LOW_CARDINALITY, Cardinality, fold_cardinality
 from dfe_engine.transport import SourceTransport
-from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_parse_scope
+from dfe_engine.yaml_utils import STORED_YAML_ERRORS, YamlValueError, yaml_parse_scope
 
 router = APIRouter(prefix="/sources", tags=["Sources"], dependencies=[WRITE_TURN])
 
@@ -326,6 +334,8 @@ def _failure_code(exc: Exception) -> str:
         return ErrorCode.INVALID_NAME
     if isinstance(exc, TaskCapacityError):
         return ErrorCode.TOO_MANY_TASKS
+    if isinstance(exc, UnreadableResourceError | YAMLError | YamlValueError):
+        return ErrorCode.FILE_UNREADABLE
     if isinstance(exc, SourceValidationError):
         return "validation_error"
     return "internal_error"
@@ -516,9 +526,11 @@ def _refuse_unknown_fetched_org(request: Request, body: SourceWriteRequest) -> N
     refuse_unknown_orgs(request, [org for org in named if org])
 
 
-def _refusal_for(request: Request, user: Any, exc: OverlayConflictError) -> str:
+def _refusal_for(
+    request: Request, user: Any, exc: OverlayConflictError | RefusedConfigError
+) -> str:
     """Why an overlay was not written, as *user* may be told it."""
-    if without_relay_reason(request, user, exc) is not None:
+    if isinstance(exc, RefusedConfigError) or without_relay_reason(request, user, exc) is not None:
         return "an app overlay was not written; the engine log has the reason"
     return str(exc)
 
@@ -617,7 +629,7 @@ def reconcile_derived_apps(
                     # A restore held for review keeps its parked copy until the overlay lands.
                     if change.unpark and change.action != "remove":
                         head = derived.drop_parked(gc, change.app, user.user_id, head)
-            except OverlayConflictError as exc:
+            except (OverlayConflictError, RefusedConfigError) as exc:
                 # The deploy repo kept the overlay, so that app runs as it did.
                 logger.warning(
                     "an app overlay was not written",
@@ -850,7 +862,10 @@ class BulkActionRequest(BaseModel):
     )
     dry_run: bool = Field(
         default=False,
-        description="Deploy only: plan/validate DDL without applying it. Ignored otherwise.",
+        description=(
+            "Deploy only: plan/validate DDL without applying it. "
+            "True with any other action is refused with 422."
+        ),
     )
 
     @field_validator("sources", mode="before")
@@ -872,6 +887,12 @@ class BulkActionRequest(BaseModel):
             elif self.action == "deploy" and versions[item.source] != item.version:
                 raise ValueError(f"source {item.source!r} is listed with two versions")
         self.sources = unique
+        return self
+
+    @model_validator(mode="after")
+    def _dry_run_is_for_deploy(self) -> BulkActionRequest:
+        if self.dry_run and self.action != "deploy":
+            raise ValueError("dry_run is for the deploy action only")
         return self
 
 
@@ -1492,11 +1513,17 @@ def readable_by_caller(
 
 
 def require_source_readable(
-    request: Request, user: AuthContext, registry: SourceReg, name: str
+    request: Request,
+    user: AuthContext,
+    registry: SourceReg,
+    name: str,
+    *,
+    action: str | None = None,
 ) -> None:
     """Refuse a read of the source ``name`` when it is bound to an org the caller lacks.
 
-    The rule :func:`readable_by_caller` lists by. A name no source holds passes, so
+    The rule :func:`readable_by_caller` lists by, over the orgs the caller holds
+    ``action`` in, ``source:read`` where none is given. A name no source holds passes, so
     the handler answers it with its own 404. A stored source that can't be read is
     refused, because its org is unknown and the error quotes stored values.
 
@@ -1504,7 +1531,10 @@ def require_source_readable(
         ProblemError: 403 ``org_not_granted`` for a source bound to an org the caller
             is not known to hold.
     """
-    held = held_source_orgs(request, user)
+    if action is None:
+        held = held_source_orgs(request, user)
+    else:
+        held = held_org_names(request, user, action)
     if held is None:
         return
     try:
@@ -2048,7 +2078,11 @@ def get_source_version(
         )
 
     store = SourceDeploymentStore.from_settings(settings)
-    deploy_doc = store.load_deploy_document(source.source)
+    try:
+        deploy_doc = store.load_deploy_document(source.source)
+    except STORED_YAML_ERRORS as exc:
+        logger.warning("source record not readable", source=name, error=load_fault(exc))
+        deploy_doc = None
     version_ids = sorted(source.versions.keys())
     prev_deployed = previous_deployed_version_ids(source, deploy_doc)
     snap = source.versions[version]
@@ -2246,16 +2280,13 @@ def plan_source_deploy(
         raise no_schema_error(name, version_id)
 
     settings = ttl_settings(request, settings)
-    store = SourceDeploymentStore.from_settings(settings)
     # The plan shows the DDL the deploy would apply, so it probes the same server.
     platform = platform_probe(settings, ch_client).platform
     try:
-        result, _artifact = ensure_build_artifact(
-            store,
+        result = run_source_build(
             source,
             version_id=version_id,
             schemas_base_dir=settings.schemas.schemas_dir or None,
-            refresh=True,
             platform=platform,
             settings=settings,
             field_map_registry=get_field_map_registry_optional(),
@@ -2594,6 +2625,7 @@ def _ensure_source_topics(
         source_replication_factor,
         stranded_source_topics,
         topics_managed,
+        transformed_topic,
     )
 
     if not topics_managed(settings):
@@ -2625,11 +2657,13 @@ def _ensure_source_topics(
     removed: list[str] = []
     pending: list[str] = []
     if rides_bus:
-        # None means the broker could not be asked, which the ensure above has already refused.
         stranded = stranded_source_topics(
             source, version_id=version_id, settings=settings, admin=admin
         )
-        if stranded and not _another_transform_writes(source, registry):
+        if stranded is None:
+            # Recorded as pending, which is what makes a later apps reconcile ask again.
+            pending = [transformed_topic(source.landing_label())]
+        elif stranded and not _another_transform_writes(source, registry):
             removed, pending = _settle_stranded(
                 source,
                 stranded,
@@ -3053,12 +3087,17 @@ async def _finish_deletes(
     recorded = await run_blocking(store.recorded_names)
     for name in names:
         # A bulk delete may name one that never existed, in a form no source can have.
-        if name in recorded:
-            await run_blocking(functools.partial(store.retire_source_records, name))
-        if not await _remove_hyperdx_source(request, name):
+        try:
+            if name in recorded:
+                await run_blocking(functools.partial(store.retire_source_records, name))
+            if not await _remove_hyperdx_source(request, name):
+                left.append(name)
+            elif name in recorded:
+                await run_blocking(functools.partial(store.delete_source_records, name))
+        except (OSError, *STORED_YAML_ERRORS) as exc:
+            # The delete is on main, so the next pass finishes what this one can't.
+            logger.warning("source records not cleared", source=name, error=load_fault(exc))
             left.append(name)
-        elif name in recorded:
-            await run_blocking(functools.partial(store.delete_source_records, name))
     return left
 
 
@@ -3558,7 +3597,18 @@ def _apply_source_schema(
     # it before any DDL or topic lands for a deploy that could never be recorded.
     if not dry_run and registry.is_core(name):
         _raise_save_validation_http(SourceCoreResourceError(action="deploy", source=name))
-    registry.refuse_bound_deploy(source, version_id)
+    try:
+        registry.refuse_bound_deploy(source, version_id)
+    except SourceValidationError as exc:
+        _raise_save_validation_http(exc)
+    if not dry_run:
+        # The deploy writes this record after the DDL, so one that doesn't load stops it first.
+        try:
+            SourceDeploymentStore.from_settings(settings).load_deploy_document(source.source)
+        except STORED_YAML_ERRORS as exc:
+            raise UnreadableResourceError(
+                f"source-deploys/{source.source}.yaml doesn't load"
+            ) from exc
 
     # A deploy reaches ClickHouse before the build, so the platform is probed on the
     # server the DDL lands on. A dry run only reads ClickHouse, and takes the
@@ -4140,7 +4190,6 @@ def _delete_stored_source(
 @router.post(
     "/bulk",
     response_model=BulkActionResponse,
-    dependencies=[Depends(require_action(scopes_dict["source_write"]))],
 )
 async def bulk_action(
     body: BulkActionRequest,
@@ -4164,6 +4213,8 @@ async def bulk_action(
     An action that applies immediately reports the one reconcile it ends with, as
     a single-source write does.
     """
+    needed = "source_delete" if body.action == "delete" else "source_write"
+    check_action(request, user, scopes_dict[needed])
     action_to_state = {"enable": "active", "disable": "disabled", "dormant": "dormant"}
     if body.action not in (*action_to_state, "delete", "deploy"):
         raise ProblemError(
@@ -4171,9 +4222,6 @@ async def bulk_action(
             f"Unknown action {body.action!r}. Must be: enable, disable, dormant, delete, deploy",
             code="validation_error",
         )
-    if body.action == "delete":
-        check_action(request, user, scopes_dict["source_delete"])
-
     if body.action == "deploy":
         response.status_code = 202
         bound = await run_blocking(functools.partial(_bound_deploys, body, registry))
@@ -4242,7 +4290,7 @@ def _bound_deploys(
     bound: dict[tuple[str, str | None], SourceBoundError] = {}
     for item in body.sources:
         try:
-            registry.refuse_bound_deploy(
+            registry.refuse_cut_off_deploy(
                 *_resolve_source_version(registry, item.source, item.version, default_current=True)
             )
         except SourceBoundError as exc:
@@ -4391,9 +4439,11 @@ def _apply_bulk(
             # A refusal the registry composed is the caller's to read. Anything else may be
             # the deploy repo's own text.
             error = str(e)
-            if code == "internal_error":
+            if code in ("internal_error", ErrorCode.FILE_UNREADABLE):
                 error = hide_backend_text(
-                    "the source could not be written; the engine log has the reason",
+                    FILE_UNREADABLE_MESSAGE
+                    if code == ErrorCode.FILE_UNREADABLE
+                    else "the source could not be written; the engine log has the reason",
                     e,
                     event="bulk source action failed",
                     source=name,
@@ -4577,14 +4627,28 @@ def _resolve_source_version(
     return source, version_id
 
 
+def _stored_record[T](load: Callable[[str, str], T], source_name: str, version_id: str) -> T | None:
+    """The build or deploy record of a version, or None when its file doesn't load."""
+    try:
+        return load(source_name, version_id)
+    except STORED_YAML_ERRORS as exc:
+        logger.warning(
+            "source record not readable",
+            source=source_name,
+            version=version_id,
+            error=load_fault(exc),
+        )
+        return None
+
+
 def _version_detail_from_snapshot(
     source_name: str,
     version_id: str,
     snap: SourceVersion,
     store: SourceDeploymentStore,
 ) -> SourceVersionDetail:
-    build = store.load_build(source_name, version_id)
-    deploy = store.load_deploy(source_name, version_id)
+    build = _stored_record(store.load_build, source_name, version_id)
+    deploy = _stored_record(store.load_deploy, source_name, version_id)
     return SourceVersionDetail(
         **snap.model_dump(mode="json"),
         source_build=_build_to_response(build) if build else None,

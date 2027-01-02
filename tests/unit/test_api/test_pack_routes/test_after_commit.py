@@ -7,6 +7,7 @@
 #  Copyright:    (c) 2026 HYPERI PTY LIMITED
 """What a pack's commit leaves to do is found from main, so a pass cut short is finished later."""
 
+import shutil
 import threading
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -174,6 +175,20 @@ def test_a_held_update_that_moves_no_table_waits_for_none(bench: Bench, backends
     held = bench.act(BAKERY, "update", {"parameters": {"min_celsius": 200}})
 
     assert (held.status_code, held.json()["sources_pending"]) == (202, [])
+
+
+def test_a_change_that_lands_never_answers_with_a_fault_of_the_deploy_records(bench: Bench) -> None:
+    bench.install(BAKERY)
+    plans = bench.store.plans_dir
+    shutil.rmtree(plans)
+    plans.write_text("")
+
+    bench.ok(bench.act(BAKERY, "remove"))
+    head = bench.crud.head_revision()
+    body = {"orgs": ["org_a"], "parameters": SETTINGS[BAKERY]}
+
+    assert bench.act(BAKERY, "install", body).status_code == 500
+    assert bench.crud.head_revision() == head
 
 
 # -- Take-downs ------------------------------------------------

@@ -92,15 +92,36 @@ class DeleteMarks:
         self._logged: set[str] = set()
 
     def names(self) -> list[str]:
-        """Every name marked whose mark can be read."""
+        """Every name marked whose mark can be read.
+
+        Raises:
+            SavedObjectsLeftError: The folder can't be read.
+        """
         return [name for name in self._entries() if self._read(name)[1] is not None]
 
     def _entries(self) -> list[str]:
-        """Everything in the folder, marks or not."""
+        """Everything in the folder, marks or not.
+
+        Raises:
+            SavedObjectsLeftError: The folder can't be read, so any name may be marked.
+        """
         try:
-            return sorted(os.listdir(self._dir))
+            entries = sorted(os.listdir(self._dir))
         except FileNotFoundError, NotADirectoryError:
-            return []
+            entries = []
+        except OSError as exc:
+            if self._first(""):
+                logger.error(
+                    "the delete marks can't be read, so no new name is taken",
+                    path=str(self._dir),
+                    error=type(exc).__name__,
+                )
+            raise SavedObjectsLeftError(
+                "deletes whose marks can't be read",
+                advice="Fix the folder the server log names, then send the request again.",
+            ) from exc
+        self._logged.discard("")
+        return entries
 
     def require_readable(self) -> None:
         """Raise ``SavedObjectsLeftError`` while any mark can't be read, its lines being unknown."""
@@ -154,6 +175,9 @@ class DeleteMarks:
 
         Read without the lock, so a write never waits on the clearing of an unrelated name.
         A mark's lines are stored before its record changes, and are only ever added to.
+
+        Raises:
+            SavedObjectsLeftError: The folder can't be read.
         """
         found = []
         for name in self._entries():

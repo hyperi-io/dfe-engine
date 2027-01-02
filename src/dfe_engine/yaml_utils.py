@@ -25,7 +25,7 @@ import re
 import tempfile
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import _CacheInfo
@@ -34,8 +34,17 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from ruamel.yaml import YAML, MappingNode, YAMLError
+from ruamel.yaml import (
+    YAML,
+    MappingNode,
+    RoundTripRepresenter,
+    SafeConstructor,
+    ScalarNode,
+    SequenceNode,
+    YAMLError,
+)
 from ruamel.yaml.error import MarkedYAMLError
+from ruamel.yaml.events import CollectionEndEvent, CollectionStartEvent
 from ruamel.yaml.resolver import implicit_resolvers
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.logger import logger
@@ -60,20 +69,86 @@ _local = threading.local()
 _NO_WRAP = 1 << 30
 
 
+_MOST_NESTED = 100
+"""The deepest a document's lists and mappings may nest."""
+
+_MAX_ALIAS_NODES = 100_000
+"""Nodes aliases may add to a document beyond the ones it spells out."""
+
+
+class _BoundedConstructor(SafeConstructor):
+    """The safe constructor, refusing merge keys that chain or take in too much."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._count_afresh()
+
+    def _count_afresh(self) -> None:
+        self._counted: set[Any] = set()
+        self._merged = self._chained = 0
+
+    def get_single_data(self) -> Any:
+        """Build the next document."""
+        # A kept loader keeps its constructor.
+        self._count_afresh()
+        return super().get_single_data()
+
+    def flatten_mapping(self, node: Any) -> Any:
+        """Merge in the node's merge keys, once what they take in is counted."""
+        if node not in self._counted:
+            self._counted.add(node)
+            self._chained += 1
+            if self._chained > _MOST_NESTED:
+                raise YamlLimitError(f"merge keys chain over {_MOST_NESTED} mappings")
+            self._count_merged(node)
+            self._chained -= 1
+        return super().flatten_mapping(node)
+
+    def _count_merged(self, node: Any) -> None:
+        # Counted ahead of the merge, as a few merges of merges outgrow the memory.
+        merges = [value for key, value in node.value if key.tag == "tag:yaml.org,2002:merge"]
+        for value in merges:
+            for merged in value.value if isinstance(value, SequenceNode) else [value]:
+                if not isinstance(merged, MappingNode):
+                    continue
+                self.flatten_mapping(merged)
+                self._merged += len(merged.value)
+                if self._merged > _MAX_ALIAS_NODES:
+                    raise YamlLimitError(f"merge keys take in over {_MAX_ALIAS_NODES} values")
+
+
 def _safe() -> YAML:
     inst = getattr(_local, "safe", None)
     if inst is None:
         inst = YAML(typ="safe")
+        inst.Constructor = _BoundedConstructor  # noqa: V101
         inst.default_flow_style = False
         inst.width = _NO_WRAP
         _local.safe = inst
     return inst
 
 
+_YAML_1_1 = yaml.resolver.Resolver()
+
+
+class _Representer(RoundTripRepresenter):
+    """Quotes each string YAML 1.1 takes for another type, as the directory stores and Helm read it."""
+
+
+def _string(representer: Any, text: str) -> ScalarNode:
+    tag = _YAML_1_1.resolve(yaml.ScalarNode, text, (True, False))
+    style = None if tag == _YAML_1_1.DEFAULT_SCALAR_TAG else "'"
+    return representer.represent_scalar("tag:yaml.org,2002:str", text, style=style)
+
+
+_Representer.add_representer(str, _string)
+
+
 def _rt() -> YAML:
     inst = getattr(_local, "rt", None)
     if inst is None:
         inst = YAML()
+        inst.Representer = _Representer
         inst.default_flow_style = False
         inst.preserve_quotes = True
         inst.width = _NO_WRAP
@@ -85,16 +160,59 @@ def _rt() -> YAML:
 STORED_YAML_ERRORS = (YAMLError, ValueError, TypeError)
 """What loading a hand-edited file raises: a value ruamel can't build raises its own error."""
 
-_MAX_ALIAS_NODES = 100_000
-"""Nodes aliases may add to a document beyond the ones it spells out."""
-
 
 class YamlLimitError(YAMLError):
-    """A document nested past the parser's stack, or whose aliases loop or expand past :data:`_MAX_ALIAS_NODES`."""
+    """A document nested past :data:`_MOST_NESTED`, or whose aliases loop or expand past :data:`_MAX_ALIAS_NODES`."""
+
+
+# The start of each line that can open block collections.
+_BLOCK_OPENERS = re.compile("(?:^|[\n\r])([-?: \t\ufeff]*)")
+# After one of these, ruamel opens a block collection in the middle of a line.
+_ODD_BREAKS = re.compile("[\x85\u2028\u2029]")
+
+
+def refuse_nested(text: str, name: str) -> None:
+    """Refuse a document nested past :data:`_MOST_NESTED`, before a loader recurses into it.
+
+    Raises:
+        YamlLimitError: *text* nests too deep.
+    """
+    # A column opens at most a mapping and a list at its indent, and a bracket one collection.
+    columns = 1 + max(map(len, _BLOCK_OPENERS.findall(text)))
+    most = 2 * columns + text.count("[") + text.count("{")
+    if most <= _MOST_NESTED and not _ODD_BREAKS.search(text):
+        return
+    if yaml.__with_libyaml__ and not _PARSERS_DIFFER.search(text):
+        try:
+            _count_nesting(yaml.parse(text, Loader=yaml.CSafeLoader), name)
+            return
+        except yaml.YAMLError:
+            pass  # ruamel may read on where libyaml stops
+    try:
+        _count_nesting(YAML(typ="safe").parse(StringIO(text)), name)
+    except YamlLimitError:
+        raise
+    except YAMLError, ValueError:
+        return  # the load says what is wrong with it
+
+
+def _count_nesting(events: Iterable[Any], name: str) -> None:
+    depth = 0
+    for event in events:
+        if isinstance(event, yaml.CollectionStartEvent | CollectionStartEvent):
+            depth += 1
+            if depth > _MOST_NESTED:
+                raise YamlLimitError(f"{name}: nested deeper than {_MOST_NESTED} levels")
+        elif isinstance(event, yaml.CollectionEndEvent | CollectionEndEvent):
+            depth -= 1
+
+
+class YamlValueError(ValueError):
+    """A document holds a value that can't be built."""
 
 
 def _alias_bounded(data: Any, text: str, name: str) -> Any:
-    """Return *data*, refusing alias loops and alias expansion past the budget.
+    """Return *data*, refusing alias loops, and aliases that nest or expand it past the limits.
 
     The safe loader shares one object per anchor, so a few KiB of aliases can stand for
     billions of nodes in any later walk. Sizes are memoised by object, so this walk is
@@ -103,6 +221,7 @@ def _alias_bounded(data: Any, text: str, name: str) -> Any:
     if "&" not in text:
         return data
     sizes: dict[int, int] = {}
+    depths: dict[int, int] = {}
     open_nodes: set[int] = set()
     spelled = 0
     stack: list[tuple[Any, bool]] = [(data, False)]
@@ -114,6 +233,9 @@ def _alias_bounded(data: Any, text: str, name: str) -> Any:
         children = list(node.values()) if isinstance(node, dict) else node
         if children_done:
             sizes[key] = 1 + sum(sizes.get(id(child), 1) for child in children)
+            depths[key] = 1 + max((depths.get(id(child), 0) for child in children), default=0)
+            if depths[key] > _MOST_NESTED:
+                raise YamlLimitError(f"{name}: nested deeper than {_MOST_NESTED} levels")
             spelled += 1 + sum(not isinstance(child, dict | list) for child in children)
             continue
         if key in sizes:
@@ -133,26 +255,27 @@ def _alias_bounded(data: Any, text: str, name: str) -> Any:
 
 def _safe_load(text: str, name: str) -> Any:
     """Load *text*, whose errors give their kind, *name* and any line, and none of its content."""
+    refuse_nested(text, name)
     stream = StringIO(text)
     stream.name = name  # ruamel names the file in its errors from this.
     loader = _safe()
     _local.safe = None  # ruamel can carry state out of a document it refuses into the next load.
     try:
         data = loader.load(stream)
-    except RecursionError as exc:  # ruamel recurses per nesting level, and 1,000 levels hit it
-        raise YamlLimitError(f"{name}: nested deeper than the parser can follow") from exc
+    except YamlLimitError as exc:
+        raise YamlLimitError(f"{name}: {exc}") from None
     except MarkedYAMLError as exc:
         exc.context = exc.note = None
         exc.problem = type(exc).__name__
         exc.args = ()
         raise exc from None
     except ValueError as exc:
-        exc.args = (f"{name}: {type(exc).__name__}, a value in it can't be built",)
-        raise exc from None
+        kind = type(exc).__name__
+        raise YamlValueError(f"{name}: {kind}, a value in it can't be built") from None
     except YAMLError, TypeError:
         raise
     except Exception:  # ruamel lets through whatever building a value raises
-        raise ValueError(f"{name}: a value in it can't be built") from None
+        raise YamlValueError(f"{name}: a value in it can't be built") from None
     # ruamel keeps a %YAML directive's version for every later load of the same loader.
     if "%YAML" not in text:
         _local.safe = loader
@@ -170,11 +293,15 @@ def yaml_load(source: str | Path) -> Any:
 
     Raises:
         YAMLError: If the YAML is invalid, or its aliases loop or expand past the budget
+        YamlValueError: If the file isn't UTF-8, or holds a value that can't be built
         FileNotFoundError: If the file doesn't exist
     """
     path = Path(source)
-    with open(path, encoding="utf-8") as f:
-        return _safe_load(f.read(), str(path))
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise YamlValueError(f"{path}: not UTF-8") from None
+    return _safe_load(text, str(path))
 
 
 _PARSED_MIN_CHARGE = 512
@@ -290,8 +417,6 @@ class _NeedsRuamelError(Exception):
 _PARSERS_DIFFER = re.compile(
     "[\t\x85\u2028\u2029\ufeff]|\r(?!\n)|^%|^[.]{3}|^ +\r?$|[|>][-+0-9]*#", re.MULTILINE
 )
-
-_MOST_NESTED = 100
 
 # What a YAML 1.2 plain scalar can be besides a string, by ruamel's own patterns.
 _TYPED = tuple(pattern for version, _, pattern, _ in implicit_resolvers if (1, 2) in version)
@@ -552,7 +677,7 @@ def _round_trip(data: Any) -> tuple[str, bytes, Any]:
     try:
         raw = text.encode("utf-8")
         read = yaml_load_string(text)
-    except (YAMLError, UnicodeEncodeError, RecursionError) as exc:
+    except (YAMLError, UnicodeEncodeError) as exc:
         raise _UnkeptError("verify", type(exc).__name__) from exc
     if not same_data(data, read):
         raise _UnkeptError("verify", "does not read back as the data")
@@ -590,6 +715,8 @@ def yaml_fault(content: str) -> str:
     """
     try:
         yaml_load_string(content)
+    except YamlLimitError:
+        return "it nests too deep, or its aliases loop or expand too far"
     except Exception as exc:
         if (mark := getattr(exc, "problem_mark", None)) is not None:
             return f"line {mark.line + 1} is not valid"
@@ -598,20 +725,30 @@ def yaml_fault(content: str) -> str:
     where = "its content is not valid"
     try:
         node = YAML(typ="safe").compose(StringIO(content))
+        entered: set[int] = set()
         while isinstance(node, MappingNode):
-            node, where = _unbuildable(node) or (None, where)
+            entered.add(id(node))  # an alias can lead back to a mapping that holds it
+            node, where = _unbuildable(node, entered) or (None, where)
     except Exception:
         return where
     return where
 
 
-def _unbuildable(mapping: MappingNode) -> tuple[Any, str] | None:
+_KEY_NAME = re.compile(r"[\w.-]{1,64}")
+
+
+def _unbuildable(mapping: MappingNode, entered: set[int]) -> tuple[Any, str] | None:
     """The first value in *mapping* that can't be built, and words for the key it is under."""
     for key, value in mapping.value:
+        if id(value) in entered:
+            continue
+        builder = YAML(typ="safe")
+        builder.Constructor = _BoundedConstructor  # noqa: V101
         try:
-            YAML(typ="safe").constructor.construct_object(value, deep=True)
+            builder.constructor.construct_object(value, deep=True)
         except Exception:
-            return value, f"the value of {key.value} is not valid"
+            named = isinstance(key, ScalarNode) and _KEY_NAME.fullmatch(key.value)
+            return value, f"the value of {key.value if named else 'a key'} is not valid"
     return None
 
 

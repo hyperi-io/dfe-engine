@@ -14,6 +14,11 @@ on:
       - "openapi/openapi.e2e.json"
   workflow_dispatch:
 
+# One run at a time, and the newest of those waiting goes next.
+concurrency:
+  group: sync-dfe-engine-types
+  cancel-in-progress: false
+
 jobs:
   push-to-dfe-ui:
     name: Create PR in dfe-ui (OpenAPI)
@@ -66,7 +71,9 @@ jobs:
           mkdir -p packages/dfe-engine-types/specs
           cp ../openapi/openapi.json packages/dfe-engine-types/specs/openapi.json
           cp ../openapi/openapi.e2e.json packages/dfe-engine-types/specs/openapi.e2e.json
-          cd packages/dfe-engine-types && yarn install --immutable && yarn generate
+          cd packages/dfe-engine-types
+          yarn install --immutable
+          yarn generate
           cd "$GITHUB_WORKSPACE/dfe-ui"
           git add packages/dfe-engine-types/
 

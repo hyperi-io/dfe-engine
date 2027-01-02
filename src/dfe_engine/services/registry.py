@@ -25,8 +25,16 @@ from scalo.logger import logger
 
 from dfe_engine.appmgmt import catalogue, contract
 from dfe_engine.appmgmt.appconfig import CONFIG_ROOT
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.settings import DFESettings, get_settings
-from dfe_engine.yaml_utils import deep_merge, yaml_dump, yaml_dump_string, yaml_load_string
+from dfe_engine.yaml_utils import (
+    STORED_YAML_ERRORS,
+    deep_merge,
+    yaml_dump,
+    yaml_dump_string,
+    yaml_load,
+    yaml_load_string,
+)
 
 RECEIVER_PRODUCTION = "receiver-production.yaml"
 """The shipped default the engine adds each bearer listener's auth to when it is seeded.
@@ -261,11 +269,25 @@ class ServiceConfigRegistry:
         Raises:
             UnknownServiceError: As :meth:`app_of`.
             ConfigNotFoundError: Nothing is stored for the instance.
+            UnreadableResourceError: The instance's file is there but doesn't load.
         """
         self.app_of(service)
-        config_data = self._store.get(self._table_name(service, instance))
-        if config_data is None:
+        table = self._table_name(service, instance)
+        # An instance is a name, never a path.
+        if Path(table).name != table:
             raise ConfigNotFoundError(f"Config not found for {service}/{instance}")
+        config_data = self._store.get(table)
+        path = self._config_directory / f"{table}.yaml"
+        # The store skips a file it can't parse, which is not the same as none stored.
+        if config_data is None:
+            try:
+                config_data = yaml_load(path) or {}
+            except FileNotFoundError:
+                raise ConfigNotFoundError(f"Config not found for {service}/{instance}") from None
+            except (OSError, *STORED_YAML_ERRORS) as exc:
+                raise UnreadableResourceError(f"{table}.yaml doesn't load") from exc
+            if not isinstance(config_data, dict):
+                raise UnreadableResourceError(f"{table}.yaml is not a mapping")
         return copy.deepcopy(config_data)
 
     def defaults(self, service: str) -> dict[str, Any]:

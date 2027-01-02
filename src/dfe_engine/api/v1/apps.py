@@ -123,7 +123,13 @@ from dfe_engine.gitcrud.commit_policy import (
     build_message,
     validate_result,
 )
-from dfe_engine.gitcrud.engine import ResourceNotFoundError, del_path, get_path, set_path
+from dfe_engine.gitcrud.engine import (
+    ResourceNotFoundError,
+    UnreadableResourceError,
+    del_path,
+    get_path,
+    set_path,
+)
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRequiredError, route_write
 from dfe_engine.governance import PolicyStore, ProtectedVarError
 from dfe_engine.hunts import runner_metrics
@@ -186,6 +192,10 @@ class WriteResult(BaseModel):
             "where it stands. Empty where the write was hot, or where a GitOps "
             "controller rolls the pod itself."
         ),
+    )
+    error: str | None = Field(
+        default=None,
+        description="Why a committed change has not reached the running containers.",
     )
 
 
@@ -1036,13 +1046,16 @@ def commit_overlay(
     # A write held for review is not on the branch Argo CD reads.
     if render and outcome.changed and not outcome.review_required:
         refresh_pushed(settings, [name])
+    unrendered: list[str] = []
+    hints = appconfig.render_and_report(gc, settings, unrendered) if render else []
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,
         auto_merged=outcome.auto_merged,
         review_required=outcome.review_required,
         pr_url=outcome.pr_url,
-        restart_required=appconfig.render_and_report(gc, settings) if render else [],
+        restart_required=hints,
+        error="; ".join(unrendered) or None,
     )
 
 
@@ -1267,13 +1280,16 @@ def remove_overlay(
     except ReviewRequiredError as exc:
         raise ProblemError(409, str(exc), code="review_required") from exc
     audit_resource_change(user.user_id, "helmvars", name, "deleted", _followed(follows_review))
+    unrendered: list[str] = []
+    hints = appconfig.render_and_report(gc, settings, unrendered) if render else []
     return WriteResult(
         changed=outcome.changed,
         commit_sha=outcome.commit_sha,
         auto_merged=outcome.auto_merged,
         review_required=outcome.review_required,
         pr_url=outcome.pr_url,
-        restart_required=appconfig.render_and_report(gc, settings) if render else [],
+        restart_required=hints,
+        error="; ".join(unrendered) or None,
     )
 
 
@@ -1541,12 +1557,14 @@ def _custom_env_delivery(request: Request, env_changes: dict[str, Any]) -> str:
     )
 
 
-def _reload_mode(request: Request, result: WriteResult) -> str:
-    """How this write reaches the running process, in the response's own vocabulary.
+def _reload_mode(request: Request, result: WriteResult) -> str | None:
+    """How this write reaches the running process, None where ``error`` says it doesn't.
 
     A chart rolls the pod on any config change. A Compose stack has no controller
     to do that, so what it reports is whether a command was handed back.
     """
+    if result.error:
+        return None
     if _deploy_target(request) is DeployTarget.KUBERNETES:
         return "roll"
     return "restart" if result.restart_required else "hot"
@@ -1621,7 +1639,7 @@ def set_app_config(
     return ConfigWriteResult(
         **result.model_dump(exclude={"reload", "validation"}),
         reload=_reload_mode(request, result),
-        custom_env=_custom_env_delivery(request, env_changes),
+        custom_env="" if result.error else _custom_env_delivery(request, env_changes),
     )
 
 
@@ -1721,7 +1739,7 @@ def clear_app_config(
     return ConfigWriteResult(
         **result.model_dump(exclude={"reload", "validation"}),
         reload=_reload_mode(request, result),
-        custom_env=_custom_env_delivery(request, env_cleared),
+        custom_env="" if result.error else _custom_env_delivery(request, env_cleared),
     )
 
 
@@ -2341,6 +2359,11 @@ def sync_app_routing(
     found = _routing_status(request, app, doc, source_registry)
     if not found.drift:
         return WriteResult(changed=False)
+    if "rules" in found.compiled:
+        active = source_registry.get_all_sources(states=("active",))
+        # The compile leaves such a profile's rules out.
+        if unread := source_registry.ingest_rules().unread_bound(active):
+            raise UnreadableResourceError(f"compatibility profiles don't load: {unread}")
     routing.apply(app.descriptor, doc, found.compiled)
     protected = _enforce(request, user, app.overlay_name, doc)
     return commit_overlay(

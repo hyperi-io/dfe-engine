@@ -196,12 +196,15 @@ class TestAccountName:
         provider = LocalAuthProvider(account_store, group_store)
 
         names = ("viewer", "jane.doe", "jane@example.com", "no@example.com", "broken")
-        assert [provider.account_name(name) for name in names[:4]] == [
+        assert [provider.account_name(name) for name in names] == [
             "viewer",
             "jane-doe",
             "jane-doe",
             "no@example.com",
+            "broken",
         ]
+        with pytest.raises(AuthenticationError, match="Invalid username or password"):
+            provider.authenticate("broken", "any-password")
         logged = [event["file"] for event in audit_events if "file" in event]
         assert set(logged) == ({"broken.yaml"} if content else set())
         assert len(logged) == 1 or not settled or not content

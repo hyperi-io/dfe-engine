@@ -293,6 +293,20 @@ def _changed_meanwhile(name: str) -> ProblemError:
     )
 
 
+def hunts_naming(hunts: Any, rule: str) -> tuple[set[str], list[str]]:
+    """The hunts whose file names *rule*, and the hunts whose file can't be read."""
+    named: set[str] = set()
+    unread: list[str] = []
+    for row in hunts.list_hunts():
+        if row.get("error"):
+            unread.append(row["name"])
+        elif rule in row["rules"]:
+            named.add(row["name"])
+    if unread:
+        logger.warning("stored hunts unreadable", hunts=unread)
+    return named, unread
+
+
 def rule_to_edit(registry: RuleReg, name: str) -> tuple[str, Rule]:
     """The stored rule a person may edit, and the text of its file.
 
@@ -337,7 +351,7 @@ def remove_rule(
 
     Raises:
         ProblemError: 404 where there is none, 409 where the engine writes it from a feed,
-            a hunt names it or another write changed it.
+            a hunt names it, a hunt can't be read or another write changed it.
     """
     try:
         text, rule = registry.read(name)
@@ -346,9 +360,17 @@ def remove_rule(
         text, rule = None, None
     if rule is not None and feed_origin({"origin": rule.origin}) is not None:
         raise _generated(name)
-    if used_by := hunts.hunt_names_referencing_rule(name):
+    used_by, unread = hunts_naming(hunts, name)
+    if used_by:
         named = ", ".join(sorted(used_by))
         raise ProblemError(409, f"Rule '{name}' is referenced by hunt(s): {named}", code="conflict")
+    if unread:
+        raise ProblemError(
+            409,
+            "A hunt's file can't be read, so whether it runs this rule isn't known: "
+            "fix or delete the hunt the hunt list marks with an error",
+            code="file_unreadable",
+        )
     try:
         outcome = registry.delete(name, created_by=user.user_id, expected=text)
     except RuleNotFoundError:
@@ -458,6 +480,9 @@ def _telling_test(
         own = rule.hunt_name
         if held is None:
             return True
+        # A hunt nobody can read may run the rule over another org.
+        if hunts is not None and hunts_naming(hunts, rule.rule_id)[1]:
+            return False
         unseen = pending is not None and own and (hunts is None or not hunts.exists(own))
         if unseen and not _is_author(pending, user, made):
             return False
@@ -471,15 +496,16 @@ def _is_author(pending: PendingRule, user: CurrentUser, made: float) -> bool:
 
     An account made after the rule is not its author, whatever its name.
     """
-    return pending.actor == user.user_id and pending.committed_at >= made
+    # A commit's time is its second with the fraction cut off.
+    return pending.actor == user.user_id and pending.committed_at + 1 > made
 
 
 def hunts_of_rule(hunts: Any, rule: str, hunt_name: str | None) -> list[dict[str, Any]]:
-    """The stored hunts that run a rule, and the one it names as its own."""
+    """The stored hunts that run a rule, and the one it names as its own, where they read."""
     if hunts is None:
         return []
-    named = set(hunts.hunt_names_referencing_rule(rule))
-    if hunt_name:
+    named, unread = hunts_naming(hunts, rule)
+    if hunt_name and hunt_name not in unread:
         named.add(hunt_name)
     definitions = []
     for name in sorted(named):
@@ -491,7 +517,13 @@ def hunts_of_rule(hunts: Any, rule: str, hunt_name: str | None) -> list[dict[str
 
 
 def preview_tenant_ids(
-    request: Request, user: CurrentUser, hunts: Any, rule: str, hunt_name: str | None
+    request: Request,
+    user: CurrentUser,
+    hunts: Any,
+    rule: str,
+    hunt_name: str | None,
+    *,
+    action: str = scopes_dict["rule_write"],
 ) -> list[str] | None:
     """The orgs a rule write's volume preview counts, or None for every org.
 
@@ -505,12 +537,13 @@ def preview_tenant_ids(
         hunts: The hunt registry, or None where the deployment carries none.
         rule: The rule's name.
         hunt_name: The hunt the rule names as its own, if any.
+        action: What the caller holds the orgs for, ``rule:validate`` where nothing is saved.
 
     Returns:
         The tenant ids, sorted, or None when the author reads every org and no hunt
         runs the rule.
     """
-    readable = held_tenant_ids(request, user, scopes_dict["rule_write"])
+    readable = held_tenant_ids(request, user, action)
     running = hunts_of_rule(hunts, rule, hunt_name)
     if not running:
         return readable

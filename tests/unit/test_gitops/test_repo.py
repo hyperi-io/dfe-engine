@@ -231,8 +231,9 @@ def test_an_unanswered_push_is_settled_by_asking_the_remote(
     if lands:
         assert _publish().pushed is True
     else:
-        with pytest.raises(GitopsUnavailableError):
+        with pytest.raises(GitopsUnavailableError) as raised:
             _publish()
+        assert raised.value.unconfirmed is True
     monkeypatch.setattr(repo, "_fetch_refs", fetch)
 
     # Main holds the commit only when it landed there, and a branch only when it was pushed.
@@ -241,6 +242,50 @@ def test_an_unanswered_push_is_settled_by_asking_the_remote(
     assert (tmp_path / "a" / "a.yaml").exists() is on_main
     local_branches = porcelain.branch_list(str(tmp_path / "a"))
     assert (b"review/a" in local_branches) is (branch_write and lands)
+
+
+@pytest.mark.parametrize("create_only", [False, True], ids=["change", "create"])
+@pytest.mark.parametrize(
+    ("kind", "asked", "unconfirmed"),
+    [
+        (GitopsRefusedError, True, False),
+        (GitopsRefusedError, False, False),
+        (GitopsRemoteError, True, False),
+        (GitopsRemoteError, False, True),
+    ],
+    ids=["refused", "refused-then-silent", "failed", "failed-then-silent"],
+)
+def test_a_failed_review_push_says_whether_it_is_confirmed_and_leaves_no_local_branch(
+    tmp_path: Path,
+    monkeypatch,
+    create_only: bool,
+    kind: type[GitopsRemoteError],
+    asked: bool,
+    unconfirmed: bool,
+) -> None:
+    """A local branch the remote never took would read as an open review."""
+    remote, branch = _seeded_remote(tmp_path)
+    repo = GitopsRepo(local_path=str(tmp_path / "a"), repo_url=remote, branch=branch, push=True)
+    repo.ensure()
+    fetch = repo._fetch_refs
+
+    def silent_to_writes(*, write: bool) -> dict[bytes, bytes]:
+        if write or not asked:
+            raise GitopsUnavailableError("gitops deploy repo unreachable")
+        return fetch(write=write)
+
+    def refuse(refspec: bytes) -> None:
+        monkeypatch.setattr(repo, "_fetch_refs", silent_to_writes)
+        raise kind("the push failed")
+
+    monkeypatch.setattr(repo, "_push_refspec", refuse)
+    with pytest.raises(GitopsRemoteError, match="the push failed") as raised:
+        repo.publish(
+            {"a.yaml": "a: 1\n"}, message="from a", branch="review/a", create_only=create_only
+        )
+
+    assert raised.value.unconfirmed is unconfirmed
+    assert b"review/a" not in porcelain.branch_list(str(tmp_path / "a"))
 
 
 def test_a_first_commit_the_remote_never_took_leaves_no_trace(tmp_path: Path, monkeypatch) -> None:
@@ -675,6 +720,21 @@ def test_local_commits_are_pushed_onto_a_head_another_clock_stamped(
 
     theirs.refresh()
     assert (theirs._path / "mine.yaml").exists()
+
+
+def test_commits_on_another_branch_are_never_reported_pushed(
+    two_clones: tuple[GitopsRepo, GitopsRepo],
+) -> None:
+    mine, theirs = two_clones
+    porcelain.checkout(str(mine._path), mine._branch, new_branch="repair")
+    offline = GitopsRepo(local_path=str(mine._path), branch=mine._branch, push=False)
+    offline.publish({"mine.yaml": "x: 1\n"}, message="break glass")
+
+    with pytest.raises(GitopsRemoteError, match="checked out"):
+        mine.push_local_commits()
+
+    theirs.refresh()
+    assert not (theirs._path / "mine.yaml").exists()
 
 
 def test_a_clone_only_behind_moves_to_the_remote_head_with_nothing_to_push(

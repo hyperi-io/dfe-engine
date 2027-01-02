@@ -22,8 +22,9 @@ from dfe_engine.api.app import create_app
 from dfe_engine.gitcrud import GitCrud, default_registry
 from dfe_engine.gitops.repo import GitopsRepo
 from dfe_engine.governance import PolicyStore
-from dfe_engine.ingest.models import RuleOrder
+from dfe_engine.ingest.models import CompatSetting, RuleOrder
 from dfe_engine.ingest.store import IngestStore, order_etag
+from dfe_engine.source.models import CompatBinding
 from dfe_engine.source.registry import SourceRegistry
 from tests.support.deploy_remote import write_meanwhile
 
@@ -227,6 +228,36 @@ class TestReordering:
         assert resp.json()["code"] == "invalid_order"
         assert any(detail in error["detail"] for error in resp.json()["errors"])
 
+    def test_a_bound_profile_that_cannot_be_read_is_409_and_keeps_the_order(
+        self, client, admin_headers, wired
+    ):
+        setting = CompatSetting(profiles=[CompatBinding(profile=LEGACY)])
+        IngestStore(wired).put_compat(setting, "test", base_revision=None)
+        (wired.repo.path / f"config/compat-profiles/{LEGACY}.yaml").write_text("- a\n")
+        head = wired.head_revision()
+        _, etag = _listed(client, admin_headers)
+
+        resp = client.post(ORDER, json=self.BODY, headers={**admin_headers, "If-Match": etag})
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "file_unreadable"), resp.text
+        assert wired.head_revision() == head
+
+    def test_a_routing_sync_waits_for_a_bound_profile_that_cannot_be_read(
+        self, client, admin_headers, wired
+    ):
+        setting = CompatSetting(profiles=[CompatBinding(profile=LEGACY)])
+        IngestStore(wired).put_compat(setting, "test", base_revision=None)
+        sync = "/api/v1/apps/dfe-receiver/main/routing/sync"
+        resp = client.post(sync, headers=admin_headers)
+        assert resp.json()["changed"] is True, resp.text
+        (wired.repo.path / f"config/compat-profiles/{LEGACY}.yaml").write_text("- a\n")
+        head = wired.head_revision()
+
+        resp = client.post(sync, headers=admin_headers)
+
+        assert (resp.status_code, resp.json()["code"]) == (409, "file_unreadable"), resp.text
+        assert wired.head_revision() == head
+
     def test_a_dry_run_previews_the_order_and_commits_nothing(self, client, admin_headers, wired):
         _, etag = _listed(client, admin_headers)
         head = wired.head_revision()
@@ -367,6 +398,12 @@ class TestProfiles:
     def test_a_profile_not_stored_is_404(self, client, admin_headers, wired):
         resp = client.get("/api/v1/ingest/compat-profiles/splunk-hec", headers=admin_headers)
         assert resp.status_code == 404
+
+    @pytest.mark.parametrize("text", ["- a\n", "id: [unclosed\n", "id: other\n"])
+    def test_a_profile_that_does_not_load_is_409(self, client, admin_headers, wired, text):
+        (wired.repo.path / f"config/compat-profiles/{LEGACY}.yaml").write_text(text)
+        resp = client.get(f"/api/v1/ingest/compat-profiles/{LEGACY}", headers=admin_headers)
+        assert (resp.status_code, resp.json()["code"]) == (409, "file_unreadable")
 
 
 class TestRuleRefusals:

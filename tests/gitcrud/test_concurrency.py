@@ -177,12 +177,7 @@ def _batch(crud):
 
 @pytest.mark.parametrize(
     ("write", "stored"),
-    [
-        (_set_key, {"x": 1, "y": 2}),
-        (_delete_key, {"x": 1}),
-        (_get_then_put, {"x": 1, "y": 2}),
-        (_batch, {"x": 1, "y": 2}),
-    ],
+    [(_get_then_put, {"x": 1, "y": 2}), (_batch, {"x": 1, "y": 2})],
 )
 def test_a_write_to_a_held_clone_conflicts_then_builds_on_what_was_put_back(crud, write, stored):
     crud.put("helmvars", "a", {"x": 1, "y": 1}, actor="x")
@@ -198,6 +193,18 @@ def test_a_write_to_a_held_clone_conflicts_then_builds_on_what_was_put_back(crud
 
     hold(crud.repo, failed)
     crud.retry_on_conflict(lambda: write(crud))
+
+    assert crud.get("helmvars", "a") == stored
+
+
+@pytest.mark.parametrize(
+    ("write", "stored"), [(_set_key, {"x": 1, "y": 2}), (_delete_key, {"x": 1})]
+)
+def test_a_one_key_write_to_a_held_clone_builds_on_what_was_put_back(crud, write, stored):
+    crud.put("helmvars", "a", {"x": 1, "y": 1}, actor="x")
+    hold(crud.repo, {"values/a.yaml": "x: 9\ny: 9\n"})
+
+    write(crud)
 
     assert crud.get("helmvars", "a") == stored
 

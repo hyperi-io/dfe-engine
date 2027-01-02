@@ -39,6 +39,7 @@ from dfe_engine.core_resources.yaml_resource_type import (
     config_is_core,
 )
 from dfe_engine.gitcrud.commit_policy import CommitPolicyError
+from dfe_engine.gitcrud.engine import UnreadableResourceError
 from dfe_engine.gitcrud.routing import (
     GovernedWrites,
     ReviewRouting,
@@ -64,6 +65,7 @@ from dfe_engine.source.site_writes import (
     reads_alike,
     refuse_added_trouble,
     refuse_bound_delete,
+    refuse_unread_sites,
 )
 from dfe_engine.yaml_utils import STORED_YAML_ERRORS, yaml_dump, yaml_load
 
@@ -495,6 +497,9 @@ class SourceRegistry:
                 raise SourceUnreadableError(source_name, _NOT_YAML) from exc
         else:
             store = self._require_store()
+            # A path names no stored source, and would be read from wherever it points.
+            if Path(source_name).name != source_name:
+                return None
             raw = store.get(source_name)
             if raw is None and (path := store._table_files().get(source_name)):
                 # The store holds no file that doesn't parse, and None would read as deleted.
@@ -518,10 +523,17 @@ class SourceRegistry:
 
         Raises:
             SourceBoundError: A source that names no org is written to your org by a site.
+            UnreadableResourceError: One may be, by a credential file that doesn't load.
         """
         tenancy = current_tenancy()
         if tenancy is None or tenancy.home == home:
             return
+        # Only a fetcher naming no org is written differently by which org is yours, and no
+        # site writes one while none is.
+        if tenancy.unreadable_credentials and tenancy.home is not None:
+            for name, stored in self._stored_sources():
+                if "" in stored.fetcher_orgs():
+                    refuse_unread_sites(name, tenancy)
         written = {
             source
             for credential in tenancy.credentials
@@ -533,14 +545,31 @@ class SourceRegistry:
             stored = self._readable_source(name)
             refuse_added_trouble(name, stored, stored, tenancy, home)
 
-    def refuse_bound_deploy(self, source: Source, version_id: str) -> None:
-        """Refuse a deploy of *version_id* where a site would lose *source* by it.
+    def refuse_cut_off_deploy(self, source: Source, version_id: str) -> Source:
+        """Refuse a deploy of *version_id* that would stop a site writing the source.
+
+        Returns:
+            The source as it is once that version is deployed.
 
         Raises:
             SourceBoundError: A site may write the source and not once this version is deployed.
+            UnreadableResourceError: One may, by a credential file that doesn't load.
         """
         deployed = source.model_copy(update={"deployed_version": version_id})
         _refuse_cut_off(source.source, source, deployed)
+        return deployed
+
+    def refuse_bound_deploy(self, source: Source, version_id: str) -> None:
+        """Refuse a deploy of *version_id* that a site or the save recording it would not take.
+
+        Raises:
+            SourceBoundError: As :meth:`refuse_cut_off_deploy`, as is ``UnreadableResourceError``.
+            SourceValidationError: :meth:`set_deployed_version` would refuse the version.
+        """
+        deployed = self.refuse_cut_off_deploy(source, version_id)
+        if source.deployed_version != version_id:
+            # A core source may be planned, so refusing its deploy is the caller's.
+            self._validate_save(deployed, core_reconcile=self.is_core(source.source))
 
     def _stored_sources(self) -> Iterator[tuple[str, Source]]:
         """Every stored source that reads, by stored name. One that doesn't is logged and left out."""
@@ -674,7 +703,7 @@ class SourceRegistry:
 
         store = self._require_store()
         yaml_path = self._sources_directory / f"{name}.yaml"
-        if not yaml_path.exists():
+        if Path(name).name != name or not yaml_path.exists():
             return False
         with store._write_lock(yaml_path):
             if not yaml_path.exists():
@@ -886,15 +915,19 @@ class SourceRegistry:
         except ValueError as e:
             raise SourceValidationError(str(e)) from e
 
-        invalidate_version = draft_build_version_to_invalidate(existing, updated)
-        if invalidate_version is not None:
-            store = self._resolve_deployment_store(deployment_store)
-            if store is not None and store.load_build(source_name, invalidate_version) is not None:
-                store.delete_build(source_name, invalidate_version, source=updated)
-
-        return self.save_source(
-            updated, created_by=created_by, description=description, routing=routing
+        held = routing if routing is not None else ReviewRouting()
+        saved = self.save_source(
+            updated, created_by=created_by, description=description, routing=held
         )
+        invalidate_version = draft_build_version_to_invalidate(existing, updated)
+        if invalidate_version is not None and not held.review_required:
+            store = self._resolve_deployment_store(deployment_store)
+            try:
+                if store is not None:
+                    store.delete_build(source_name, invalidate_version, source=updated)
+            except OSError as exc:  # the source is already saved
+                logger.warning("stale build left", source=source_name, error=str(exc))
+        return saved
 
     def set_deployed_version(
         self,
@@ -1244,8 +1277,12 @@ class SourceRegistry:
 
         Raises:
             SourceRuleError: Naming each binding or alias at fault.
+            UnreadableResourceError: A profile it names is stored and doesn't load.
         """
         own = version.compat_profiles
+        named = {binding.profile for binding in own or []} | set(version.aliases)
+        if unread := sorted(named & ingest.unread):
+            raise UnreadableResourceError(f"compatibility profiles don't load: {unread}")
         bindings = list(own) if own is not None else list(ingest.defaults)
         problems = binding_problems(own or [], ingest.profiles)
         problems += rule_id_problems(bindings, ingest.profiles, source.source)
@@ -1591,7 +1628,12 @@ def holding_tenancy() -> AbstractContextManager[Any]:
 
 
 def _refuse_cut_off(name: str, before: Source | None, after: Source | None) -> None:
-    """Raises: SourceBoundError: A site may write *before* and may not write *after*."""
+    """Refuse a change that stops a site writing the source *name*.
+
+    Raises:
+        SourceBoundError: A site may write *before* and may not write *after*.
+        UnreadableResourceError: One may, by a credential file that doesn't load.
+    """
     # One that did not read was in no site's reach, and the orgs are read only for a change.
     if before is None or (after is not None and reads_alike(before, after)):
         return
@@ -1604,6 +1646,7 @@ def check_bound_source(crud: GitCrud, name: str, doc: dict[str, Any] | None) -> 
 
     Raises:
         SourceBoundError: A site writes the source and would not be able to after this.
+        UnreadableResourceError: One may write it, by a credential file that doesn't load.
     """
     try:
         stored = SourceRegistry(crud=crud)._get_raw(name)
@@ -1614,7 +1657,7 @@ def check_bound_source(crud: GitCrud, name: str, doc: dict[str, Any] | None) -> 
             refuse_bound_delete(name, tenancy)
         return
     read: list[Source | None] = []
-    for raw in (stored, {"source": name, **doc}):
+    for raw in (stored, doc):
         try:
             read.append(None if raw is None else _parse_stored(name, raw))
         except SourceUnreadableError:

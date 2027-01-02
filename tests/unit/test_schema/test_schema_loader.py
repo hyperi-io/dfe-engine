@@ -106,6 +106,25 @@ class TestLoadColumns:
         with pytest.raises(SchemaLoadError, match=r"columns.*versions"):
             SchemaLoader.load_columns(path)
 
+    @pytest.mark.parametrize(
+        ("doc", "match"),
+        [
+            ({"current": ["1"], "versions": {"1": {"columns": []}}}, "is not a version"),
+            ({"current": "1", "versions": {"1": {"columns": None}}}, "is not a list"),
+            ({"columns": None}, "is not a list"),
+        ],
+        ids=["current-list", "blank-columns", "flat-blank-columns"],
+    )
+    def test_a_version_entry_of_the_wrong_shape_is_refused(self, tmp_versioned_schema, doc, match):
+        with pytest.raises(SchemaLoadError, match=match):
+            SchemaLoader.load_version_entry(tmp_versioned_schema(doc))
+
+    def test_blank_versions_beside_columns_read_as_none(self, tmp_versioned_schema):
+        columns = [{"name": "a", "type": "string"}]
+        path = tmp_versioned_schema({"versions": None, "columns": columns})
+
+        assert SchemaLoader.load_raw_columns(path) == columns
+
     def test_invalid_column_data(self, tmp_schema):
         path = tmp_schema(
             [
@@ -441,6 +460,11 @@ class TestApplyDerived:
     def test_a_missing_file_is_refused(self, tmp_path):
         with pytest.raises(SchemaLoadError, match="not found"):
             SchemaLoader.apply_derived_schema(ABC, tmp_path / "missing.yaml")
+
+    def test_a_name_that_is_not_text_is_refused(self, tmp_versioned_schema):
+        path = _derived(tmp_versioned_schema, [{"name": ["a"]}])
+        with pytest.raises(SchemaLoadError, match="needs a 'name'"):
+            SchemaLoader.apply_derived_schema(ABC, path)
 
     def test_an_empty_selection_is_refused(self, tmp_versioned_schema):
         path = _derived(tmp_versioned_schema, [])
@@ -977,3 +1001,22 @@ class TestLoadVersionMetadata:
     def test_file_not_found(self):
         with pytest.raises(SchemaLoadError, match="not found"):
             SchemaLoader.load_version_metadata("/nonexistent/path.yaml")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param("- a\n", id="list-document"),
+        pytest.param("just text\n", id="scalar-document"),
+        pytest.param("current: '1.0.0'\nversions:\n", id="blank-versions"),
+        pytest.param("current: '1.0.0'\nversions: [a]\n", id="list-versions"),
+        pytest.param("current: '1.0.0'\nversions:\n  '1.0.0':\n", id="blank-version"),
+        pytest.param("current: '1.0.0'\nversions:\n  '1.0.0': {columns: }\n", id="blank-columns"),
+        pytest.param("columns: text\n", id="scalar-columns"),
+    ],
+)
+def test_a_wrongly_shaped_schema_file_is_a_load_error(tmp_path, content):
+    path = tmp_path / "schema.yaml"
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(SchemaLoadError):
+        SchemaLoader.load_columns(path)

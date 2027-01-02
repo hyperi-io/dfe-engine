@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 from prometheus_client.parser import text_string_to_metric_families
-from ruamel.yaml import YAMLError
+from ruamel.yaml import YAML, YAMLError
 from ruamel.yaml.scalarstring import LiteralScalarString
 from scalo.metrics import create_metrics
 
@@ -20,6 +20,7 @@ from dfe_engine.yaml_health import WRITE_FAILURES, YamlWriteMetrics, write_healt
 from dfe_engine.yaml_utils import (
     STORED_YAML_ERRORS,
     YamlLimitError,
+    YamlValueError,
     YamlWriteError,
     check_yaml_keeps,
     deep_merge,
@@ -51,6 +52,18 @@ _LAUGHS = "a: &a [x,x,x,x,x,x,x,x,x,x]\n" + "".join(
 )
 
 
+def _merges(levels: int) -> str:
+    return "a0: &a0 {k: 1}\n" + "".join(
+        f"a{i + 1}: &a{i + 1} {{<<: [{', '.join([f'*a{i}'] * 10)}]}}\n" for i in range(levels)
+    )
+
+
+_MERGES = _merges(9)
+_ALIAS_CHAIN = "a0: &a0 [1]\n" + "".join(
+    f"a{i + 1}: &a{i + 1} {'[' * 60}*a{i}{']' * 60}\n" for i in range(2)
+)
+
+
 class TestHostileDocumentsAreBounded:
     """Aliases and nesting can make a few KiB cost without bound, so every load caps both."""
 
@@ -60,10 +73,10 @@ class TestHostileDocumentsAreBounded:
             _LAUGHS,
             "a: &a [1, *a]\n",
             "a: &a {k: *a}\n",
-            "[" * 5000 + "]" * 5000,
-            "{a: " * 5000 + "1" + "}" * 5000,
+            _MERGES,
+            _ALIAS_CHAIN,
         ],
-        ids=["billion-laughs", "list-loop", "map-loop", "deep-seq", "deep-map"],
+        ids=["billion-laughs", "list-loop", "map-loop", "merges", "alias-chain"],
     )
     def test_hostile_documents_are_refused(self, text, tmp_path):
         path = tmp_path / "bomb.yaml"
@@ -75,12 +88,55 @@ class TestHostileDocumentsAreBounded:
             yaml_load_string(text)
 
     @pytest.mark.parametrize(
+        "nested",
+        [
+            lambda depth: "[" * depth + "]" * depth,
+            lambda depth: "{a: " * depth + "1" + "}" * depth,
+            lambda depth: "- " * depth + "a\n",
+            lambda depth: "".join(f"{' ' * n}a:\n" for n in range(depth)),
+            lambda depth: (
+                "".join(f"{' ' * n}a:\n{' ' * n}-\n" for n in range(depth // 2))
+                + (f"{' ' * depth}a:\n" if depth % 2 else "")
+            ),
+            lambda depth: "%YAML 1.2\n---\n" + "[" * depth + "]" * depth,
+            lambda depth: "[" * depth,
+        ],
+        ids=[
+            "flow-list",
+            "flow-map",
+            "dashes",
+            "block-map",
+            "list-in-map",
+            "directive",
+            "unclosed",
+        ],
+    )
+    def test_nesting_is_refused_before_a_loader_recurses(self, nested, monkeypatch):
+        monkeypatch.setattr(YAML, "load", lambda _self, _stream: "loaded")
+
+        for depth in (101, 50_000) if "[" in nested(1) else (101, 400):
+            with pytest.raises(YamlLimitError, match="100 levels"):
+                yaml_load_string(nested(depth))
+        assert yaml_load_string(nested(100)) == "loaded"
+
+    def test_a_wide_flat_document_loads(self):
+        assert yaml_load_string("a: [1]\n" + "b:\n" + "- [1]\n" * 5000)["b"] == [[1]] * 5000
+
+    def test_merges_are_counted_for_each_document(self):
+        text = f"a: &a {{{', '.join(f'k{n}: 1' for n in range(600))}}}\n" + "".join(
+            f"b{n}: {{<<: *a}}\n" for n in range(100)
+        )
+        for _ in range(3):
+            assert len(yaml_load_string(text)) == 101
+
+    @pytest.mark.parametrize(
         ("text", "expected"),
         [
             ("d: &d {x: 1}\ne: *d\n", {"d": {"x": 1}, "e": {"x": 1}}),
             ("d: &d {x: 1}\ne: {<<: *d, y: 2}\n", {"d": {"x": 1}, "e": {"x": 1, "y": 2}}),
             ("k: &k 1\nv: [" + ", ".join(["*k"] * 1000) + "]\n", {"k": 1, "v": [1] * 1000}),
             ("a: b & c\n", {"a": "b & c"}),
+            ("a: &a {<<: *a, b: 1}\n", {"a": {"b": 1}}),
             (
                 # CPython shares a one-character str, which a merge must not dedupe keys by.
                 "a: &a {k: 1}\nb: &b {<<: *a, k: 2}\nc: {<<: *b}\n",
@@ -92,6 +148,7 @@ class TestHostileDocumentsAreBounded:
             "merge-key",
             "scalar-alias",
             "ampersand-in-a-string",
+            "merges-itself",
             "merge-of-a-merge",
         ],
     )
@@ -344,6 +401,15 @@ class TestTextIsCheckedBeforeAWrite:
         ("a: 1\n<<<<<<< SECRET\n", "line 3 is not valid"),
         ("a: SECRET\x01\n", "its content is not valid"),
         ("- 2020-99-99\n", "its content is not valid"),
+        ("a: &a {self: *a, b: 2020-99-99}\n", "the value of b is not valid"),
+        ("a: &a {k: {up: *a, b: 2020-99-99}}\n", "the value of b is not valid"),
+        ("? {p: SECRET}\n: 2020-99-99\n", "line 1 is not valid"),
+        ("$2b$12$SECRET: 2020-99-99\n", "the value of a key is not valid"),
+        (_LAUGHS, "it nests too deep, or its aliases loop or expand too far"),
+        (
+            f"m: {{b: [{{{_merges(5)[:-1].replace(chr(10), ', ')}}}]}}\nx: 2020-99-99\n",
+            "the value of m is not valid",
+        ),
     ],
 )
 def test_a_fault_names_the_key_or_line_and_no_value(content, fault):
@@ -801,11 +867,22 @@ class TestYamlLoadStored:
         assert yaml_load_stored(b"%YAML 1.1\n---\nk: yes\n", "f.yaml") == {"k": True}
 
         assert yaml_load_string("k: yes\n") == {"k": "yes"}
-        assert yaml_dump_string({"k": "yes"}) == "k: yes\n"
+        assert yaml_dump_string({"k": "no more"}) == "k: no more\n"
 
-    def test_what_is_not_utf8_is_refused(self):
+    @pytest.mark.parametrize("word", ["on", "No", "1:30", "0o17", "~", "", "2026-01-01", "1_000"])
+    def test_a_string_reads_back_as_one_in_either_yaml_version(self, word):
+        text = yaml_dump_string({"k": word, word: ["plain"]})
+
+        assert yaml_load_string(text) == {"k": word, word: ["plain"]}
+        assert yaml.safe_load(text) == {"k": word, word: ["plain"]}
+        assert "- plain\n" in text
+
+    def test_what_is_not_utf8_is_refused(self, tmp_path):
         with pytest.raises(UnicodeDecodeError):
             yaml_load_stored(b"k: \xff\n", "f.yaml")
+        (tmp_path / "f.yaml").write_bytes(b"k: \xff\n")
+        with pytest.raises(YamlValueError, match="not UTF-8"):
+            yaml_load(tmp_path / "f.yaml")
 
     def test_what_the_engine_writes_is_read_without_ruamel(self, monkeypatch):
         doc = {

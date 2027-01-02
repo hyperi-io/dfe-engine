@@ -389,7 +389,7 @@ def _extract_version_columns(data: dict[str, Any], version: str, path: Path) -> 
     """
     versions = data.get("versions", {})
     if version not in versions:
-        available = ", ".join(sorted(versions.keys())) or "(none)"
+        available = ", ".join(sorted(map(str, versions))) or "(none)"
         raise SchemaLoadError(
             f"Version {version!r} not found in {path}. Available versions: {available}"
         )
@@ -401,6 +401,36 @@ def _extract_version_columns(data: dict[str, Any], version: str, path: Path) -> 
 
 class SchemaLoadError(Exception):
     """Error loading or validating a schema YAML file."""
+
+
+def _check_columns(columns: Any, path: Path) -> None:
+    """Raises: SchemaLoadError: *columns* is not a list of mappings."""
+    if not isinstance(columns, list):
+        raise SchemaLoadError(f"'columns' in {path} is not a list")
+    for i, column in enumerate(columns):
+        if not isinstance(column, dict):
+            raise SchemaLoadError(
+                f"Column {i} in {path} must be a dict, got {type(column).__name__}"
+            )
+
+
+def _read_document(path: Path) -> dict[str, Any]:
+    """Parse a schema YAML file that holds a mapping."""
+    try:
+        data = yaml_load_kept(path)
+    except Exception as e:
+        raise SchemaLoadError(f"Failed to parse YAML: {path}: {e}") from e
+    if not data:
+        raise SchemaLoadError(f"Schema YAML is empty: {path}")
+    if not isinstance(data, dict):
+        raise SchemaLoadError(f"Schema YAML is not a mapping: {path}")
+    if isinstance(data.get("current"), dict | list | set):
+        raise SchemaLoadError(f"'current' in {path} is not a version")
+    if "columns" in data and data.get("versions", {}) is None:
+        return {key: value for key, value in data.items() if key != "versions"}
+    if "versions" in data and not isinstance(data["versions"], dict):
+        raise SchemaLoadError(f"'versions' in {path} is not a mapping")
+    return data
 
 
 class SchemaLoader:
@@ -442,13 +472,7 @@ class SchemaLoader:
         if not path.exists():
             raise SchemaLoadError(f"Schema file not found: {path}")
 
-        try:
-            data = yaml_load_kept(path)
-        except Exception as e:
-            raise SchemaLoadError(f"Failed to parse YAML: {path}: {e}") from e
-
-        if not data:
-            raise SchemaLoadError(f"Schema YAML is empty: {path}")
+        data = _read_document(path)
 
         # Resolve target version: explicit arg > file's current > None
         target_version = version or data.get("current")
@@ -456,16 +480,22 @@ class SchemaLoader:
         if target_version and "versions" in data:
             if require_columns:
                 _extract_version_columns(data, target_version, path)
-            elif target_version not in data.get("versions", {}):
-                available = ", ".join(sorted(data.get("versions", {}))) or "(none)"
+            elif target_version not in data["versions"]:
+                available = ", ".join(sorted(map(str, data["versions"]))) or "(none)"
                 raise SchemaLoadError(
                     f"Version {target_version!r} not found in {path}. Available: {available}"
                 )
-            return data["versions"][target_version]
-        if "columns" in data:
+            entry = data["versions"][target_version]
+            if not isinstance(entry, dict):
+                raise SchemaLoadError(f"Version {target_version!r} in {path} is not a mapping")
+        elif "columns" in data:
             # Flat layout (unversioned or no version requested)
-            return {"columns": data["columns"]}
-        raise SchemaLoadError(f"Schema YAML must contain 'columns' or 'versions' key: {path}")
+            entry = {"columns": data["columns"]}
+        else:
+            raise SchemaLoadError(f"Schema YAML must contain 'columns' or 'versions' key: {path}")
+        if require_columns:
+            _check_columns(entry["columns"], path)
+        return entry
 
     @staticmethod
     def load_raw_columns(
@@ -482,14 +512,7 @@ class SchemaLoader:
         Raises:
             SchemaLoadError: If file missing or invalid.
         """
-        raw_columns = SchemaLoader.load_version_entry(source, version=version)["columns"]
-
-        for i, col_data in enumerate(raw_columns):
-            if not isinstance(col_data, dict):
-                raise SchemaLoadError(
-                    f"Column {i} in {source} must be a dict, got {type(col_data).__name__}"
-                )
-        return raw_columns
+        return SchemaLoader.load_version_entry(source, version=version)["columns"]
 
     @staticmethod
     def load_columns(
@@ -562,15 +585,12 @@ class SchemaLoader:
         if not path.exists():
             raise SchemaLoadError(f"Schema file not found: {path}")
 
-        try:
-            data = yaml_load_kept(path)
-        except Exception as e:
-            raise SchemaLoadError(f"Failed to parse YAML: {path}: {e}") from e
+        data = _read_document(path)
 
         result: dict[str, Any] = {}
-        if data and "current" in data:
+        if "current" in data:
             result["current"] = data["current"]
-        if data and "versions" in data:
+        if "versions" in data:
             # Return metadata only (strip columns to keep output lean)
             versions_meta: dict[str, Any] = {}
             for ver, entry in data["versions"].items():
@@ -627,15 +647,9 @@ class SchemaLoader:
     @staticmethod
     def _derived_version_block(path: Path, version: str | None) -> dict[str, Any]:
         """Resolve a derived schema's version block, defaulting to ``current``."""
-        try:
-            data = yaml_load_kept(path)
-        except Exception as e:
-            raise SchemaLoadError(f"Failed to parse YAML: {path}: {e}") from e
-        if not data:
-            raise SchemaLoadError(f"Derived schema is empty: {path}")
-
+        data = _read_document(path)
         versions = data.get("versions")
-        if not isinstance(versions, dict) or not versions:
+        if not versions:
             raise SchemaLoadError(f"Derived schema {path} must contain a 'versions' key")
 
         wanted = version or data.get("current")
@@ -656,7 +670,7 @@ class SchemaLoader:
 
         checked: list[dict[str, Any]] = []
         for entry in entries:
-            if not isinstance(entry, dict) or "name" not in entry:
+            if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                 raise SchemaLoadError(f"Each 'select' entry in {path} needs a 'name': {entry!r}")
             extra = set(entry) - {"name", "index", "cardinality"}
             if extra:

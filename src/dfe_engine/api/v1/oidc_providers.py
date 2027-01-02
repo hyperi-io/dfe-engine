@@ -61,6 +61,7 @@ from dfe_engine.api.deps import (
     require_provider_reauth,
     secrets_store,
 )
+from dfe_engine.api.write_turn import WRITE_TURN
 from dfe_engine.auth.audit import audit_resource_change
 from dfe_engine.auth.identity_links import unlink_provider
 from dfe_engine.auth.membership import forget_account
@@ -584,7 +585,7 @@ def _refuse_stranded_sign_ins(*, name: str, org: str, request: Request) -> None:
     """Refuse 422 ``provider_in_use`` when moving provider *name* to *org* would leave accounts it signs in unreachable, since strict pairing would refuse their next sign-in."""
     home = (request.app.state.org_registry.home_name_known()) or ""
     reached = {org} if org else {"", home}
-    for account in request.app.state.account_store.scan():
+    for account in request.app.state.account_store.scan(skip_unreadable=True):
         stamped = name in {
             account.oidc_id,
             account.source_provider,
@@ -620,7 +621,7 @@ def _refuse_reserved_name(*, name: str, org: str, request: Request) -> None:
                 *(identity.provider for identity in account.identities),
             }
         )
-        for account in request.app.state.account_store.scan()
+        for account in request.app.state.account_store.scan(skip_unreadable=True)
     )
     linked = any(group.source_provider == name for group in request.app.state.group_store.list())
     if (name in reserved) or (stamped) or (linked):
@@ -950,6 +951,7 @@ async def require_new_provider_reauth(
         Depends(require_own_org_action(scopes_dict["oidc_write"])),
         Depends(refuse_new_provider),
         Depends(require_new_provider_reauth),
+        WRITE_TURN,
     ],
 )
 async def create_provider(
@@ -1197,6 +1199,7 @@ async def refuse_provider_update(
         Depends(require_own_org_action(scopes_dict["oidc_write"])),
         Depends(refuse_provider_update),
         Depends(require_provider_reauth),
+        WRITE_TURN,
     ],
 )
 async def update_provider(
@@ -1242,6 +1245,7 @@ async def update_provider(
     dependencies=[
         Depends(require_own_org_action(scopes_dict["oidc_delete"])),
         Depends(require_provider_reauth),
+        WRITE_TURN,
     ],
 )
 async def delete_provider(
@@ -1287,7 +1291,7 @@ async def delete_provider(
     org = provider.org
     owned = [
         account
-        for account in account_store.list()
+        for account in account_store.scan(skip_unreadable=True)
         if ((account.source_provider == name) or (account.oidc_id == name))
         and (account.enabled)
         and (not (account.is_link_record))
@@ -1295,7 +1299,7 @@ async def delete_provider(
     ]
     if (org) and (not (reads_every_org(request, user, scopes_dict["oidc_delete"]))):
         admins = usable_org_admins(
-            accounts=account_store.list(),
+            accounts=account_store.scan(skip_unreadable=True),
             bindings=provider_bindings(request),
             groups=group_store.list(),
             org=org,
@@ -1307,7 +1311,7 @@ async def delete_provider(
                 code="last_org_admin",
             )
     # A sign-in linked through it leaves its account, which the provider does not own.
-    unlink_provider(org=org, provider=name, store=account_store)
+    unlink_provider(org=org, provider=name, store=account_store, skip_unreadable=True)
     disabled_accounts: list[DisabledAccountInfo] = []
     for account in owned:
         previous = account.username

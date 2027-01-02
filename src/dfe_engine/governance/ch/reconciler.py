@@ -52,6 +52,7 @@ from .models import (
 )
 from .render import (
     ReplacingGrant,
+    TenantGrant,
     render_bare_user,
     render_materialise,
     render_pinned_user,
@@ -326,11 +327,14 @@ class ChRbacReconciler:
         return [t for t in org_tables if t in readable]
 
     def _fenced_tables(self) -> set[tuple[str, str]]:
-        """(db, table) for every table whose tenant policy names the current tenant role."""
+        """(db, table) for every table whose tenant policy filters rows for the current tenant role."""
+        # A deny policy reads nothing, so a hunt under it would pass over every match.
         return {
             (db, table)
-            for name, db, table, roles, _filter in self._tenant_policies()
-            if name == tenant_policy_name(db, table) and tenant_role() in roles
+            for name, db, table, roles, using in self._tenant_policies()
+            if name == tenant_policy_name(db, table)
+            and tenant_role() in roles
+            and _SETTING_READ.search(using)
         }
 
     def _former_tenant_roles(self) -> list[str]:
@@ -409,31 +413,40 @@ class ChRbacReconciler:
         ]
 
     def refuse_renamed_setting(
-        self,
-        tables: Collection[tuple[str, str]],
-        result: ReconcileResult,
-        dbs: Collection[str] | None = None,
+        self, tables: Collection[tuple[str, str]], result: ReconcileResult
     ) -> str:
         """Why no policy may move to the tree's tenant setting yet, or empty when each may.
 
         A user pinned to the former name can set the current one itself, so a policy reading
-        the current one wouldn't hold it. On a refusal each of ``tables`` with no policy gets
+        the current one wouldn't hold it. Only a user holding this deployment's tenant role counts. On a refusal each of ``tables`` with no policy gets
         a deny one, since nothing else fences it until the tree is put right.
 
         Args:
             tables: The tables the run fences.
             result: Takes the error of each deny policy ClickHouse refused.
-            dbs: The databases the run fences. ``None`` is every one.
         """
-        policies = [p for p in self._tenant_policies() if dbs is None or p[1] in dbs]
+        policies = self._tenant_policies()
+        # Every database's policies, since a pinned user reads across them all.
         read = {name for *_, using in policies for name in _SETTING_READ.findall(using)}
         former = sorted(read - {tenant_setting()})
         if not former:
             return ""
+        # Another deployment's users on a shared server hold none of these.
+        roles = {role for _, db, _, named, _ in policies if db == self._database for role in named}
+        # A user pinned under both names can't set either, so it holds no policy back.
         pinned = self._client.query(
             "SELECT DISTINCT user_name FROM system.settings_profile_elements "
-            "WHERE user_name IS NOT NULL AND setting_name IN {names:Array(String)}",
-            parameters={"names": former},
+            "WHERE user_name IS NOT NULL AND setting_name IN {names:Array(String)} "
+            "AND user_name NOT IN (SELECT assumeNotNull(user_name) "
+            "FROM system.settings_profile_elements "
+            "WHERE user_name IS NOT NULL AND setting_name = {current:String}) "
+            "AND user_name IN (SELECT user_name FROM system.role_grants "
+            "WHERE granted_role_name IN {roles:Array(String)})",
+            parameters={
+                "names": former,
+                "current": tenant_setting(),
+                "roles": sorted({tenant_role(), *roles}),
+            },
         ).result_rows
         if not pinned:
             return ""
@@ -552,7 +565,8 @@ class ChRbacReconciler:
 
         A refused :class:`ReplacingGrant` is followed by its fallback, so the role is
         left holding only the entries ClickHouse accepts. A grant whose ``after``
-        statements did not all go through is held back.
+        statements did not all go through is held back. A user whose :class:`TenantGrant`
+        is refused or held back is dropped unless it is already held to those orgs.
 
         Returns:
             The statements that failed or were held back.
@@ -561,6 +575,8 @@ class ChRbacReconciler:
         for stmt in stmts:
             if not failed.isdisjoint(getattr(stmt, "after", ())):
                 failed.add(stmt)
+                if isinstance(stmt, TenantGrant):
+                    self._close_unheld(stmt, result)
                 continue
             try:
                 self._client.command(stmt)
@@ -573,7 +589,14 @@ class ChRbacReconciler:
                 failed.add(stmt)
                 if isinstance(stmt, ReplacingGrant):
                     failed |= self._apply(stmt.fallback(), result)
+                elif isinstance(stmt, TenantGrant):
+                    self._close_unheld(stmt, result)
         return failed
+
+    def _close_unheld(self, grant: TenantGrant, result: ReconcileResult) -> None:
+        """Drop the user of a tenant grant that didn't land, unless its orgs already hold it."""
+        if self.tenant_pins().get(grant.user) != grant.pin:
+            self._apply([_drop_user(grant.user)], result)
 
     def _delete_secrets(
         self, dropped: list[tuple[str, str, str, str]], result: ReconcileResult
@@ -739,6 +762,7 @@ class ChRbacReconciler:
         existing_roles: Collection[str] | None = None,
         missing_roles: list[str] | None = None,
         former: Collection[str] = (),
+        pin_names: Collection[str] = (),
     ) -> list[str]:
         """Full ordered DDL (spec 7), pure given ``org_tables`` and the minted ``*_hashes``.
 
@@ -757,6 +781,7 @@ class ChRbacReconciler:
 
         ``former`` are the names the tenant role had before a rename. Every policy names
         them beside the current one, and each user keeps its roles until all of them do.
+        ``pin_names`` are the settings each user is pinned under, by default the current one.
         """
         tiers = resolve_grant_databases(tiers, self._database)
         service_roles = resolve_grant_databases(service_roles, self._database)
@@ -786,6 +811,7 @@ class ChRbacReconciler:
             available=available,
             missing=missing_roles if missing_roles is not None else [],
             after=policies if former else (),
+            pin_names=pin_names,
         )
 
     @staticmethod
@@ -986,6 +1012,11 @@ class ChRbacReconciler:
             existing_roles=existing_roles,
             missing_roles=missing_roles,
             former=former,
+            # A table whose policy is refused goes on reading the name it had.
+            pin_names=sorted(
+                {tenant_setting()}
+                | {name for *_, using in policies for name in _SETTING_READ.findall(using)}
+            ),
         )
         for entry in missing_roles:
             logger.warning("CH RBAC role not granted: it does not exist", role=entry)
@@ -1042,7 +1073,7 @@ class ChRbacReconciler:
         result = ReconcileResult()
         service_roles = resolve_grant_databases(service_roles, self._database)
         org_tables = self.discover_org_id_tables([self._database])
-        refusal = self.refuse_renamed_setting(org_tables, result, [self._database])
+        refusal = self.refuse_renamed_setting(org_tables, result)
         if refusal:
             result.errors.append(refusal)
             return result
@@ -1120,12 +1151,15 @@ def fence_tables(
     org_tables = reconciler.discover_org_id_tables(granted)
     org_set = set(org_tables)
     deny_tables = [t for t in reachable if t not in org_set]
+    coming: list[tuple[str, str]] = []
     for name, has_org_id in (ahead or {}).items():
         table = (reconciler._database, name)
         if table not in {*reachable, *org_set} and table[0] in granted:
             (org_tables if has_org_id else deny_tables).append(table)
+            if has_org_id and require_reads:
+                coming.append(table)
     denied = ReconcileResult()
-    if refusal := reconciler.refuse_renamed_setting([*org_tables, *deny_tables], denied, granted):
+    if refusal := reconciler.refuse_renamed_setting([*org_tables, *deny_tables], denied):
         # A deny policy that landed still leaves tenants unable to read the table.
         raise TenantSettingRenamedError(refusal)
     asked = {*org_tables, *deny_tables}
@@ -1146,7 +1180,11 @@ def fence_tables(
     failed: set[str] = set()
     former = reconciler._former_tenant_roles()
     pending = render_tenant_axis(org_tables, deny_tables, former=former)
-    pending += render_rule_reads(reconciler._rule_tables(org_tables), former=former)
+    # A caller that needs the read gets it now, since nothing else grants it when the table lands.
+    pending += render_rule_reads(
+        [*reconciler._rule_tables(org_tables), *(t for t in coming if t in org_tables)],
+        former=former,
+    )
     while pending:
         stmt = pending.pop(0)
         if not failed.isdisjoint(getattr(stmt, "after", ())):
@@ -1172,7 +1210,7 @@ def fence_tables(
         former=former,
     )
     if require_reads and (reads := [t for t in org_tables if t in asked]):
-        if readable := reconciler._rule_tables(reads):
+        if readable := [*reconciler._rule_tables(reads), *(t for t in coming if t in reads)]:
             required += render_rule_reads(readable, former=former)
     if refused := failed.intersection(required):
         raise TenantFenceError(f"ClickHouse did not take {len(refused)} tenant access statements")
