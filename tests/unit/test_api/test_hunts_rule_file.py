@@ -143,6 +143,19 @@ def test_a_hunt_shows_an_error_once_its_rule_is_deleted(client, admin_headers, a
         assert "'certutil'" in shown["error"]
 
 
+@pytest.mark.parametrize("field", ["display_name", "severity", "description"])
+def test_a_rule_s_own_fields_written_on_the_hunt_are_not_shown(client, admin_headers, field):
+    for name, written in (("numbered", 3), ("worded", "by hand")):
+        get_hunt_config_registry().save(
+            name, {**_HUNT, "rules": [{"rule_name": "gone", field: written}]}
+        )
+
+        resp = client.get(f"/api/v1/hunts/{name}", headers=admin_headers)
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["rules"][0][field] is None
+
+
 def test_a_hunt_with_org_lists_fires_without_a_rule_whose_file_is_gone(client, admin_headers):
     get_hunt_config_registry().save(
         "windows_hunt",

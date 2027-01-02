@@ -35,7 +35,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Generator, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
@@ -741,7 +741,7 @@ class AccountStore:
         username: str,
         *,
         allow_protected: bool = False,
-        before_unlink: Callable[[], object] | None = None,
+        around_unlink: Callable[[], AbstractContextManager[object]] = nullcontext,
     ) -> None:
         """Remove an account.
 
@@ -751,8 +751,8 @@ class AccountStore:
             username: Account to delete.
             allow_protected: Delete a recovery credential -- the e2e-server
                 store wipe, and nothing else.
-            before_unlink: Removes what is held by the name, while the account
-                is still there to delete again.
+            around_unlink: Opens the block the account's file is removed in, which
+                removes what is held by the name and puts it back on a failure.
 
         Raises:
             KeyError: If no account with *username* exists.
@@ -775,9 +775,7 @@ class AccountStore:
         if account is None:
             with suppress(OSError):  # a file that can't be read names none
                 subjects = _subjects_left_in(path)
-        with self.deletes.marking(username, subjects):
-            if before_unlink is not None:
-                before_unlink()
+        with self.deletes.marking(username, subjects), around_unlink():
             self._unlink(username, path)
         if self.on_delete_marked is not None:
             self.on_delete_marked()
@@ -1134,13 +1132,16 @@ def anonymized_soft_delete_username() -> str:
 
 
 def soft_delete_account(
-    store: AccountStore, username: str, *, before_unlink: Callable[[], object] | None = None
+    store: AccountStore,
+    username: str,
+    *,
+    around_unlink: Callable[[], AbstractContextManager[object]] = nullcontext,
 ) -> Account:
     """Disable *username* and rename it to an anonymized ``{uuid}-deleted`` id.
 
     Clears contact and subject fields and the linked sign-ins, whose link records
     are deleted, so the record no longer identifies the person. Ownership stamps
-    (``source_provider``, ``oidc_id``) stay for audit. *before_unlink* is as for
+    (``source_provider``, ``oidc_id``) stay for audit. *around_unlink* is as for
     :meth:`AccountStore.delete`.
 
     Raises:
@@ -1174,7 +1175,7 @@ def soft_delete_account(
     )
     store.put(rewritten)
     # Old key must go. The account now lives only under the anonymized name.
-    store.delete(username, before_unlink=before_unlink)
+    store.delete(username, around_unlink=around_unlink)
     delete_link_records(store, existing)
     return rewritten
 

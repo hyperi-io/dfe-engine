@@ -357,6 +357,7 @@ class TestRelay:
             pytest.param("relay: {forwards: [north]}", True, id="forwards-to-it"),
             pytest.param("relay: {forwards: [south]}", False, id="forwards-elsewhere"),
             pytest.param("org: acme", True, id="no-relay"),
+            pytest.param("relay: {forwards: []}", False, id="forwards-nowhere"),
             pytest.param("relay: {writes: []}", True, id="cut-before-forwards"),
             pytest.param("relay: {forwads: [north]}", True, id="misspelt-forwards"),
             pytest.param("orgs: [acme]", False, id="ordinary"),

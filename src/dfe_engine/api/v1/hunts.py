@@ -21,6 +21,7 @@ per-hunt status endpoint would be one request per row for something one query
 already answers for all of them. The history of each fire is the executions list.
 """
 
+import contextlib
 import time
 from collections.abc import Callable, Collection
 from dataclasses import asdict
@@ -498,6 +499,12 @@ class HuntSummary(BaseModel):
     )
 
 
+# Who the rule is for, shown only on request, then what the rule's own file says.
+_NOT_SHOWN_FROM_ENTRY = frozenset(
+    {"orgs", "held", "over", "display_name", "severity", "description"}
+)
+
+
 class HuntRuleEntry(BaseModel):
     """One rule a hunt runs, as the hunt YAML names it.
 
@@ -708,7 +715,7 @@ class HuntDetailResponse(_HuntConfigFields):
         """Build the response from a stored hunt config, with who each rule is for if *orgs*."""
         payload = {k: v for k, v in config.items() if k not in ("hunt_id", "name", ORG_LISTS)}
         payload["rules"] = [
-            {k: v for k, v in entry.items() if k not in ("orgs", "held", "over")}
+            {k: v for k, v in entry.items() if k not in _NOT_SHOWN_FROM_ENTRY}
             | (_who_for(config, entry) if orgs else {})
             for entry in rule_entries(config.get("rules"))
         ]
@@ -1212,6 +1219,10 @@ def create_hunt(
         raise name_taken("Hunt", body.name, exc.branch) from None
     apply_review_headers(response, outcome)
     audit_resource_change(user.user_id, "hunt", body.name, "created", review_audit_detail(outcome))
+    # A deleted hunt leaves its stop under the name. A clear that fails is logged.
+    with contextlib.suppress(ProblemError):
+        enabled = _enabled_flag(config.get("enabled"))
+        _clear_auto_disable(settings, body.name, enabled=enabled, outcome=outcome)
     return _hunt_detail(body.name, config, settings, rules)
 
 

@@ -39,7 +39,7 @@ source away again. Like the reconcile, neither ever fails the source write.
 import asyncio
 import contextlib
 import functools
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Generator, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, NamedTuple, NoReturn
@@ -85,6 +85,7 @@ from dfe_engine.api.deps import (
 from dfe_engine.api.errors import (
     ACCESS_RULES_NOT_APPLIED,
     TOPICS_NOT_CREATED,
+    ErrorCode,
     backend_failure,
     hide_backend_text,
     no_schema_error,
@@ -99,6 +100,7 @@ from dfe_engine.api.review import (
     routing_audit_detail,
     set_review_headers,
 )
+from dfe_engine.api.task_manager import TaskCapacityError
 from dfe_engine.api.v1.apps import (
     commit_overlay,
     metrics_unavailable,
@@ -127,6 +129,7 @@ from dfe_engine.gitcrud.engine import ConcurrencyConflictError
 from dfe_engine.gitcrud.routing import MergedReview, ReviewRouting
 from dfe_engine.governance.ch.bootstrap import ch_admin_client
 from dfe_engine.manifest import ManifestError
+from dfe_engine.names import InvalidNameError
 from dfe_engine.orgs.ingest_tokens import resync_bearer_tokens
 from dfe_engine.schema.applier import SchemaApplyError, live_tables, table_exists
 from dfe_engine.schema.core_schema import landing_table_name
@@ -315,6 +318,10 @@ def _failure_code(exc: Exception) -> str:
         return "invalid_rule"
     if isinstance(exc, SourceNotFoundError):
         return "not_found"
+    if isinstance(exc, InvalidNameError):
+        return ErrorCode.INVALID_NAME
+    if isinstance(exc, TaskCapacityError):
+        return ErrorCode.TOO_MANY_TASKS
     if isinstance(exc, SourceValidationError):
         return "validation_error"
     return "internal_error"
@@ -2454,6 +2461,14 @@ def sweep_stranded_topics(
     removed: list[str] = []
     pending: list[str] = []
 
+    @contextlib.contextmanager
+    def passing_over(source: Any) -> Generator[None]:
+        """Leave *source* out where the one it lands on can't be read."""
+        try:
+            yield
+        except SourceUnreadableError as exc:
+            logger.warning("stranded topics not settled", source=source.source, error=str(exc))
+
     def settle(name: str, topics: list[str]) -> None:
         # Read again, since a write may have landed after the broker was asked.
         try:
@@ -2491,13 +2506,13 @@ def sweep_stranded_topics(
     try:
         if not topics_managed(settings):
             return removed, pending
-        live = [
-            source
-            for source in registry.get_all_sources(states=("active",))
-            if source.deployed_version
-            and _rides_bus(source, settings, None)
-            and _load_topic_made(source, registry, settings)
-        ]
+        live = []
+        for source in registry.get_all_sources(states=("active",)):
+            if not source.deployed_version or not _rides_bus(source, settings, None):
+                continue
+            with passing_over(source):
+                if _load_topic_made(source, registry, settings):
+                    live.append(source)
         admin = build_admin(settings=settings) if live else None
         for source in live:
             found = stranded_source_topics(source, settings=settings, admin=admin)
@@ -2506,7 +2521,8 @@ def sweep_stranded_topics(
             # Sources landing under one label share its topic, so it is settled once.
             topics = [topic for topic in found if topic not in removed + pending]
             if topics:
-                in_turn(functools.partial(settle, source.source, topics))
+                with passing_over(source):
+                    in_turn(functools.partial(settle, source.source, topics))
     except Exception as exc:  # the apps are reconciled whatever the broker answers
         logger.warning("stranded topics not settled", error=str(exc))
     return removed, pending
@@ -4240,15 +4256,6 @@ def _submit_bulk_deploys(
     awaiting_review: list[str] = []
 
     for item in body.sources:
-        if not registry.source_exists(item.source):
-            failed.append(
-                {
-                    "source": item.source,
-                    "code": "not_found",
-                    "error": f"Source '{item.source}' not found",
-                }
-            )
-            continue
         try:
             source = registry.get_source(item.source)
         except SourceNotFoundError:
@@ -4260,7 +4267,7 @@ def _submit_bulk_deploys(
                 }
             )
             continue
-        except SourceUnreadableError as exc:
+        except (SourceUnreadableError, InvalidNameError) as exc:
             failed.append({"source": item.source, "code": _failure_code(exc), "error": str(exc)})
             continue
         if item.version is not None and item.version not in source.versions:
@@ -4277,22 +4284,25 @@ def _submit_bulk_deploys(
             failed.append(_bound_failure(request, user, item.source, refused))
             continue
 
+        try:
+            info = manager.submit(
+                _SOURCE_DEPLOY_TASK_KIND,
+                _run_source_deploy_task,
+                item.source,
+                item.version,
+                body.dry_run,
+                user,
+                registry,
+                settings,
+                request,
+            )
+        except TaskCapacityError as exc:
+            failed.append({"source": item.source, "code": _failure_code(exc), "error": str(exc)})
+            continue
         # A source this can't resolve fails in its own task, which reports why.
         with contextlib.suppress(ProblemError):
             if not body.dry_run and _held_version(registry, item.source, item.version):
                 awaiting_review.append(item.source)
-
-        info = manager.submit(
-            _SOURCE_DEPLOY_TASK_KIND,
-            _run_source_deploy_task,
-            item.source,
-            item.version,
-            body.dry_run,
-            user,
-            registry,
-            settings,
-            request,
-        )
         deployments.append(
             BulkDeployTask(
                 source=item.source,

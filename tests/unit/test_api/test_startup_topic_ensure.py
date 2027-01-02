@@ -14,11 +14,14 @@ lifespan over a local-only deploy repo, with a broker address nothing listens on
 
 import asyncio
 import contextlib
+import os
 import secrets
 import socket
 import time
+from collections.abc import AsyncGenerator
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from confluent_kafka.admin import AdminClient
@@ -44,6 +47,7 @@ from dfe_engine.settings import (
     ServicesSettings,
     SourceSettings,
 )
+from dfe_engine.source.registry import SourceNotFoundError
 from tests.support.accounts import admin_on_its_own_password, session_token
 from tests.support.core_sources import write_landing_definition
 from tests.support.present import present
@@ -115,6 +119,23 @@ def _carry_a_source(settings: DFESettings) -> None:
             assert created.status_code == 201, created.text
     finally:
         _registries.clear()
+
+
+class _Sources:
+    """A source registry holding *names*, counting how often all of it is read."""
+
+    def __init__(self, *names: str) -> None:
+        self.names = names
+        self.listings = 0
+
+    def get_all_sources(self) -> list[SimpleNamespace]:
+        self.listings += 1
+        return [SimpleNamespace(source=name) for name in self.names]
+
+    def get_source(self, name: str) -> SimpleNamespace:
+        if name not in self.names:
+            raise SourceNotFoundError(name)
+        return SimpleNamespace(source=name)
 
 
 def _fake_broker(monkeypatch, *, listed=set) -> None:
@@ -214,7 +235,7 @@ def test_a_fault_in_one_half_keeps_what_the_other_did(monkeypatch, fault, create
 
     result = asyncio.run(
         _ensure_startup_topics(
-            lambda: [SimpleNamespace(source="syslog_land")],
+            _Sources("syslog_land"),
             DFESettings(env="dev"),
             [],
             turn=contextlib.nullcontext,
@@ -225,7 +246,7 @@ def test_a_fault_in_one_half_keeps_what_the_other_did(monkeypatch, fault, create
 
 
 def test_the_ensure_pass_reads_the_sources_once_a_write_has_finished(monkeypatch) -> None:
-    sources = ["syslog_land"]
+    sources = _Sources("syslog_land")
     _fake_broker(monkeypatch)
     monkeypatch.setattr(
         "dfe_engine.kafka.topics.ensure_wec_bookmarks",
@@ -237,7 +258,7 @@ def test_the_ensure_pass_reads_the_sources_once_a_write_has_finished(monkeypatch
 
         async def ensured() -> list[str]:
             done = await _ensure_startup_topics(
-                lambda: [SimpleNamespace(source=s) for s in sources],
+                sources,
                 DFESettings(env="dev"),
                 [],
                 turn=lambda: write,
@@ -247,7 +268,7 @@ def test_the_ensure_pass_reads_the_sources_once_a_write_has_finished(monkeypatch
         async with write:
             task = asyncio.create_task(ensured())
             await asyncio.sleep(0.2)
-            sources.clear()
+            sources.names = ()
         return await task
 
     assert asyncio.run(run()) == []
@@ -263,9 +284,61 @@ def test_a_broker_that_does_not_answer_holds_no_write(monkeypatch) -> None:
         raise AssertionError("the pass took a write turn")
 
     done = asyncio.run(
-        _ensure_startup_topics(
-            lambda: [SimpleNamespace(source=NAME)], DFESettings(env="dev"), [], turn=turn
-        )
+        _ensure_startup_topics(_Sources(NAME), DFESettings(env="dev"), [], turn=turn)
     )
 
     assert done.failed == [(NAME, "no answer")]
+
+
+def test_a_broker_lost_on_the_way_ends_the_pass(monkeypatch) -> None:
+    answers = [set()]
+
+    def listed() -> set[str]:
+        if not answers:
+            raise TimeoutError("no answer")
+        return answers.pop()
+
+    _fake_broker(monkeypatch, listed=listed)
+    monkeypatch.setattr(
+        "dfe_engine.kafka.topics.ensure_topics",
+        lambda specs, **_: TopicEnsureResult(failed=[(spec.name, "lost") for spec in specs]),
+    )
+    sources = _Sources("one", "two", "three")
+    turns: list[bool] = []
+
+    @contextlib.asynccontextmanager
+    async def turn() -> AsyncGenerator[None]:
+        turns.append(True)
+        yield
+
+    done = asyncio.run(_ensure_startup_topics(sources, DFESettings(env="dev"), [], turn=turn))
+
+    assert done.failed == [("one", "lost"), ("two", "no answer"), ("three", "no answer")]
+    assert (len(turns), sources.listings) == (1, 1)
+
+
+def test_credentials_that_cannot_be_listed_leave_the_sources_topics_ensured(
+    tmp_path: Path, monkeypatch
+) -> None:
+    settings = _settings(tmp_path, ensure_topics=True)
+    _carry_a_source(settings)
+    _fake_broker(monkeypatch)
+    app = create_app(settings=settings)
+    listdir = os.listdir
+
+    def refuse(path: Any = ".") -> list[str]:
+        if Path(path).name == "ingest-credentials":
+            raise PermissionError(13, "Permission denied")
+        return listdir(path)
+
+    try:
+        monkeypatch.setattr(os, "listdir", refuse)
+        with TestClient(app, raise_server_exceptions=False) as client:
+            assert client.get("/livez").status_code == 200
+            result = present(client.portal).call(
+                asyncio.wait_for, app.state.startup_topic_ensure, 60
+            )
+    finally:
+        _registries.clear()
+
+    assert NAME in result.created

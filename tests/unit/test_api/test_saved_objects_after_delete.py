@@ -246,13 +246,14 @@ class TestGroupDelete:
 
         if cut:
             monkeypatch.setattr(app.state.group_store, "delete", delete_then_stop)
-        app.state.group_sensitive_attributes.put("ops", {"key": "value"})
+        attributes = app.state.group_sensitive_attributes._dir / "ops.yaml"
+        attributes.write_bytes(b"key: [\n")
 
         with contextlib.suppress(OSError):
             client.delete(f"{route}/ops", headers=admin_headers)
 
         assert app.state.group_store.get("ops") is None
-        assert app.state.group_sensitive_attributes.get("ops") == {}
+        assert not attributes.exists()
 
 
 def _account(client: TestClient, headers: dict[str, str], name: str):
@@ -285,6 +286,39 @@ class TestAccountDelete:
         assert client.delete(f"{ACCOUNTS}/carol", headers=admin_headers).status_code == 204
 
         assert app.state.account_sensitive_attributes.get("carol") == {}
+
+    @pytest.mark.parametrize("fails", ["group_write", "account_unlink"])
+    def test_a_failed_one_leaves_the_account_as_it_was(
+        self, app, client, admin_headers, server, monkeypatch, fails
+    ):
+        groups, accounts = app.state.group_store, app.state.account_store
+        for name in ("aa-first", "zz-last"):
+            made = client.post(GROUPS, json={"name": name, "roles": []}, headers=admin_headers)
+            assert made.is_success, made.text
+            groups.add_member(name, "carol")
+        app.state.account_sensitive_attributes.put("carol", {"key": "value"})
+        before = accounts.get("carol")
+        remove = groups.remove_member
+
+        def refuse_last(name: str, *args: Any, **kwargs: Any) -> None:
+            if name == "zz-last":
+                raise OSError("read-only")
+            remove(name, *args, **kwargs)
+
+        def refuse(*_args: Any) -> None:
+            raise OSError("read-only")
+
+        if fails == "group_write":
+            monkeypatch.setattr(groups, "remove_member", refuse_last)
+        else:
+            monkeypatch.setattr(accounts, "_unlink", refuse)
+
+        assert client.delete(f"{ACCOUNTS}/carol", headers=admin_headers).status_code == 500
+
+        assert accounts.get("carol") == before
+        for name in ("aa-first", "dfe-viewers", "zz-last"):
+            assert "carol" in groups.get(name).members
+        assert app.state.account_sensitive_attributes.get("carol") == {"key": "value"}
 
     def test_one_cut_short_leaves_no_group_listing_the_name(
         self, app, client, admin_headers, server, monkeypatch
@@ -414,14 +448,19 @@ class TestDroppedTenantId:
         assert "was not changed" in resp.json()["detail"]
         assert app.state.org_registry.get("acme").org_ids == ["t-acme"]
 
-    def test_an_update_waits_for_another_engines(self, app, client, admin_headers, server):
+    def test_an_update_waits_for_another_engines(
+        self, app, client, admin_headers, server, audit_events
+    ):
         other = CredentialLock(app.state.org_registry._dir / ".update.lock")
-        app.state.org_update_lock = CredentialLock(other._path, timeout_seconds=0.1)
+        app.state.org_update_lock = CredentialLock(
+            other._path, timeout_seconds=0.1, guards=app.state.org_update_lock._guards
+        )
 
         with other:
             held = client.put(f"{ORGS}/acme", json={"org_ids": ["t-two"]}, headers=admin_headers)
 
         assert held.status_code == 503, held.text
+        assert "the organisations busy" in [event["event"] for event in audit_events]
         assert app.state.org_registry.get("acme").org_ids == ["t-acme"]
         self._drop(client, admin_headers)
 

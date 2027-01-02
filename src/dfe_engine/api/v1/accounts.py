@@ -1598,7 +1598,7 @@ async def delete_account(
     # The store refuses the local admin and breakglass, the accounts the deploy repo carries.
     store.delete(
         username,
-        before_unlink=functools.partial(
+        around_unlink=functools.partial(
             forget_account,
             group_store,
             username,

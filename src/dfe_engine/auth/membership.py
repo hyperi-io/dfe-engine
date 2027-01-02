@@ -8,7 +8,8 @@
 
 """Which groups an account holds, and keeping ``Account.groups`` and ``Group.members`` in step."""
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from dfe_engine.auth.accounts import Account, AccountStore, LinkedIdentity
@@ -210,19 +211,32 @@ def groups_named(identifiers: Iterable[str], groups: Iterable[Group]) -> list[Gr
     return list(named.values())
 
 
+@contextmanager
 def forget_account(
     group_store: GroupStore, username: str, *, attributes: AttributeStore | None = None
-) -> None:
+) -> Generator[None]:
     """Remove *username* from every group that lists it, and its sensitive *attributes*.
 
     Both are keyed by name, so without this an account recreated under the name would
-    inherit them. Pass it as the ``before_unlink`` of the account's delete.
+    inherit them. Pass it as the ``around_unlink`` of the account's delete: both are put
+    back when the block fails with the account still stored.
     """
-    if attributes is not None:
-        attributes.delete(username)
-    for group in group_store.list():
-        if username in group.members:
-            group_store.remove_member(group.name, username)
+    listed = [group.name for group in group_store.list() if username in group.members]
+    kept = attributes.stored_bytes(username) if attributes is not None else None
+    try:
+        sync_group_members_for_account_groups_change(group_store, username, removed=listed)
+        if attributes is not None:
+            attributes.delete(username)
+        yield
+    except KeyError:  # another engine deleted the account first
+        raise
+    except Exception:
+        try:
+            sync_group_members_for_account_groups_change(group_store, username, added=listed)
+        finally:
+            if attributes is not None:
+                attributes.put_back(username, kept)
+        raise
 
 
 def delete_group_with_members(
@@ -244,21 +258,26 @@ def delete_group_with_members(
         SavedObjectsLeftError: If the mark already there can't be read.
     """
     detached: list[str] = []
-    dropped: dict = {}
+    kept: bytes | None = None
 
     def detach() -> None:
-        detached.extend(members)
-        sync_account_groups_for_membership_change(account_store, group_name, removed=members)
-        dropped.update(attributes.get(group_name))
+        nonlocal kept
+        for member in members:
+            account = account_store.get(member)
+            if account is not None and group_name in account.groups:
+                detached.append(member)
+        kept = attributes.stored_bytes(group_name)
+        sync_account_groups_for_membership_change(account_store, group_name, removed=detached)
         attributes.delete(group_name)
 
     try:
         group_store.delete(group_name, members=members, before_unlink=detach)
     except Exception:
         if group_store.holds(group_name):
-            sync_account_groups_for_membership_change(account_store, group_name, added=detached)
-            if dropped:
-                attributes.put(group_name, dropped)
+            try:
+                sync_account_groups_for_membership_change(account_store, group_name, added=detached)
+            finally:
+                attributes.put_back(group_name, kept)
         raise
 
 

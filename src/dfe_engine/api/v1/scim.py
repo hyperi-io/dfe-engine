@@ -939,7 +939,7 @@ async def delete_user(user_id: str, user: CurrentUser, request: Request) -> Resp
         )
     store.delete(
         user_id,
-        before_unlink=functools.partial(
+        around_unlink=functools.partial(
             forget_account,
             group_store,
             user_id,

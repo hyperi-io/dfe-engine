@@ -352,7 +352,7 @@ class IngestCredentialRegistry:
                 # Cut short or misspelt unless it shows what an ordinary credential holds.
                 return not (doc.get("orgs") or doc.get("wec"))
             forwards = relay.get("forwards")
-            return not forwards or site in forwards
+            return forwards is None or site in forwards
         except Exception:  # a file with no such shape to look through leaves it open
             return True
 

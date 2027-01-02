@@ -2211,16 +2211,21 @@ class TestYourOrg:
 
 
 class TestOrgDelete:
-    @pytest.mark.parametrize("kind", ["plain", "site"])
+    @pytest.mark.parametrize("kind", ["plain", "site", "torn"])
     @pytest.mark.parametrize("caller", ["operator", "held to beta"])
-    def test_an_org_another_org_s_credential_names_is_kept(
+    def test_an_org_another_org_s_credential_may_name_is_kept(
         self, client, app, admin_headers, api_settings, sources, caller, kind
     ):
-        if kind == "plain":
-            made = _create(client, admin_headers, "north", orgs=["acme", "beta"])
+        if kind == "torn":
+            torn = app.state.org_registry.ingest_credentials._dir / "north-acme.yaml"
+            torn.write_text("orgs: [", encoding="utf-8")
         else:
-            made = _site(client, admin_headers, writes=_writes(beta=["dns"]))
-        assert made.status_code == 201, made.text
+            made = (
+                _create(client, admin_headers, "north", orgs=["acme", "beta"])
+                if kind == "plain"
+                else _site(client, admin_headers, writes=_writes(beta=["dns"]))
+            )
+            assert made.status_code == 201, made.text
         if caller == "operator":
             resp = client.delete("/api/v1/orgs/beta", headers=admin_headers)
         else:
@@ -2233,6 +2238,7 @@ class TestOrgDelete:
         assert (resp.status_code, resp.json()["code"]) == (409, "org_bound"), resp.text
         for named in ("north", "acme"):
             assert (named in resp.text) == (caller == "operator"), resp.text
+        assert "may" in resp.text or kind != "torn"
         assert app.state.org_registry.get("beta") is not None
 
     @pytest.mark.parametrize("after", [1, 2], ids=["closing-listeners", "past-every-check"])

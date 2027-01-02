@@ -183,6 +183,25 @@ _BETA = _SHARING.replace("t1", "beta")
             False,
             id="group-claiming-a-readable-org-too",
         ),
+        *(
+            pytest.param(
+                {
+                    "orgs/acme": _SHARING,
+                    "orgs/beta": "{",
+                    "groups/soc": "org_ids: [acme, nope]\n",
+                    **more,
+                },
+                "dfe_grp_soc",
+                pin,
+                kept,
+                id=f"group-of-a-readable-org-{case}",
+            )
+            for case, more, pin, kept in [
+                ("pinned-to-it", {}, "t1", True),
+                ("pinned-to-an-id-it-dropped", {}, "t1,t2", False),
+                ("sharing-its-tenant-id", {"orgs/gamma": _SHARING}, "t1", False),
+            ]
+        ),
         pytest.param({"groups/soc": "{"}, "dfe_grp_soc", None, True, id="unreadable-group"),
         pytest.param({}, "dfe_grp_soc", "t1", False, id="deleted-group"),
         pytest.param(

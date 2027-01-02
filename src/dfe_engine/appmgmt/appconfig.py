@@ -1063,6 +1063,22 @@ def _held_instances(app: AppDescriptor, settings: Any) -> dict[str, Any]:
     return block if isinstance(block, dict) else {}
 
 
+def _with_held(
+    app: AppDescriptor, ours: dict[str, Any], held: dict[str, Any], here: set[str]
+) -> dict[str, Any]:
+    """*ours* with the families it lacks from *held*, and the keyed instances not in *here*."""
+    block = {**held, **ours}
+    for family in app.keyed_source_types:
+        stanzas = held.get(family)
+        if not isinstance(stanzas, dict):
+            continue
+        lacked = {name: stanza for name, stanza in stanzas.items() if name not in here}
+        block[family] = {**lacked, **(ours.get(family) or {})}
+        if not block[family]:
+            del block[family]
+    return block
+
+
 def _differing_keys(held: dict[str, dict], agreed: dict[str, dict]) -> list[str]:
     """Each ``<root>.<key>`` whose value differs between two instances' shared halves."""
     differs: list[str] = []
@@ -1338,7 +1354,8 @@ def render(
                     continue
                 merge_at = _inner_path(app.shared_instance)
                 ours = get_path(merged[CONFIG_ROOT], merge_at, default={})
-                set_path(merged[CONFIG_ROOT], merge_at, deep_merge(held, ours))
+                here = {i.instance for i in instances.list_instances(gc, service=app.service)}
+                set_path(merged[CONFIG_ROOT], merge_at, _with_held(app, ours, held, here))
             written.append(_render_one(gc, app, None, settings, out_root, mount_root, doc=merged))
             written.extend(not_run)
             if prune:

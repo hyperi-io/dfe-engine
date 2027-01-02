@@ -106,7 +106,7 @@ async def _sweep_stranded_topics(
 
 
 async def _ensure_startup_topics(
-    load_sources: Callable[[], list[Any]],
+    registry: Any | None,
     settings: DFESettings,
     credentials: Sequence[IngestCredential],
     *,
@@ -129,12 +129,13 @@ async def _ensure_startup_topics(
         source_replication_factor,
         topics_managed_at_startup,
     )
+    from dfe_engine.source.registry import SourceNotFoundError, SourceUnreadableError
 
     async def carried_topics() -> TopicEnsureResult:
         done = TopicEnsureResult()
-        if not topics_managed_at_startup(settings):
+        if registry is None or not topics_managed_at_startup(settings):
             return done
-        sources = await asyncio.to_thread(load_sources)
+        sources = await asyncio.to_thread(registry.get_all_sources)
         if not sources:
             return done
         # The broker is asked outside the write turn, so a dead one holds no write.
@@ -145,27 +146,28 @@ async def _ensure_startup_topics(
             specs = deployment_topic_specs(source, settings, replication_factor=factor)
             return [spec for spec in specs if spec.name]
 
-        try:
-            present = set(await asyncio.to_thread(admin.list_topic_names))
-        except Exception as exc:
-            names = dict.fromkeys(spec.name for source in sources for spec in specs_of(source))
-            done.failed.extend((name, str(exc)) for name in names)
-            return done
-        for listed in sources:
+        present: set[str] = set()
+        ask = True
+        for position, listed in enumerate(sources):
+            if ask:
+                try:
+                    present = set(await asyncio.to_thread(admin.list_topic_names))
+                except Exception as exc:
+                    left = (spec.name for source in sources[position:] for spec in specs_of(source))
+                    done.failed.extend((name, str(exc)) for name in dict.fromkeys(left))
+                    return done
+            ask = False
             names = [spec.name for spec in specs_of(listed)]
             done.existing.extend(name for name in names if name in present)
             if present.issuperset(names):
                 continue
             # Read again in the turn, so a removed source's topics stay removed.
             async with turn():
-                current = await asyncio.to_thread(load_sources)
-                wanted = [
-                    spec
-                    for source in current
-                    if source.source == listed.source
-                    for spec in specs_of(source)
-                    if spec.name not in present
-                ]
+                try:
+                    current = await asyncio.to_thread(registry.get_source, listed.source)
+                except SourceNotFoundError, SourceUnreadableError:
+                    continue
+                wanted = [spec for spec in specs_of(current) if spec.name not in present]
                 if not wanted:
                     continue
                 made = await asyncio.to_thread(
@@ -175,6 +177,7 @@ async def _ensure_startup_topics(
             done.existing.extend(made.existing)
             done.failed.extend(made.failed)
             present.update(made.created, made.existing)
+            ask = bool(made.failed)  # outside the turn, where a broker now gone ends the pass
         return done
 
     async def bookmark_topic() -> TopicEnsureResult:
@@ -964,13 +967,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 carried = await asyncio.to_thread(source_registry.get_all_sources)
             except Exception as exc:  # an unreadable registry must never break startup
                 logger.warning("kafka topics not ensured at startup", error=str(exc))
-        credentials = await asyncio.to_thread(app.state.org_registry.ingest_credentials.list)
+        credentials: list[IngestCredential] = []
+        try:
+            credentials = await asyncio.to_thread(app.state.org_registry.ingest_credentials.list)
+        except OSError as exc:  # the sources' topics don't need them
+            logger.warning("ingest credentials not listed at startup", error=str(exc))
         if not carried and not wec_rows(credentials):
             return
         # Not awaited: nothing is served until startup returns, and each broker call can stall.
         app.state.startup_topic_ensure = asyncio.create_task(
             _ensure_startup_topics(
-                source_registry.get_all_sources if carried else list,
+                source_registry if carried else None,
                 settings,
                 credentials,
                 turn=turn_for_app(app),

@@ -288,17 +288,28 @@ class TestSeeding:
         assert changed == ["main"]
         assert registry.get_source("main").description == "Reworded upstream"
 
-    @pytest.mark.parametrize("text", ["source: [", "- a"])
-    def test_a_landing_file_that_is_not_a_yaml_mapping_is_seeded_again(
-        self, registry, tmp_path, text: str
+    @pytest.mark.parametrize(
+        ("text", "seeded"),
+        [
+            ("source: [", False),
+            ("- a", False),
+            ("{source: main, resource_type: core, state: no-such}", True),
+        ],
+    )
+    def test_a_damaged_landing_file_is_seeded_again_only_where_it_says_core(
+        self, registry, tmp_path, text: str, seeded: bool
     ):
-        (tmp_path / "sources" / "main.yaml").write_text(text, encoding="utf-8")
+        path = tmp_path / "sources" / "main.yaml"
+        path.write_text(text, encoding="utf-8")
         registry._require_store()._refresh_all()
 
         changed = seed_core_sources(registry=registry, settings=_settings(root=tmp_path))
 
-        assert changed == ["main"]
-        assert registry.get_source("main").resource_type == "core"
+        assert changed == (["main"] if seeded else [])
+        if seeded:
+            assert registry.get_source("main").resource_type == "core"
+        else:
+            assert path.read_text(encoding="utf-8") == text
 
     def test_it_leaves_an_operator_source_alone(self, registry, tmp_path):
         registry.create_source_from_write(

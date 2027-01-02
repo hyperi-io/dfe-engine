@@ -70,13 +70,24 @@ def _forget_resolved(problems: set[str]) -> None:
 
 
 def _still_pinned(
-    group: str, claimed: set[str], *, broken: Collection[str], pins: Mapping[str, str]
+    group: str,
+    claimed: set[str],
+    *,
+    orgs: list[Any],
+    broken: Collection[str],
+    pins: Mapping[str, str],
 ) -> bool:
-    """Whether the group's user is pinned as one org of ``broken``, which every claim could name."""
+    """Whether the group's user is pinned to the one org its claims name.
+
+    That is the one of ``orgs`` they resolve to, else one of ``broken`` that every claim could name.
+    """
     pin = pins.get(GroupChBinding(group=group).user())
     if pin is None:
         return False
     ids = pin.split(",")
+    if named := resolve_orgs(claimed, orgs):
+        # Id by id, because one that two orgs declare resolves to neither.
+        return len(named) == 1 and all(resolve_orgs([i], orgs) == named for i in ids)
     return any(pin == pins.get(org_user_name(org)) and claimed <= {org, *ids} for org in broken)
 
 
@@ -101,8 +112,8 @@ def derive_group_bindings(
 
     A group whose org can't be told while an org is ``unreadable`` gets no binding. It is
     added to ``held``, so its ClickHouse user is left as it is, when ``pins`` (the tenant
-    ids each user is pinned to) shows that user still pinned to one of ``broken``, the
-    orgs whose files don't load, and nothing the group claims names another org.
+    ids each user is pinned to) shows that user still pinned to the one org its claims
+    name, or to one of ``broken``, the orgs whose files don't load, where they name none.
 
     The tier is left empty so the reconciler resolves it to the default analyst
     tier - the least-privilege end of the tier list.
@@ -145,9 +156,7 @@ def derive_group_bindings(
         # narrowed to the others it claims.
         if unreadable and not all(resolve_orgs([marker], orgs) for marker in claimed):
             problems.add(group.name)
-            kept = not resolve_orgs(claimed, orgs) and _still_pinned(
-                group.name, claimed, broken=broken, pins=pins or {}
-            )
+            kept = _still_pinned(group.name, claimed, orgs=orgs, broken=broken, pins=pins or {})
             if kept and held is not None:
                 held.add(group.name)
             outcome = "left as it is" if kept else "dropped"

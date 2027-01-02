@@ -302,7 +302,7 @@ def credentials_busy(exc: CredentialLockError) -> ProblemError | None:
         ErrorCode.CREDENTIALS_BUSY,
         CREDENTIALS_BUSY_MESSAGE.format(guards=exc.guards),
         exc,
-        event="ingest credentials busy",
+        event=f"{exc.guards} busy",
         headers={"Retry-After": "1"},
     )
 
